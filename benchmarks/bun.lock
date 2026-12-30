@@ -1,0 +1,18 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "@yee94/folio-benchmarks",
+      "dependencies": {
+        "@automerge/automerge": "3.6.0",
+        "loro-crdt": "1.21.4",
+      },
+    },
+  },
+  "packages": {
+    "@automerge/automerge": ["@automerge/automerge@3.6.0", "https://mirrors.tencent.com/npm/@automerge/automerge/-/automerge-3.6.0.tgz", {}, "sha512-YnN/bq1jmBKZEehhpyN7NOYSrphzE32nlJ+eIDB+lVtMF3VavTcmhR/1SayUdulcVIAYeFWQ7J7TADEZKi04Pg=="],
+
+    "loro-crdt": ["loro-crdt@1.21.4", "https://mirrors.tencent.com/npm/loro-crdt/-/loro-crdt-1.21.4.tgz", {}, "sha512-Lw8oCTtc7wrXLDwAglXf0d33FjMHUvYkotJgBjGMTMeFv/5iLSHVARJtYYBgy9RkbMlV32LT+MUk8iX0JwO5OQ=="],
+  }
+}

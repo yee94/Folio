@@ -31,6 +31,7 @@ jobs:
         with:
           bun-version: 1.5.0
       - run: bun run check
+      - run: blood check && blood lint && blood test
       - run: bash bindings/scripts/build-c.sh && build/bindings/c/folio_test
       - run: bun scripts/verify-readme.ts
       - if: runner.os == 'Linux'
@@ -38,6 +39,11 @@ jobs:
           docker build -f deploy/Dockerfile -t folio-server:ci .
           bun scripts/hosted-e2e.ts
       - run: bash scripts/package.sh
+      - if: runner.os == 'macOS'
+        run: |
+          bash bindings/scripts/build-apple.sh
+          build/bindings/apple/swift-macos/folio_swift_test
+          tar -czf dist/folio-apple-arm64.tar.gz -C build/bindings/apple FolioCore.xcframework -C "$GITHUB_WORKSPACE" bindings/swift/Sources/Folio/Folio.swift bindings/README.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: native-${{ matrix.os }}

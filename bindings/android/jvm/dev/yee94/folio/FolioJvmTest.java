@@ -2,6 +2,8 @@ package dev.yee94.folio;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 
 public final class FolioJvmTest {
@@ -18,7 +20,33 @@ public final class FolioJvmTest {
         }
     }
 
-    public static void main(String[] args) {
+    private static void runParity(String scope, String opsPath) throws Exception {
+        byte[] ops = Files.readAllBytes(Path.of(opsPath));
+        int[] status = new int[1];
+        long h = FolioNative.open(scope.getBytes(StandardCharsets.UTF_8), status);
+        require(status[0] == FOLIO_OK && h != 0L, "open failed: " + status[0]);
+        try {
+            long totalLen = FolioNative.submitBatch(h, ops, status);
+            require(status[0] == FOLIO_OK, "submitBatch failed: " + status[0]);
+            byte[] res = FolioNative.readResultAll(h, 64, status);
+            require(status[0] == FOLIO_OK && res != null && res.length == totalLen, "readResultAll failed");
+            require(FolioNative.commit(h) == FOLIO_OK, "commit failed");
+            byte[] state = FolioNative.readStateAll(h, 64, status);
+            require(status[0] == FOLIO_OK && state != null, "readStateAll failed");
+            byte[] progress = FolioNative.readProgressAll(h, 64, status);
+            require(status[0] == FOLIO_OK && progress != null, "readProgressAll failed");
+            System.out.println("{\"state\":" + new String(state, StandardCharsets.UTF_8)
+                + ",\"progress\":" + new String(progress, StandardCharsets.UTF_8) + "}");
+        } finally {
+            FolioNative.close(h);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length == 3 && "--parity".equals(args[0])) {
+            runParity(args[1], args[2]);
+            return;
+        }
         // 1. ABI version & capability negotiation (ABI02)
         int major = FolioNative.abiMajor();
         int minor = FolioNative.abiMinor();

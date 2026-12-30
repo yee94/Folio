@@ -7,6 +7,7 @@ import {
   MarkdownAdapter,
   MarkdownAdapterError,
   buildConflictKey,
+  isDatalessPlaceholderStat,
   validateMarkdownKey,
 } from "./index.ts";
 
@@ -163,6 +164,28 @@ describe("MarkdownAdapter contract compliance", () => {
     expect(statAfter.mtimeMs).toBe(statBefore.mtimeMs);
   });
 
+  test("handles empty files and large multi-chunk UTF-8 files cleanly", () => {
+    const dir = makeTempDir();
+    const large = Array.from({ length: 1200 }, (_, i) => `第 ${i} 行: Hello Markdown 🚀\n`).join("");
+    writeFile(dir, "empty.md", "");
+    writeFile(dir, "large.md", large);
+
+    const adapter = new MarkdownAdapter(dir);
+    expect(adapter.scan()).toEqual({
+      "empty.md": "",
+      "large.md": large,
+    });
+  });
+
+  test("isDatalessPlaceholderStat never false-positives on Windows where stat.blocks is 0", () => {
+    expect(isDatalessPlaceholderStat({ size: 1024, blocks: 0 }, "win32")).toBe(false);
+    expect(isDatalessPlaceholderStat({ size: 0, blocks: 0 }, "win32")).toBe(false);
+    expect(isDatalessPlaceholderStat({ size: 1024, blocks: 0 }, "darwin")).toBe(true);
+    expect(isDatalessPlaceholderStat({ size: 1024, blocks: 8 }, "darwin")).toBe(false);
+    expect(isDatalessPlaceholderStat({ size: 0, blocks: 0 }, "darwin")).toBe(false);
+    expect(isDatalessPlaceholderStat({ size: 1024, blocks: 0 }, "linux")).toBe(true);
+  });
+
   test("supports custom extensions and external stateDir", () => {
     const dir = makeTempDir();
     const stateDir = makeTempDir("folio-md-state-");
@@ -185,11 +208,21 @@ describe("Symlink, path traversal, UTF-8, and scan error protections", () => {
     const realDir = makeTempDir();
     const parent = makeTempDir();
     const symlinkRoot = path.join(parent, "link-root");
-    fs.symlinkSync(realDir, symlinkRoot);
+    let createdSymlink = false;
+    try {
+      fs.symlinkSync(realDir, symlinkRoot, "dir");
+      createdSymlink = true;
+    } catch (err: unknown) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException)?.code !== "EPERM") {
+        throw err;
+      }
+    }
 
-    const adapterLink = new MarkdownAdapter(symlinkRoot);
-    expectAdapterError(() => adapterLink.scan(), "SYMLINK_FORBIDDEN");
-    expectAdapterError(() => adapterLink.apply([{ key: "a.md", value: "x" }]), "SYMLINK_FORBIDDEN");
+    if (createdSymlink) {
+      const adapterLink = new MarkdownAdapter(symlinkRoot);
+      expectAdapterError(() => adapterLink.scan(), "SYMLINK_FORBIDDEN");
+      expectAdapterError(() => adapterLink.apply([{ key: "a.md", value: "x" }]), "SYMLINK_FORBIDDEN");
+    }
 
     const missingAdapter = new MarkdownAdapter(path.join(parent, "does-not-exist"));
     expectAdapterError(() => missingAdapter.scan(), "ROOT_UNAVAILABLE");
@@ -244,9 +277,16 @@ describe("Symlink, path traversal, UTF-8, and scan error protections", () => {
     writeFile(outside, "nested/outside.md", "OUTSIDE DIR");
     writeFile(root, "normal.md", "ok\n");
 
-    fs.symlinkSync(secretFile, path.join(root, "link-file.md"));
-    fs.symlinkSync(outside, path.join(root, "link-dir"));
-    fs.symlinkSync(root, path.join(root, "loop-dir"));
+    try {
+      fs.symlinkSync(secretFile, path.join(root, "link-file.md"), "file");
+      fs.symlinkSync(outside, path.join(root, "link-dir"), "dir");
+      fs.symlinkSync(root, path.join(root, "loop-dir"), "dir");
+    } catch (err: unknown) {
+      if (process.platform === "win32" && (err as NodeJS.ErrnoException)?.code === "EPERM") {
+        return; // Unprivileged Windows runner cannot create symlinks
+      }
+      throw err;
+    }
 
     const adapter = new MarkdownAdapter(root);
     const scanned = adapter.scan();
@@ -310,6 +350,7 @@ describe("Symlink, path traversal, UTF-8, and scan error protections", () => {
   });
 
   test("scan throws SCAN_IO_ERROR on unreadable subdirectory (prevents false deletes)", () => {
+    if (process.platform === "win32") return; // Windows does not enforce POSIX chmod 0o000
     if (process.getuid && process.getuid() === 0) return; // root bypasses chmod 0o000
     const dir = makeTempDir();
     const sub = path.join(dir, "restricted");
@@ -384,6 +425,7 @@ describe("External edit protection, T09 conflicts, renames, and deletion safety"
     const dir = makeTempDir();
     writeFile(dir, "alpha.md", "unique alpha body\n");
     writeFile(dir, "beta.md", "unique beta body\n");
+    const hasNonZeroInode = fs.lstatSync(path.join(dir, "alpha.md")).ino > 0;
     const adapter = new MarkdownAdapter(dir);
     adapter.scan();
 
@@ -401,15 +443,19 @@ describe("External edit protection, T09 conflicts, renames, and deletion safety"
     fs.unlinkSync(path.join(dir, "beta.md"));
 
     adapter.scan();
-    expect(adapter.getDocId("alpha-renamed.md")).toBe(alphaId);
+    if (hasNonZeroInode) {
+      expect(adapter.getDocId("alpha-renamed.md")).toBe(alphaId);
+    }
     expect(adapter.getDocId("moved/beta-moved.md")).toBe(betaId);
 
     const renames = adapter.getLastScanReport().renames;
-    expect(renames.find((r) => r.docId === alphaId)).toMatchObject({
-      from: "alpha.md",
-      to: "alpha-renamed.md",
-      via: "inode",
-    });
+    if (hasNonZeroInode) {
+      expect(renames.find((r) => r.docId === alphaId)).toMatchObject({
+        from: "alpha.md",
+        to: "alpha-renamed.md",
+        via: "inode",
+      });
+    }
     expect(renames.find((r) => r.docId === betaId)).toMatchObject({
       from: "beta.md",
       to: "moved/beta-moved.md",
@@ -539,12 +585,15 @@ describe("External edit protection, T09 conflicts, renames, and deletion safety"
     // 2. Evict brand-new never-downloaded .never-seen.md.icloud
     writeFile(dir, ".never-seen.md.icloud", "bplist00placeholder");
 
-    // 3. Evict dataless-doc.md -> sparse file (size > 0, blocks === 0)
-    const datalessPath = path.join(dir, "dataless-doc.md");
-    fs.unlinkSync(datalessPath);
-    const fd = fs.openSync(datalessPath, "w");
-    fs.ftruncateSync(fd, 8192);
-    fs.closeSync(fd);
+    // 3. Evict dataless-doc.md -> sparse file (size > 0, blocks === 0) on POSIX
+    const checkPosixDataless = process.platform !== "win32";
+    if (checkPosixDataless) {
+      const datalessPath = path.join(dir, "dataless-doc.md");
+      fs.unlinkSync(datalessPath);
+      const fd = fs.openSync(datalessPath, "w");
+      fs.ftruncateSync(fd, 8192);
+      fs.closeSync(fd);
+    }
 
     // 4. Flag hook-doc.md via custom cloud placeholder predicate
     hookEvicted = true;
@@ -556,11 +605,10 @@ describe("External edit protection, T09 conflicts, renames, and deletion safety"
     expect(scanned["never-seen.md"]).toBeUndefined();
 
     const report = adapter.getLastScanReport();
-    expect(report.preservedPlaceholders.sort()).toEqual([
-      "dataless-doc.md",
-      "hook-doc.md",
-      "icloud-doc.md",
-    ]);
+    const expectedPreserved = checkPosixDataless
+      ? ["dataless-doc.md", "hook-doc.md", "icloud-doc.md"]
+      : ["hook-doc.md", "icloud-doc.md"];
+    expect(report.preservedPlaceholders.sort()).toEqual(expectedPreserved);
     expect(report.skippedUndownloadedPlaceholders).toEqual(["never-seen.md"]);
   });
 });

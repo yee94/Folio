@@ -357,9 +357,20 @@ describe("Spec 004 C ABI acceptance (ABI01-ABI05)", () => {
       const missingLib = join(dir, `libmissing.${ext}`);
       writeFileSync(missingSrc, "unsigned int folio_abi_major(void) { return 1; }\n");
       const flags=process.platform==='win32'?[]:['-fPIC'];
+      // Windows locks a DLL while the importing process owns it, including a
+      // failed dlopen with missing symbols. Let the fixture loader exit first.
+      const rejection = (library: string) => {
+        const probe=Bun.spawnSync([process.execPath,'-e',`
+          import {loadFolioLibrary, FolioAbiError} from './core/index.ts';
+          try { loadFolioLibrary(process.argv[1]); process.exit(1) }
+          catch(error) { if(!(error instanceof FolioAbiError)) throw error; console.log(error.message) }
+        `,library],{cwd:join(import.meta.dir,'..')});
+        expect(probe.exitCode).toBe(0);
+        return probe.stdout.toString();
+      };
       const buildMissing = Bun.spawnSync(["clang", "-shared", ...flags, missingSrc, "-o", missingLib]);
       expect(buildMissing.exitCode).toBe(0);
-      expect(() => loadFolioLibrary(missingLib)).toThrow(FolioAbiError);
+      expect(rejection(missingLib)).toContain('Failed to load Folio native library');
 
       // Library with all symbols present but incompatible major version = 99
       const badMajorSrc = join(dir, "bad_major.c");
@@ -391,7 +402,7 @@ describe("Spec 004 C ABI acceptance (ABI01-ABI05)", () => {
       );
       const buildBadMajor = Bun.spawnSync(["clang", "-shared", ...flags, badMajorSrc, "-o", badMajorLib]);
       expect(buildBadMajor.exitCode).toBe(0);
-      expect(() => loadFolioLibrary(badMajorLib)).toThrow(/Incompatible Folio ABI major version/);
+      expect(rejection(badMajorLib)).toContain('Incompatible Folio ABI major version');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

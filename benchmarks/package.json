@@ -1,0 +1,19 @@
+{
+  "name": "@yee94/folio-benchmarks",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone reproducible performance benchmarks and physical lower-bound probes for Folio (specs/005).",
+  "scripts": {
+    "bench": "bun src/cli.ts --profile standard --physics --network --out results/baseline.json --md results/baseline.md",
+    "bench:quick": "bun src/cli.ts --profile quick --physics --network",
+    "bench:kernel": "bun src/cli.ts --profile standard",
+    "bench:physics": "bun src/cli.ts --only-physics",
+    "bench:network": "bun src/cli.ts --only-network",
+    "test": "bun test tests/"
+  },
+  "dependencies": {
+    "@automerge/automerge": "3.6.0",
+    "loro-crdt": "1.21.4"
+  }
+}

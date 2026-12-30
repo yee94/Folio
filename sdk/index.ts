@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { chmodSync } from "node:fs";
 import { reduce } from "../core";
+import { applyDelta } from "./delta";
 import { actorId, digest, pack, unpack, type Credentials } from "./wire";
 import type { Adapter, Change, Op, State } from "./types";
 export type * from "./types";
@@ -142,7 +143,7 @@ export class Replica {
         });
       else delete s.previous[key];
     }
-    s.state = reduce(s.state, ops);
+    s.state = applyDelta(s.state, ops);
     const wire = pack(this.c, { kind: "journal", ops });
     this.db.run("INSERT INTO blocks(hash,data) VALUES (?,?)", [
       digest(wire),
@@ -291,7 +292,7 @@ export class Replica {
               throw Error("invalid_manifest");
             remember.run(h);
           }
-          s.state = p.state;
+          s.state = reduce(p.state, []);
         } else {
           const vector = { ...s.state.vector };
           for (const op of p.ops) {
@@ -303,7 +304,7 @@ export class Replica {
               throw Error("missing_dependency");
             vector[op.actor] = op.seq;
           }
-          s.state = reduce(s.state, p.ops);
+          s.state = applyDelta(s.state, p.ops);
           const merged: Change[] = [];
           for (const key of new Set(p.ops.map((op) => op.key))) {
             const tips = s.state.heads[key],
