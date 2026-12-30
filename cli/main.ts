@@ -35,7 +35,7 @@ const write = (path: string, v: unknown, create = false) =>
     flag: create ? "wx" : "w",
     flush: true,
   });
-const usage = `folio 0.1.0-rc.1 — Bun + Blood
+const usage = `folio 0.1.0-rc.2 — Bun + Blood
   init CONFIG SPACE markdown DIRECTORY [--join INVITATION_OR_LOCAL_CONFIG]
   init CONFIG SPACE sqlite DATABASE TABLES_JSON [--join INVITATION_OR_LOCAL_CONFIG]
   invite CONFIG PRIVATE_INVITATION_FILE

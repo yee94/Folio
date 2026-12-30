@@ -18,18 +18,18 @@
 
 ```bash
 # 标准单架构构建
-docker build -f deploy/Dockerfile -t folio-server:0.1.0-rc.1 .
+docker build -f deploy/Dockerfile -t folio-server:0.1.0-rc.2 .
 
 # 本机使用 Colima 时显式指定 --context colima（不修改全局 Docker 配置）
-docker --context colima build -f deploy/Dockerfile -t folio-server:0.1.0-rc.1 .
+docker --context colima build -f deploy/Dockerfile -t folio-server:0.1.0-rc.2 .
 
 # 双架构发布构建（CI / Buildx 环境，默认推送到私有仓库或导出归档）
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   -f deploy/Dockerfile \
-  --build-arg FOLIO_VERSION=0.1.0-rc.1 \
+  --build-arg FOLIO_VERSION=0.1.0-rc.2 \
   --build-arg FOLIO_REVISION="$(git rev-parse --short HEAD)" \
-  -t ghcr.io/yee94/folio-server:0.1.0-rc.1 \
+  -t ghcr.io/yee94/folio-server:0.1.0-rc.2 \
   .
 ```
 
@@ -39,10 +39,10 @@ docker buildx build \
 
 ```bash
 # 在可拉取镜像的机器导出
-docker save ghcr.io/yee94/folio-server:0.1.0-rc.1 | gzip > folio-server-0.1.0-rc.1.tar.gz
+docker save ghcr.io/yee94/folio-server:0.1.0-rc.2 | gzip > folio-server-0.1.0-rc.2.tar.gz
 
 # 在目标主机导入
-gunzip -c folio-server-0.1.0-rc.1.tar.gz | docker load
+gunzip -c folio-server-0.1.0-rc.2.tar.gz | docker load
 ```
 
 ## 3. 启动与日常运行（Docker Compose）

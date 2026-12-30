@@ -8,7 +8,7 @@ Folio 是一个可嵌入的离线同步库。Blood 核心按因果关系合并�
 | --- | --- | --- |
 | macOS arm64、Linux x64、Windows x64 | `folio-darwin-arm64.tar.gz`、`folio-linux-x86_64.tar.gz`、`folio-windows-x64.tar.gz` | Bun CLI、SDK 和 C ABI |
 | iOS 17.4+、Apple Silicon | `folio-apple-arm64.tar.gz` | [XCFramework 和 Swift 源码](bindings/README.md) |
-| Android arm64-v8a，API 28+ | `Folio.aar` | [Kotlin 接入](bindings/android/README.md) |
+| Android arm64-v8a，API 28+ | `Folio.aar` | [Kotlin 接入](bindings/android/README.md)，Kotlin 2.0 宿主请使用 RC2 或更高版本 |
 | Linux amd64、arm64 自托管 | `folio-server-x86_64.tar.gz`、`folio-server-aarch64.tar.gz` | [Docker 离线导入](deploy/README.md) |
 
 移动端交付操作合并、实例事务和分块读取。文件访问、传输、密钥托管和应用生命周期由宿主实现。Markdown 和 SQLite 的开箱即用示例运行于桌面 Bun 宿主。
