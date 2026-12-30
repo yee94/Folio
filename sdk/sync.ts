@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { digest, limit } from "./wire";
 import type { Replica } from "./index";
 
-type Kind = "journal" | "snapshot";
+type Kind = "journal" | "snapshot" | "blob";
 interface Block {
   id: string;
   kind: Kind;
@@ -36,7 +36,7 @@ export function directory(path: string): Exchange {
       return readdirSync(path)
         .sort()
         .flatMap((file) => {
-          const match = file.match(/^([a-f0-9]{64})\.(journal|snapshot)$/);
+          const match = file.match(/^([a-f0-9]{64})\.(journal|snapshot|blob)$/);
           return match
             ? [
                 {
@@ -57,7 +57,7 @@ export function directory(path: string): Exchange {
       renameSync(tmp, target);
     },
     async get({ id, kind }) {
-      if (!valid.test(id) || !["snapshot", "journal"].includes(kind))
+      if (!valid.test(id) || !["snapshot", "journal", "blob"].includes(kind))
         throw Error("invalid_block");
       return readFileSync(join(path, `${id}.${kind}`));
     },
@@ -178,7 +178,9 @@ export async function sync(
       (x) => x.id === options.bootstrap && x.kind === "snapshot",
     );
     if (!b) throw Error("snapshot_unavailable");
-    replica.receive(await read(b), "snapshot");
+    await replica.restoreSnapshot(await read(b), (id, size) =>
+      read({ id, kind: "blob", size }),
+    );
   }
   const pending = blocks.filter(
     (b) => b.kind === "journal" && !replica.has(b.id),
@@ -212,7 +214,18 @@ export async function sync(
   }
   if (options.publishSnapshot) {
     if (missing) throw Error("missing_dependency");
-    const data = replica.snapshot();
+    let data = replica.snapshot();
+    if (data.length > 1048576) {
+      const chunks: string[] = [];
+      for (let offset = 0; offset < data.length; offset += 1048576) {
+        check();
+        const part = data.subarray(offset, offset + 1048576),
+          hash = digest(part);
+        await transport.put("blob", hash, part);
+        chunks.push(hash);
+      }
+      data = replica.snapshotManifest(digest(data), data.length, chunks);
+    }
     snapshot = digest(data);
     await transport.put("snapshot", snapshot, data);
   }

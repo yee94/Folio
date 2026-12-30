@@ -15,6 +15,7 @@ export type Credentials = {
 };
 export type Packet =
   | { kind: "journal"; ops: Op[] }
+  | { kind: "manifest"; hash: string; chunks: string[]; length: number }
   | { kind: "snapshot"; state: State; covered: string[] };
 export const limit = 64 * 1024 * 1024;
 
@@ -32,15 +33,17 @@ export function pack(c: Credentials, packet: Packet) {
     payload: body,
   });
   return Buffer.concat([
-    Buffer.of(packet.kind === "snapshot" ? 1 : 0),
+    Buffer.of(
+      packet.kind === "manifest" ? 2 : packet.kind === "snapshot" ? 1 : 0,
+    ),
     encrypted,
   ]);
 }
 
 export function unpack(c: Credentials, wire: Uint8Array): Packet {
   if (wire.length > limit + 1024 * 1024) throw Error("block_too_large");
-  if (wire[0] !== 0 && wire[0] !== 1) throw Error("invalid_kind");
-  const contentType = wire[0] ? "snapshot" : "journal";
+  const contentType = ["journal", "snapshot", "manifest"][wire[0]];
+  if (!contentType) throw Error("invalid_kind");
   const { actorId: actor, payload: body } = openSignedBatch({
     key: c.key,
     scope: c.scope,
@@ -62,6 +65,19 @@ export function unpack(c: Credentials, wire: Uint8Array): Packet {
       p.ops.some((o) => o.actor !== actor || o.scope !== c.scope)
     )
       throw Error("invalid_journal");
+  } else if (p.kind === "manifest") {
+    if (
+      !Number.isSafeInteger(p.length) ||
+      p.length < 1 ||
+      p.length > limit + 1024 * 1024 ||
+      !Array.isArray(p.chunks) ||
+      !p.chunks.length ||
+      p.chunks.length > 128 ||
+      ![p.hash, ...p.chunks].every(
+        (h) => typeof h === "string" && /^[a-f0-9]{64}$/.test(h),
+      )
+    )
+      throw Error("invalid_manifest");
   } else if (p.kind !== "snapshot" || p.state?.scope !== c.scope)
     throw Error("invalid_snapshot");
   return p;

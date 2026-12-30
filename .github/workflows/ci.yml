@@ -39,6 +39,14 @@ jobs:
           docker build -f deploy/Dockerfile -t folio-server:ci .
           bun scripts/hosted-e2e.ts
       - run: bash scripts/package.sh
+      - if: runner.os == 'Linux'
+        name: Build Android arm64 SDK and verify Kotlin against packaged classes
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$(dirname "$(realpath "$(command -v kotlinc)")"):$PATH"
+          bash bindings/scripts/build-android.sh all
+          bash bindings/scripts/build-aar.sh all
+          cp build/bindings/android/Folio.aar dist/
       - if: runner.os == 'macOS'
         run: |
           bash bindings/scripts/build-apple.sh
@@ -47,7 +55,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: native-${{ matrix.os }}
-          path: dist/*.tar.gz
+          path: dist/
           if-no-files-found: error
   windows:
     runs-on: windows-2022
@@ -128,5 +136,7 @@ jobs:
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]
           test "$(gh repo view --json visibility --jq .visibility)" = PRIVATE
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
-          sha256sum *.tar.gz > SHA256SUMS
-          gh release create "$tag" --prerelease --target "$GITHUB_SHA" --title "Folio $tag" --notes-file ../RELEASE.md *.tar.gz SHA256SUMS
+          test -s Folio.aar
+          test -s folio-apple-arm64.tar.gz
+          sha256sum *.tar.gz Folio.aar > SHA256SUMS
+          gh release create "$tag" --prerelease --target "$GITHUB_SHA" --title "Folio $tag" --notes-file ../RELEASE.md *.tar.gz Folio.aar SHA256SUMS

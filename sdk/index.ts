@@ -266,11 +266,52 @@ export class Replica {
   acknowledge(hash: string) {
     this.db.run("UPDATE blocks SET sent=1 WHERE hash=?", [hash]);
   }
+  snapshotManifest(hash: string, length: number, chunks: string[]) {
+    return pack(this.c, { kind: "manifest", hash, length, chunks });
+  }
+  async restoreSnapshot(
+    wire: Uint8Array,
+    fetchPart: (hash: string, size: number) => Promise<Uint8Array>,
+  ) {
+    if (wire[0] === 1) return this.receive(wire, "snapshot");
+    const manifest = unpack(this.c, wire);
+    if (
+      manifest.kind !== "manifest" ||
+      manifest.chunks.length !== Math.ceil(manifest.length / 1048576)
+    )
+      throw Error("invalid_manifest");
+    this.db.exec(
+      "CREATE TABLE IF NOT EXISTS partial (hash TEXT PRIMARY KEY, data BLOB NOT NULL)",
+    );
+    const bytes = Buffer.alloc(manifest.length);
+    const lookup = this.db.query("SELECT data FROM partial WHERE hash=?");
+    this.db.run(
+      "DELETE FROM partial WHERE hash NOT IN (SELECT value FROM json_each(?))",
+      [JSON.stringify(manifest.chunks)],
+    );
+    for (const [i, h] of manifest.chunks.entries()) {
+      const offset = i * 1048576,
+        size = Math.min(1048576, manifest.length - offset);
+      let part = (lookup.get(h) as { data: Uint8Array } | null)?.data;
+      if (!part || digest(part) !== h || part.length !== size) {
+        part = await fetchPart(h, size);
+        if (part.length !== size || digest(part) !== h)
+          throw Error("corrupt_chunk");
+        this.db.run("INSERT OR REPLACE INTO partial VALUES (?,?)", [h, part]);
+      }
+      bytes.set(part, offset);
+    }
+    if (digest(bytes) !== manifest.hash) throw Error("invalid_manifest");
+    const applied = this.receive(bytes, "snapshot");
+    this.db.exec("DELETE FROM partial");
+    return applied;
+  }
   receive(data: Uint8Array, expected?: "snapshot" | "journal") {
     this.capture();
     const hash = digest(data);
     if (this.has(hash)) return false;
     const p = unpack(this.c, data);
+    if (p.kind === "manifest") throw Error("use_restore_snapshot");
     if (expected && expected !== p.kind) throw Error("block_kind_mismatch");
     this.db
       .transaction(() => {

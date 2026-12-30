@@ -9,6 +9,7 @@ import {
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Database } from "bun:sqlite";
+import { randomBytes } from "node:crypto";
 import { Replica, generateIdentity, generateKey, type Adapter } from "../sdk";
 import { directory, sync } from "../sdk/sync";
 import { SQLiteAdapter } from "../adapters/sqlite";
@@ -18,6 +19,38 @@ import { digest } from "../sdk/wire";
 import { remote } from "../sdk/sync";
 
 const cleanup: (() => void)[] = [];
+test("interrupt a signed snapshot download, restart and reuse only verified chunks", async () => {
+  const { root, create, notes, exchange } = setup();
+  const body = randomBytes(2200000).toString("base64");
+  const a = create(0, notes(0)),
+    b = create(1, notes(1));
+  writeFileSync(join(root, "notes0", "large.md"), body);
+  const { snapshot } = await sync(a, exchange, { publishSnapshot: true });
+  expect(snapshot).toBeTruthy();
+  const gets: string[] = [];
+  const interrupted = {
+    ...exchange,
+    get: async (block: Parameters<typeof exchange.get>[0]) => {
+      if (block.kind === "blob") {
+        gets.push(block.id);
+        if (gets.length === 2) throw Error("disconnect");
+      }
+      return exchange.get(block);
+    },
+  };
+  await expect(sync(b, interrupted, { bootstrap: snapshot })).rejects.toThrow(
+    "disconnect",
+  );
+  expect(b.status().vector).toEqual({});
+  b.close();
+  const resumed = create(1, notes(1));
+  const result = await sync(resumed, interrupted, { bootstrap: snapshot });
+  expect(result.received).toBe(0);
+  expect(gets.filter((h) => h === gets[0])).toHaveLength(1);
+  expect(readFileSync(join(root, "notes1", "large.md"), "utf8") === body).toBe(
+    true,
+  );
+}, 30000);
 afterEach(() => {
   while (cleanup.length) cleanup.pop()!();
 });
