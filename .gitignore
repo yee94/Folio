@@ -1,0 +1,13 @@
+/.blood/
+/build/
+/dist/
+node_modules/
+.DS_Store
+.env*
+*.db*
+*.sqlite*
+*.key
+*.secret
+*.log
+/reports/
+/research_notes/
