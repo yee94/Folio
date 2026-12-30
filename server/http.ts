@@ -733,27 +733,8 @@ export function createRequestHandler(options: HttpHandlerOptions): (req: Request
           }
           if (method === 'DELETE') {
             const token = extractBearerToken(req.headers.get('authorization'))
-            let isAdmin = false
-            try {
-              store.authenticateSpace(space, token)
-            } catch (err) {
-              if (adminEnabled && authenticateAdmin(req)) {
-                isAdmin = true
-              } else {
-                throw err
-              }
-            }
+            store.authenticateSpace(space, token)
             const deleted = store.deleteBlock(space, blockId)
-            if (isAdmin) {
-              store.recordAudit({
-                requestId,
-                actor: authenticateAdmin(req) ?? 'admin',
-                action: 'block.delete',
-                space,
-                outcome: 'ok',
-                detail: `freedBytes=${deleted.freedBytes}`,
-              })
-            }
             return jsonResponse(200, deleted, requestId)
           }
           return errorResponse(405, 'method_not_allowed', 'Method not allowed', requestId)

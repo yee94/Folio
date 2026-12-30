@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { FolioStore, StoreError, toPublicSpaceView } from './store'
 import { PROTOCOL_VERSION, type SpaceMode, type SpaceStatus } from './types'
-import { isValidHex64, sha256Hex } from './validation'
+import { isValidHex64, isValidSpaceId, sha256Hex } from './validation'
 
 interface ParsedArgs {
   positionals: string[]
@@ -197,6 +197,7 @@ export async function runCli(argv: string[]): Promise<unknown> {
       if (sub === 'get') {
         const space = getStringFlag(flags, 'space')
         if (!space) throw new StoreError(400, 'missing_space', '--space is required')
+        if (!isValidSpaceId(space)) throw new StoreError(400, 'invalid_space', 'space must match ^[A-Za-z0-9_-]{1,96}$')
         return await callRemote(url, adminToken, 'GET', `/v1/spaces/${space}`)
       }
       if (sub === 'create') {
@@ -222,6 +223,7 @@ export async function runCli(argv: string[]): Promise<unknown> {
       if (sub === 'update') {
         const space = getStringFlag(flags, 'space')
         if (!space) throw new StoreError(400, 'missing_space', '--space is required')
+        if (!isValidSpaceId(space)) throw new StoreError(400, 'invalid_space', 'space must match ^[A-Za-z0-9_-]{1,96}$')
         const { tokenHash, tokenOut } = resolveTokenHash(flags, false)
         const payload = {
           mode: getStringFlag(flags, 'mode') as SpaceMode | undefined,
@@ -239,11 +241,13 @@ export async function runCli(argv: string[]): Promise<unknown> {
       if (sub === 'delete') {
         const space = getStringFlag(flags, 'space')
         if (!space) throw new StoreError(400, 'missing_space', '--space is required')
+        if (!isValidSpaceId(space)) throw new StoreError(400, 'invalid_space', 'space must match ^[A-Za-z0-9_-]{1,96}$')
         return await callRemote(url, adminToken, 'DELETE', `/v1/spaces/${space}`)
       }
       if (sub === 'purge') {
         const space = getStringFlag(flags, 'space')
         if (!space) throw new StoreError(400, 'missing_space', '--space is required')
+        if (!isValidSpaceId(space)) throw new StoreError(400, 'invalid_space', 'space must match ^[A-Za-z0-9_-]{1,96}$')
         const filter = getStringFlag(flags, 'filter') ?? 'all'
         return await callRemote(url, adminToken, 'POST', `/v1/spaces/${space}/purge`, { filter })
       }

@@ -12,3 +12,8 @@ node_modules/
 *.log
 /reports/
 /research_notes/
+**/.build/
+**/.gradle/
+**/.swiftpm/
+**/local.properties
+**/build/

@@ -33,6 +33,10 @@ jobs:
       - run: bun run check
       - run: bash bindings/scripts/build-c.sh && build/bindings/c/folio_test
       - run: bun scripts/verify-readme.ts
+      - if: runner.os == 'Linux'
+        run: |
+          docker build -f deploy/Dockerfile -t folio-server:ci .
+          bun scripts/hosted-e2e.ts
       - run: bash scripts/package.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

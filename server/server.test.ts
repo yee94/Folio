@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runCli } from './cli'
@@ -205,9 +205,16 @@ describe('Security, isolation, admin sessions, and secret redaction', () => {
     expect(getB.status).toBe(200)
     expect(new Uint8Array(await getB.arrayBuffer())).toEqual(sharedBytes)
 
-    // Path traversal & invalid scope IDs rejected
+    // Bun normalizes dot segments ('..' and '%2e%2e') to '/v1/blocks', which must not match any route (404).
+    for (const normalizedPath of ['/v1/spaces/../blocks', '/v1/spaces/%2e%2e/blocks']) {
+      const res = await fetch(`${srv.url}${normalizedPath}`, {
+        headers: { authorization: `Bearer ${tokenA}` },
+      })
+      expect(res.status).toBe(404)
+    }
+
+    // Encoded slash & invalid scope IDs are rejected with 400.
     for (const badPath of [
-      '/v1/spaces/../blocks',
       '/v1/spaces/a%2Fb/blocks',
       `/v1/spaces/${'a'.repeat(97)}/blocks`,
       '/v1/spaces/bad.space/blocks',
