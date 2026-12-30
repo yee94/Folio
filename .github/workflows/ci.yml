@@ -80,7 +80,16 @@ jobs:
           if ($LASTEXITCODE) { throw 'Native build failed' }
           bun test --timeout 30000 core/ integration/
           if ($LASTEXITCODE) { throw 'Windows tests failed' }
-          tar --exclude=.build --exclude=node_modules -czf folio-windows-x64.tar.gz build/folio.dll README.md RELEASE.md specs benchmarks package.json workspace.blood core bindings sdk cli crypto adapters server integration skills deploy scripts
+      - name: Package Windows and retest extracted contents
+        shell: pwsh
+        run: |
+          python scripts/package-windows.py
+          if ($LASTEXITCODE) { throw 'Packaging failed' }
+          Push-Location "$env:RUNNER_TEMP/folio-windows-x64"
+          try {
+            bun test --timeout 30000 integration/
+            if ($LASTEXITCODE) { throw 'Installed package verification failed' }
+          } finally { Pop-Location }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: native-windows
