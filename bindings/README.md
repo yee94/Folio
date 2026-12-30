@@ -48,14 +48,13 @@ bash bindings/scripts/test-all.sh
 
 1. **iOS Staticlib & XCFramework (`bindings/swift/`)**
    - Blood 0.0.28 supports `ios-arm64` and `ios-sim-arm64` static libraries (`--emit staticlib`); `ios-sim-x64` (Intel simulator) is not supported by Blood 0.0.28.
-   - Blood 0.0.28 emits iOS object files targeting **iOS 17.4+**, so `bindings/swift/Package.swift` and Swift link commands target `.iOS(.v17)` / `arm64-apple-ios17.4`.
-   - On macOS, static linking and full runtime execution are verified via `folio_swift_test` linked against `macos-arm64/libfolio.a`. For iOS device (`ios-arm64`) and simulator (`ios-sim-arm64`), full Swift compilation, static linking against `libfolio.a`, symbol verification, and `FolioCore.xcframework` packaging are verified; execution on a physical iOS device or booted iOS Simulator is not automated in this headless check.
+   - Blood 0.0.28 emits iOS object files targeting **iOS 17.4+**. Build the device and simulator libraries with `bash bindings/scripts/build-apple.sh`. Exercise Swift on a booted simulator with `bash scripts/test-ios-simulator.sh SIMULATOR_UUID`. Physical device verification is separate.
    - When integrating `FolioCore.xcframework` into an iOS app via Xcode/SwiftPM, attach `FolioCore.xcframework` as a binary target alongside `Sources/Folio/Folio.swift`.
 
 2. **Android JNI & Kotlin (`bindings/android/`)**
    - Blood 0.0.28 supports `android-arm64` (`arm64-v8a`) via `--emit cdylib` only (`--emit staticlib` and `android-x64` are not supported by Blood 0.0.28).
    - `build-android.sh` cross-compiles both `libfolio.so` (Blood `android-arm64` cdylib) and `libfolio_jni.so` (NDK `aarch64-linux-android28-clang`) and verifies `NEEDED: [libfolio.so]` and `SONAME: [libfolio_jni.so]`.
-   - Because `kotlinc` and `gradle` are not installed on this macOS host, Kotlin compilation and `.aar` packaging via `build.gradle.kts` are deferred to a host/CI with Gradle + Android SDK/NDK. The exact `jni/folio_jni.c` bridge is compiled and executed end-to-end against `libfolio` via OpenJDK 21 (`jvm/dev/yee94/folio/FolioJvmTest.java`).
+   - Build and verify the [Kotlin AAR](android/README.md) with `bash bindings/scripts/build-aar.sh all` after building JNI. To run both the JNI probe and packaged Kotlin tests on a booted arm64 emulator, set `KOTLIN_STDLIB_JAR` to the compiler's `kotlin-stdlib` jar and run `bash scripts/test-android-emulator.sh emulator-PORT`.
 
 3. **Linux & Windows Desktop Packaging**
    - `bindings/scripts/package-desktop.sh <target>` supports `macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, `windows-x64`, and `windows-arm64` when run on the respective native host or with a cross C linker configured via `BLOOD_CC`. On this macOS arm64 host, `macos-arm64` (and `macos-x64` cdylib) are directly verified; Linux/Windows runtime tests require Linux/Windows hosts or CI runners.

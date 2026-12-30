@@ -106,6 +106,11 @@ test("Markdown two devices: independent edits merge, overlapping edits require e
   await sync(b, exchange);
   await sync(a, exchange);
   const [conflict] = a.conflicts();
+  expect(readFileSync(file(0), "utf8")).toBe(readFileSync(file(1), "utf8"));
+  expect(conflict.ops.map((o) => o.value).sort()).toEqual([
+    "left\n",
+    "right\n",
+  ]);
   expect(conflict.branches).toEqual(b.conflicts()[0].branches);
   expect(() => a.resolve(conflict.key, [], "oops")).toThrow("stale_conflict");
   a.resolve(conflict.key, conflict.branches, "both\n");

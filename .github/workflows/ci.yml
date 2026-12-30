@@ -80,7 +80,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Native build failed' }
           bun test --timeout 30000 core/ integration/
           if ($LASTEXITCODE) { throw 'Windows tests failed' }
-          tar -czf folio-windows-x64.tar.gz build/folio.dll README.md package.json core sdk cli crypto adapters server integration
+          tar --exclude=.build --exclude=node_modules -czf folio-windows-x64.tar.gz build/folio.dll README.md RELEASE.md specs benchmarks package.json workspace.blood core bindings sdk cli crypto adapters server integration skills deploy scripts
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: native-windows

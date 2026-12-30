@@ -46,6 +46,14 @@ for (const adapter of ["markdown", "sqlite"])
         writeFileSync(join(root, "a", "note.md"), "Hello 你好");
       }
       run("init", "a.json", "example", adapter, "a", ...args);
+      expect(run("invite", "a.json", "invite.secret").containsSecrets).toBe(
+        true,
+      );
+      const invitation = JSON.parse(
+        readFileSync(join(root, "invite.secret"), "utf8"),
+      );
+      expect(Object.keys(invitation.identity)).toEqual(["publicKey"]);
+      expect(invitation.path).toBeUndefined();
       const peer = run(
         "init",
         "b.json",
@@ -54,7 +62,7 @@ for (const adapter of ["markdown", "sqlite"])
         "b",
         ...args,
         "--join",
-        "a.json",
+        "invite.secret",
       );
       writeFileSync(join(root, "b.pub"), JSON.stringify(peer));
       run("trust", "a.json", "b.pub");

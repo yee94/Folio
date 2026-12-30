@@ -5,7 +5,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, resolve, relative, isAbsolute } from "node:path";
+import { dirname, resolve, relative, isAbsolute, sep } from "node:path";
 import { Replica, generateIdentity, generateKey, type Table } from "../sdk";
 import { directory, remote, sync } from "../sdk/sync";
 import { digest } from "../sdk/wire";
@@ -25,6 +25,10 @@ type Config = {
   url?: string;
 };
 const parse = (path: string) => JSON.parse(readFileSync(path, "utf8"));
+const within = (parent: string, child: string) => {
+  const rel = relative(parent, resolve(child));
+  return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
+};
 const write = (path: string, v: unknown, create = false) =>
   writeFileSync(path, JSON.stringify(v, null, 2) + "\n", {
     mode: 0o600,
@@ -32,8 +36,9 @@ const write = (path: string, v: unknown, create = false) =>
     flush: true,
   });
 const usage = `folio 0.1.0-rc.1 — Bun + Blood
-  init CONFIG SPACE markdown DIRECTORY [--join SOURCE_CONFIG]
-  init CONFIG SPACE sqlite DATABASE TABLES_JSON [--join SOURCE_CONFIG]
+  init CONFIG SPACE markdown DIRECTORY [--join INVITATION_OR_LOCAL_CONFIG]
+  init CONFIG SPACE sqlite DATABASE TABLES_JSON [--join INVITATION_OR_LOCAL_CONFIG]
+  invite CONFIG PRIVATE_INVITATION_FILE
   trust CONFIG PEER_PUBLIC_JSON
   public CONFIG
   status|capture|conflicts CONFIG
@@ -43,7 +48,7 @@ const usage = `folio 0.1.0-rc.1 — Bun + Blood
   provision CONFIG ADMIN_TOKEN_FILE [LOCAL_ADMIN_URL]
   capabilities
 Paths in generated configs are absolute. Protect private configs and state.
---join for controlled local setup only. Trust both public identities before sharing.`;
+An invitation contains a space key and token. Deliver it privately. Never send a device config.`;
 
 export async function main(args: string[]) {
   const [cmd, file, ...values] = args;
@@ -54,6 +59,7 @@ export async function main(args: string[]) {
       adapters: ["markdown", "sqlite"],
       commands: [
         "init",
+        "invite",
         "public",
         "trust",
         "capture",
@@ -75,13 +81,30 @@ export async function main(args: string[]) {
     )
       throw Error("invalid_init");
     const path = resolve(target);
+    if (adapter === "markdown" && within(path, file))
+      throw Error("config_inside_source");
     if (
       !existsSync(path) ||
       statSync(path).isDirectory() !== (adapter === "markdown")
     )
       throw Error("target_missing_or_invalid");
-    const i = values.indexOf("--join"),
-      source: Config | undefined = i < 0 ? undefined : parse(values[i + 1]);
+    const n = adapter === "sqlite" ? 4 : 3;
+    if (
+      values.length !== n &&
+      !(values.length === n + 2 && values[n] === "--join")
+    )
+      throw Error("invalid_init");
+    const source: Config | undefined = values[n]
+      ? parse(values[n + 1])
+      : undefined;
+    if (
+      values[n] &&
+      (!source ||
+        ![source.identity?.publicKey, source.key, source.token].every(
+          (v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v),
+        ))
+    )
+      throw Error("invalid_invitation");
     if (source && (source.scope !== scope || source.adapter !== adapter))
       throw Error("scope_or_adapter_mismatch");
     if (existsSync(file + ".db") || existsSync(file))
@@ -110,12 +133,35 @@ export async function main(args: string[]) {
     throw Error("invalid_mode");
   if (cmd === "public")
     return { scope: c.scope, publicKey: c.identity.publicKey };
+  if (cmd === "invite") {
+    const dest = values[0];
+    if (
+      !dest ||
+      values.length !== 1 ||
+      (c.adapter === "markdown" && within(c.path, dest))
+    )
+      throw Error("invalid_invitation_path");
+    const { scope, adapter, tables, key, token } = c;
+    write(
+      dest,
+      {
+        scope,
+        adapter,
+        tables,
+        key,
+        token,
+        identity: { publicKey: c.identity.publicKey },
+      },
+      true,
+    );
+    return { scope, created: true, containsSecrets: true };
+  }
   if (cmd === "trust") {
     const peer = parse(values[0]);
     if (
       peer.scope !== c.scope ||
       typeof peer.publicKey !== "string" ||
-      !peer.publicKey
+      !/^[a-f0-9]{64}$/.test(peer.publicKey)
     )
       throw Error("invalid_peer");
     if (!c.writers.includes(peer.publicKey)) {
@@ -175,12 +221,10 @@ export async function main(args: string[]) {
     if (!values[0]) throw Error("destination_required");
     if (values[0] === "--server" && (!c.url || c.mode === "peer"))
       throw Error("server_config_required");
-    const rel = relative(c.path, resolve(values[0]));
     if (
       values[0] !== "--server" &&
       c.adapter === "markdown" &&
-      !isAbsolute(rel) &&
-      !rel.startsWith("..")
+      within(c.path, values[0])
     )
       throw Error("exchange_inside_source");
     const exchange =

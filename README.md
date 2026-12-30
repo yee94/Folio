@@ -4,6 +4,15 @@ Folio 是一个可嵌入的离线同步库。Blood 核心按因果关系合并�
 
 **当前为候选版。请先用数据副本试用。** 现在适合验证两端交换、冲突和恢复。尚未达到 100 倍性能目标或完成五端正式验收。规格描述的是目标范围，见[本版限制](#本版限制)。
 
+| 使用方式 | 发布附件 | 入口 |
+| --- | --- | --- |
+| macOS arm64、Linux x64、Windows x64 | `folio-darwin-arm64.tar.gz`、`folio-linux-x86_64.tar.gz`、`folio-windows-x64.tar.gz` | Bun CLI、SDK 和 C ABI |
+| iOS 17.4+、Apple Silicon | `folio-apple-arm64.tar.gz` | [XCFramework 和 Swift 源码](bindings/README.md) |
+| Android arm64-v8a，API 28+ | `Folio.aar` | [Kotlin 接入](bindings/android/README.md) |
+| Linux amd64、arm64 自托管 | `folio-server-x86_64.tar.gz`、`folio-server-aarch64.tar.gz` | [Docker 离线导入](deploy/README.md) |
+
+移动端交付操作合并、实例事务和分块读取。文件访问、传输、密钥托管和应用生命周期由宿主实现。Markdown 和 SQLite 的开箱即用示例运行于桌面 Bun 宿主。
+
 ## 开始使用
 
 从[私有发布页](https://github.com/yee94/Folio/releases)下载匹配平台的压缩包并核对 `SHA256SUMS`，解压后在目录内运行。预编译包需要 Bun 1.5.0，使用时无需 Blood 编译器。自行从源码构建还需要 [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)。
@@ -23,14 +32,15 @@ demo=$(mktemp -d)
 mkdir "$demo/a" "$demo/b"
 printf '# Folio\n\n第一篇笔记\n' > "$demo/a/note.md"
 bun cli/main.ts init "$demo/a.json" notes markdown "$demo/a"
-bun cli/main.ts init "$demo/b.json" notes markdown "$demo/b" --join "$demo/a.json" > "$demo/b.pub"
+bun cli/main.ts invite "$demo/a.json" "$demo/invite.secret"
+bun cli/main.ts init "$demo/b.json" notes markdown "$demo/b" --join "$demo/invite.secret" > "$demo/b.pub"
 bun cli/main.ts trust "$demo/a.json" "$demo/b.pub"
 bun cli/main.ts sync "$demo/a.json" "$demo/exchange"
 bun cli/main.ts sync "$demo/b.json" "$demo/exchange"
 cmp "$demo/a/note.md" "$demo/b/note.md"
 ```
 
-在 B 编辑后，再分别运行 B、A 的 `sync`。每次调用执行一轮同步。`--join` 仅供同一可信主机初始化，读取已有空间凭据并生成新设备身份。不要发送源配置给其他人。两端分开使用时只将各自的私有配置安全放到对应设备，修正本机绝对路径，首次使用前完成双方公钥核对。每份写入身份只能由一个实例持有。
+在 B 编辑后，再分别运行 B、A 的 `sync`。每次调用执行一轮同步。跨机时通过可信加密渠道把 `invite.secret` 交给 B，在 B 上运行 `init --join` 并将生成的 `b.pub` 交回 A 核对，再执行 `trust`。邀请文件含空间密钥和令牌，持有者可解密空间内容，配对后删除。不要把邀请放入交换目录或发送源配置。每份写入身份只能由一个实例持有。
 
 ### 同步两份 SQLite 数据库
 
@@ -43,7 +53,8 @@ sqlite3 "$demo/b.db" 'CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT NOT NUL
 sqlite3 "$demo/a.db" "INSERT INTO notes VALUES('n1','Folio','local only');"
 printf '%s\n' '[{"name":"notes","keys":["id"],"columns":["id","title"]}]' > "$demo/tables.json"
 bun cli/main.ts init "$demo/a.json" records sqlite "$demo/a.db" "$demo/tables.json"
-bun cli/main.ts init "$demo/b.json" records sqlite "$demo/b.db" "$demo/tables.json" --join "$demo/a.json" > "$demo/b.pub"
+bun cli/main.ts invite "$demo/a.json" "$demo/invite.secret"
+bun cli/main.ts init "$demo/b.json" records sqlite "$demo/b.db" "$demo/tables.json" --join "$demo/invite.secret" > "$demo/b.pub"
 bun cli/main.ts trust "$demo/a.json" "$demo/b.pub"
 bun cli/main.ts sync "$demo/a.json" "$demo/exchange"
 bun cli/main.ts sync "$demo/b.json" "$demo/exchange"
@@ -96,5 +107,9 @@ CLI 配置默认 `peer`。使用服务器时在首次打开元数据库之前为
 - 原生库提供合并原语。CLI 及两种适配器依赖 Bun。尚未验证真实 Runmark、Yuri 产品接入。CI 候选包不代表所有平台和性能规格达标。
 
 ## 规格与验收
+
+执行 `bun run check` 编译原生库并运行宿主测试。`bun scripts/verify-readme.ts` 在临时目录执行上面的两个示例。运行 `bun scripts/hosted-e2e.ts` 前先本地构建 `folio-server:ci` 镜像。脚本会创建两个测试空间，在服务重启后验证第二端恢复，最后移除测试容器和卷。
+
+[缩比基准报告](benchmarks/results/baseline.md) 记录 10 轮配对测量、原始耗时和置信区间。该报告使用内核测试与回环网络探针，无法推断真实公网端到端倍数。完整命令见 [benchmarks](benchmarks/README.md)。
 
 [同步模型](specs/001-离线同步与空间隔离.md) · [独立部署](specs/002-独立部署与管理及Agent接入.md) · [存储模式](specs/003-存储模式与恢复来源.md) · [原生 ABI](specs/004-跨语言嵌入接口.md) · [性能门槛](specs/005-性能极限与最终验收.md)

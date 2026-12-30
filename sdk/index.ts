@@ -154,10 +154,9 @@ export class Replica {
     const target: View = Object.create(null);
     for (const [key, tips] of Object.entries(s.state.heads)) {
       if (tips.some((o) => o.kind === "delete")) continue;
-      // Keep an existing local branch visible until the user resolves it.
-      const selected =
-        tips.find((o) => o.value === val(s.view, key)) ?? tips[0];
-      target[key] = selected.value;
+      // Blood orders concurrent tips by actor and sequence. Preserve every
+      // alternative in heads but expose the same primary value on each host.
+      target[key] = tips[0].value;
     }
     if (diff(s.view, target).length) s.intent = { from: s.view, to: target };
     this.save(s);
