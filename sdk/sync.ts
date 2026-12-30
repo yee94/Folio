@@ -1,0 +1,230 @@
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { digest, limit } from "./wire";
+import type { Replica } from "./index";
+
+type Kind = "journal" | "snapshot";
+interface Block {
+  id: string;
+  kind: Kind;
+  size: number;
+}
+export interface Exchange {
+  readonly destination: "device" | "server";
+  list(): Promise<Block[]>;
+  get(block: Block): Promise<Uint8Array>;
+  put(kind: Kind, hash: string, bytes: Uint8Array): Promise<void>;
+}
+const valid = /^[a-f0-9]{64}$/;
+const hardLimit = limit + 1024 * 1024;
+
+/** An explicitly selected directory for encrypted offline exchange. */
+export function directory(path: string): Exchange {
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+  return {
+    destination: "device",
+    async list() {
+      return readdirSync(path)
+        .sort()
+        .flatMap((file) => {
+          const match = file.match(/^([a-f0-9]{64})\.(journal|snapshot)$/);
+          return match
+            ? [
+                {
+                  id: match[1],
+                  kind: match[2] as Kind,
+                  size: statSync(join(path, file)).size,
+                },
+              ]
+            : [];
+        });
+    },
+    async put(kind, id, bytes) {
+      if (!valid.test(id) || digest(bytes) !== id) throw Error("invalid_hash");
+      const target = join(path, `${id}.${kind}`);
+      if (existsSync(target) && digest(readFileSync(target)) === id) return;
+      const tmp = join(path, `.${randomUUID()}.tmp`);
+      writeFileSync(tmp, bytes, { mode: 0o600, flag: "wx", flush: true });
+      renameSync(tmp, target);
+    },
+    async get({ id, kind }) {
+      if (!valid.test(id) || !["snapshot", "journal"].includes(kind))
+        throw Error("invalid_block");
+      return readFileSync(join(path, `${id}.${kind}`));
+    },
+  };
+}
+
+export function remote(
+  url: string,
+  scope: string,
+  token: string,
+  signal?: AbortSignal,
+): Exchange {
+  const base = new URL(url);
+  if (
+    !/^[a-zA-Z0-9_-]{1,96}$/.test(scope) ||
+    base.username ||
+    base.password ||
+    base.search ||
+    base.hash
+  )
+    throw Error("invalid_endpoint");
+  if (
+    base.protocol !== "https:" &&
+    !(
+      base.protocol === "http:" &&
+      ["localhost", "127.0.0.1", "[::1]"].includes(base.hostname)
+    )
+  )
+    throw Error("https_required");
+  const path = `${url.replace(/\/$/, "")}/v1/spaces/${scope}/blocks`;
+  async function request(id = "", body?: Uint8Array, kind?: Kind) {
+    if (id && !valid.test(id)) throw Error("invalid_hash");
+    const response = await fetch(path + (id ? "/" + id : ""), {
+      method: body ? "PUT" : "GET",
+      body,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(kind ? { "x-folio-kind": kind } : {}),
+      },
+      redirect: "error",
+      signal: AbortSignal.any([
+        AbortSignal.timeout(60000),
+        ...(signal ? [signal] : []),
+      ]),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw Error(`server_${response.status}`);
+    }
+    const chunks: Uint8Array[] = [];
+    let n = 0;
+    if (response.body)
+      for await (const chunk of response.body) {
+        n += chunk.length;
+        if (n > hardLimit) throw Error("response_too_large");
+        chunks.push(chunk);
+      }
+    return Buffer.concat(chunks);
+  }
+  return {
+    destination: "server",
+    async list() {
+      return JSON.parse((await request()).toString()).blocks;
+    },
+    get: (b) => request(b.id),
+    async put(kind, id, bytes) {
+      await request(id, bytes, kind);
+    },
+  };
+}
+
+export async function sync(
+  replica: Replica,
+  transport: Exchange,
+  options: {
+    publishSnapshot?: boolean;
+    bootstrap?: string;
+    signal?: AbortSignal;
+  } = {},
+) {
+  const { mode } = replica.status();
+  if (
+    mode === "local" ||
+    (mode === "peer" && transport.destination === "server")
+  )
+    throw Error("destination_forbidden");
+  if (
+    mode === "journal" &&
+    transport.destination === "server" &&
+    (options.publishSnapshot || options.bootstrap)
+  )
+    throw Error("snapshot_forbidden");
+  const check = () => options.signal?.throwIfAborted();
+  check();
+  const captured = replica.capture();
+  const blocks = await transport.list();
+  const known = new Set(blocks.map((b) => b.id));
+  let sent = 0,
+    received = 0,
+    snapshot: string | undefined;
+  async function read(b: Block) {
+    check();
+    if (
+      !valid.test(b.id) ||
+      !Number.isSafeInteger(b.size) ||
+      b.size <= 0 ||
+      b.size > hardLimit
+    )
+      throw Error("invalid_block");
+    const wire = await transport.get(b);
+    check();
+    if (wire.length !== b.size || digest(wire) !== b.id)
+      throw Error("corrupt_block");
+    return wire;
+  }
+  if (options.bootstrap) {
+    const b = blocks.find(
+      (x) => x.id === options.bootstrap && x.kind === "snapshot",
+    );
+    if (!b) throw Error("snapshot_unavailable");
+    replica.receive(await read(b), "snapshot");
+  }
+  const pending = blocks.filter(
+    (b) => b.kind === "journal" && !replica.has(b.id),
+  );
+  let missing = 0;
+  while (pending.length) {
+    const count = pending.length;
+    for (const b of pending.splice(0)) {
+      const bytes = await read(b);
+      try {
+        if (replica.receive(bytes, "journal")) received++;
+      } catch (e) {
+        if ((e as Error).message !== "missing_dependency") throw e;
+        pending.push(b);
+      }
+    }
+    if (pending.length === count) {
+      missing = count;
+      break;
+    }
+  }
+  for (const { hash, data } of replica.outbox(
+    transport.destination === "server",
+  )) {
+    check();
+    if (!known.has(hash)) {
+      await transport.put("journal", hash, data);
+      sent++;
+    }
+    if (transport.destination === "server") replica.acknowledge(hash);
+  }
+  if (options.publishSnapshot) {
+    if (missing) throw Error("missing_dependency");
+    const data = replica.snapshot();
+    snapshot = digest(data);
+    await transport.put("snapshot", snapshot, data);
+  }
+  return {
+    captured,
+    sent,
+    received,
+    missing,
+    snapshot,
+    confirmation:
+      transport.destination === "server" ? "server_accepted" : "exported",
+    peerApplied: "unknown",
+    ...replica.status(),
+  };
+}

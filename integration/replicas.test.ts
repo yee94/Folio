@@ -1,0 +1,232 @@
+import { test, expect, afterEach } from "bun:test";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { Database } from "bun:sqlite";
+import { Replica, generateIdentity, generateKey, type Adapter } from "../sdk";
+import { directory, sync } from "../sdk/sync";
+import { SQLiteAdapter } from "../adapters/sqlite";
+import { MarkdownAdapter } from "../adapters/markdown";
+import { startServer } from "../server";
+import { digest } from "../sdk/wire";
+import { remote } from "../sdk/sync";
+
+const cleanup: (() => void)[] = [];
+afterEach(() => {
+  while (cleanup.length) cleanup.pop()!();
+});
+function setup() {
+  const root = mkdtempSync(join(tmpdir(), "folio-qa-"));
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const ids = [generateIdentity(), generateIdentity(), generateIdentity()];
+  const key = generateKey(),
+    scope = "qa";
+  function create(
+    i: number,
+    adapter: Adapter,
+    mode: "hosted" | "peer" = "peer",
+  ) {
+    const r = new Replica({
+      file: join(root, `meta${i}.db`),
+      scope,
+      key,
+      identity: ids[i],
+      writers: ids.map((x) => x.publicKey),
+      adapter,
+      mode,
+    });
+    cleanup.push(() => r.close());
+    return r;
+  }
+  function notes(i: number) {
+    const p = join(root, "notes" + i);
+    mkdirSync(p, { recursive: true });
+    return new MarkdownAdapter(p);
+  }
+  return { root, create, notes, exchange: directory(join(root, "exchange")) };
+}
+test("Markdown two devices: independent edits merge, overlapping edits require explicit resolution, replay survives restart", async () => {
+  const { create, notes, exchange, root } = setup();
+  const a = create(0, notes(0)),
+    b = create(1, notes(1));
+  const file = (i: number) => join(root, "notes" + i, "日记.md");
+  writeFileSync(file(0), "first\nmiddle\nlast\n");
+  await sync(a, exchange);
+  await sync(b, exchange);
+  expect(readFileSync(file(1), "utf8")).toBe("first\nmiddle\nlast\n");
+  writeFileSync(file(0), "A\nmiddle\nlast\n");
+  writeFileSync(file(1), "first\nmiddle\nB\n");
+  await sync(a, exchange);
+  await sync(b, exchange);
+  await sync(a, exchange);
+  for (const i of [0, 1])
+    expect(readFileSync(file(i), "utf8")).toBe("A\nmiddle\nB\n");
+  writeFileSync(file(0), "left\n");
+  writeFileSync(file(1), "right\n");
+  await sync(a, exchange);
+  await sync(b, exchange);
+  await sync(a, exchange);
+  const [conflict] = a.conflicts();
+  expect(conflict.branches).toEqual(b.conflicts()[0].branches);
+  expect(() => a.resolve(conflict.key, [], "oops")).toThrow("stale_conflict");
+  a.resolve(conflict.key, conflict.branches, "both\n");
+  await sync(a, exchange);
+  await sync(b, exchange);
+  b.close();
+  const reopened = create(1, notes(1));
+  expect((await sync(reopened, exchange)).received).toBe(0);
+  expect(reopened.conflicts()).toEqual([]);
+  expect(readFileSync(file(1), "utf8")).toBe("both\n");
+  rmSync(file(0));
+  await sync(a, exchange);
+  await sync(reopened, exchange);
+  expect(notes(1).scan()).toEqual({});
+});
+test("SQLite physical databases: natural key idempotence, local column excluded, independent updates and deletion", async () => {
+  const { create, exchange, root } = setup();
+  const tables = [
+    {
+      name: "calls",
+      keys: ["session_id", "call_id"],
+      columns: ["session_id", "call_id", "title", "output"],
+    },
+  ];
+  function db(i: number) {
+    const path = join(root, `data${i}.db`);
+    const sql = new Database(path);
+    cleanup.push(() => sql.close());
+    sql.exec(
+      `CREATE TABLE calls(session_id TEXT,call_id TEXT,title TEXT,output TEXT,local TEXT DEFAULT 'private',PRIMARY KEY(session_id,call_id))`,
+    );
+    const r = create(i, new SQLiteAdapter(path, tables));
+    return { sql, r, read: () => sql.query("select * from calls").all() };
+  }
+  const a = db(0),
+    b = db(1);
+  a.sql.exec(`INSERT INTO calls VALUES('s','call','tool','','host-only')`);
+  await sync(a.r, exchange);
+  await sync(b.r, exchange);
+  await sync(b.r, exchange);
+  expect(b.read()).toEqual([
+    {
+      session_id: "s",
+      call_id: "call",
+      title: "tool",
+      output: "",
+      local: "private",
+    },
+  ]);
+  a.sql.exec(`UPDATE calls SET title='renamed'`);
+  b.sql.exec(`UPDATE calls SET output='done'`);
+  await sync(a.r, exchange);
+  await sync(b.r, exchange);
+  await sync(a.r, exchange);
+  expect(a.read()).toEqual([
+    {
+      session_id: "s",
+      call_id: "call",
+      title: "renamed",
+      output: "done",
+      local: "host-only",
+    },
+  ]);
+  b.sql.exec("DELETE FROM calls");
+  await sync(b.r, exchange);
+  await sync(a.r, exchange);
+  expect(a.read()).toEqual([]);
+});
+test("Signed snapshot with source offline, missing predecessor, replay and damaged block", () => {
+  const { create, notes, root } = setup(),
+    a = create(0, notes(0)),
+    b = create(1, notes(1)),
+    c = create(2, notes(2));
+  writeFileSync(join(root, "notes0", "a.md"), "one");
+  const snapshot = a.snapshot();
+  writeFileSync(join(root, "notes0", "a.md"), "two");
+  a.capture();
+  const [first, last] = [...a.outbox()];
+  a.close();
+  expect(() => b.receive(last.data)).toThrow("missing_dependency");
+  expect(b.status().vector).toEqual({});
+  const damaged = new Uint8Array(snapshot);
+  damaged[damaged.length - 1] ^= 1;
+  expect(() => b.receive(damaged)).toThrow();
+  b.receive(snapshot);
+  b.receive(last.data);
+  expect(b.receive(last.data)).toBe(false);
+  c.receive(first.data);
+  c.receive(last.data);
+  expect(notes(1).scan()).toEqual(notes(2).scan());
+  expect(b.status().vector).toEqual(c.status().vector);
+});
+test("Interrupted adapter write resumes from durable intent without reapplying remote operations", () => {
+  const { create, notes, root } = setup(),
+    a = create(0, notes(0)),
+    target = notes(1);
+  writeFileSync(join(root, "notes0", "a.md"), "survive");
+  a.capture();
+  const b = create(1, {
+    scan: () => target.scan(),
+    apply() {
+      throw Error("interrupted");
+    },
+  });
+  const data = [...a.outbox()][0].data;
+  expect(() => b.receive(data)).toThrow("interrupted");
+  expect(b.status().pendingApply).toBe(true);
+  b.close();
+  const again = create(1, target);
+  expect(again.receive(data)).toBe(false);
+  expect(target.scan()["a.md"]).toBe("survive");
+});
+test("Hosted HTTP: authenticated upload, stop both sender and server, restart, fresh client recovers", async () => {
+  const { create, notes, root } = setup(),
+    a = create(0, notes(0), "hosted"),
+    b = create(1, notes(1), "hosted");
+  const adminToken = generateKey(),
+    token = generateKey(),
+    dir = join(root, "relay");
+  let server = startServer({ dir, port: 0, host: "127.0.0.1", adminToken });
+  cleanup.push(() => server.stop());
+  const res = await fetch(`${server.url}/v1/spaces`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({
+      space: "qa",
+      tokenHash: digest(token),
+      maxBytes: 10485760,
+      mode: "hosted",
+    }),
+  });
+  expect(res.ok).toBe(true);
+  writeFileSync(
+    join(root, "notes0", "private.md"),
+    "only clients should see this!",
+  );
+  const result = await sync(a, remote(server.url, "qa", token), {
+    publishSnapshot: true,
+  });
+  expect(result.sent).toBe(1);
+  a.close();
+  server.stop();
+  server = startServer({ dir, port: 0, host: "127.0.0.1", adminToken });
+  await expect(
+    remote(server.url, "qa", generateKey()).list(),
+  ).rejects.toThrow();
+  const target = remote(server.url, "qa", token);
+  await sync(b, target, { bootstrap: result.snapshot });
+  expect(notes(1).scan()["private.md"]).toBe("only clients should see this!");
+  for (const block of await target.list())
+    expect(Buffer.from(await target.get(block)).includes("only clients")).toBe(
+      false,
+    );
+});

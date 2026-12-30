@@ -1,0 +1,16 @@
+{
+  "name": "@yee94/folio",
+  "version": "0.1.0-rc.1",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./sdk/index.ts",
+    "./markdown": "./adapters/markdown/index.ts",
+    "./sqlite": "./adapters/sqlite/index.ts"
+  },
+  "scripts": {
+    "build": "bash core/build.sh",
+    "check": "bun run build && bun test",
+    "folio": "bun cli/main.ts"
+  }
+}
