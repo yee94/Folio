@@ -100,6 +100,79 @@ export const RECOVERY_DIR_NAME = "recovery";
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
+export const NOFOLLOW_FLAG =
+  process.platform !== "win32" && typeof fs.constants.O_NOFOLLOW === "number"
+    ? fs.constants.O_NOFOLLOW
+    : 0;
+
+function sleepSyncMs(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // fallback busy wait only if SharedArrayBuffer unavailable
+    }
+  }
+}
+
+export function renameFileSync(srcPath: string, dstPath: string): void {
+  const maxAttempts = process.platform === "win32" ? 6 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      fs.renameSync(srcPath, dstPath);
+      return;
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const retryable =
+        process.platform === "win32" &&
+        (code === "EPERM" || code === "EACCES" || code === "EBUSY");
+      if (!retryable || attempt === maxAttempts) {
+        throw err;
+      }
+      sleepSyncMs(10 * attempt);
+    }
+  }
+}
+
+export function readAllFromFdSync(fd: number, sizeHint = 0): Uint8Array {
+  let pos = 0;
+  if (sizeHint > 0 && sizeHint <= 64 * 1024 * 1024) {
+    const buf = Buffer.allocUnsafe(sizeHint);
+    let offset = 0;
+    while (offset < sizeHint) {
+      const n = fs.readSync(fd, buf, offset, sizeHint - offset, pos);
+      if (n === 0) {
+        return buf.subarray(0, offset);
+      }
+      offset += n;
+      pos += n;
+    }
+    // Drain any bytes appended after fstatSync
+    const extraChunks: Uint8Array[] = [buf];
+    const chunkSize = 16 * 1024;
+    while (true) {
+      const chunk = Buffer.allocUnsafe(chunkSize);
+      const n = fs.readSync(fd, chunk, 0, chunkSize, pos);
+      if (n === 0) break;
+      pos += n;
+      extraChunks.push(chunk.subarray(0, n));
+    }
+    return extraChunks.length === 1 ? buf : Buffer.concat(extraChunks);
+  }
+
+  const chunks: Uint8Array[] = [];
+  const chunkSize = 16 * 1024;
+  while (true) {
+    const chunk = Buffer.allocUnsafe(chunkSize);
+    const n = fs.readSync(fd, chunk, 0, chunkSize, pos);
+    if (n === 0) break;
+    pos += n;
+    chunks.push(chunk.subarray(0, n));
+  }
+  return chunks.length === 0 ? new Uint8Array(0) : Buffer.concat(chunks);
+}
+
 export function sha256Utf8(content: string): string {
   return crypto.createHash("sha256").update(content, "utf8").digest("hex");
 }
@@ -130,6 +203,7 @@ export function createEmptyState(): AdapterPersistedState {
 }
 
 export function fsyncDirBestEffort(dirPath: string): void {
+  if (process.platform === "win32") return;
   let fd: number | null = null;
   try {
     fd = fs.openSync(dirPath, fs.constants.O_RDONLY);
@@ -149,7 +223,7 @@ export function readRegularFileUtf8Strict(
   fullPath: string,
   key: string,
 ): { content: string; stat: fs.Stats } {
-  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  const openFlags = fs.constants.O_RDONLY | NOFOLLOW_FLAG;
   let fd: number;
   try {
     fd = fs.openSync(fullPath, openFlags);
@@ -172,7 +246,7 @@ export function readRegularFileUtf8Strict(
     if (!stat.isFile()) {
       throw new MarkdownAdapterError("PATH_CONFLICT", `Path is not a regular file: ${key}`, { key });
     }
-    const buf = fs.readFileSync(fd);
+    const buf = readAllFromFdSync(fd, stat.size);
     let content: string;
     try {
       content = utf8Decoder.decode(buf);
@@ -205,7 +279,7 @@ export function writeTempFileSync(
     fs.constants.O_CREAT |
     fs.constants.O_EXCL |
     fs.constants.O_WRONLY |
-    (fs.constants.O_NOFOLLOW ?? 0);
+    NOFOLLOW_FLAG;
   let fd: number | null = null;
   try {
     fd = fs.openSync(tmpPath, flags, mode);
@@ -274,7 +348,7 @@ export function atomicWriteFileSync(
   writeTempFileSync(tmpPath, content, options?.mode ?? 0o644);
   try {
     options?.onAfterTempWrite?.();
-    fs.renameSync(tmpPath, targetPath);
+    renameFileSync(tmpPath, targetPath);
     fsyncDirBestEffort(parentDir);
   } catch (err) {
     // Only remove temp file if error was NOT an intentional test crash leaving temp file intact?
@@ -586,7 +660,7 @@ export function readIntentSync(
   const corruptName = `intent.corrupt-${Date.now()}.json`;
   const corruptPath = path.join(realDir, corruptName);
   try {
-    fs.renameSync(intentPath, corruptPath);
+    renameFileSync(intentPath, corruptPath);
     fsyncDirBestEffort(realDir);
   } catch {}
   return { intent: null, corruptedPath: corruptPath };

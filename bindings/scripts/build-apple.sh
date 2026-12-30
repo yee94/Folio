@@ -8,6 +8,7 @@ OUT_DIR="${FOLIO_APPLE_OUT:-$ROOT/build/bindings/apple}"
 HEADER_SRC="${FOLIO_HEADER:-$ROOT/core/folio.h}"
 RT_PREFIX="${FOLIO_RT_PREFIX:-}"
 BUILD_XCFRAMEWORK="${FOLIO_BUILD_XCFRAMEWORK:-1}"
+VERIFY_SWIFT="${FOLIO_VERIFY_SWIFT:-1}"
 
 die() {
   echo "build-apple: $*" >&2
@@ -74,5 +75,61 @@ if [ "$BUILD_XCFRAMEWORK" = "1" ]; then
   echo "build-apple: created $XCFW"
 fi
 
-echo "build-apple: exported symbols in ios-arm64/libfolio.a:"
-nm -gU "$OUT_DIR/ios-arm64/libfolio.a" | grep -E 'folio_|blood_' || true
+if [ "$VERIFY_SWIFT" = "1" ]; then
+  SWIFT_DIR="$ROOT/bindings/swift"
+  mkdir -p "$OUT_DIR/swift-macos" "$OUT_DIR/swift-ios" "$OUT_DIR/swift-ios-sim"
+
+  echo "build-apple: verifying SwiftPM build (macOS)..."
+  swift build --package-path "$SWIFT_DIR" --build-path "$OUT_DIR/spm-build" >/dev/null
+
+  echo "build-apple: building Swift macOS staticlib test executable..."
+  xcrun --sdk macosx swiftc -parse-as-library -emit-module -emit-object \
+    -module-name Folio \
+    -I "$OUT_DIR/headers" \
+    "$SWIFT_DIR/Sources/Folio/Folio.swift" \
+    -o "$OUT_DIR/swift-macos/Folio.o" \
+    -emit-module-path "$OUT_DIR/swift-macos/Folio.swiftmodule"
+
+  xcrun --sdk macosx swiftc -parse-as-library \
+    -I "$OUT_DIR/headers" -I "$OUT_DIR/swift-macos" \
+    "$SWIFT_DIR/Tests/standalone_test.swift" \
+    "$OUT_DIR/swift-macos/Folio.o" \
+    "$OUT_DIR/macos-arm64/libfolio.a" \
+    -o "$OUT_DIR/swift-macos/folio_swift_test"
+
+  echo "build-apple: cross-compiling & statically linking Swift iOS device arm64 (iOS 17.4)..."
+  xcrun --sdk iphoneos swiftc -parse-as-library -emit-module -emit-object \
+    -target arm64-apple-ios17.4 \
+    -module-name Folio \
+    -I "$OUT_DIR/headers" \
+    "$SWIFT_DIR/Sources/Folio/Folio.swift" \
+    -o "$OUT_DIR/swift-ios/Folio.o" \
+    -emit-module-path "$OUT_DIR/swift-ios/Folio.swiftmodule"
+
+  xcrun --sdk iphoneos swiftc -parse-as-library \
+    -target arm64-apple-ios17.4 \
+    -I "$OUT_DIR/headers" -I "$OUT_DIR/swift-ios" \
+    "$SWIFT_DIR/Tests/standalone_test.swift" \
+    "$OUT_DIR/swift-ios/Folio.o" \
+    "$OUT_DIR/ios-arm64/libfolio.a" \
+    -o "$OUT_DIR/swift-ios/folio_ios_device_test"
+
+  echo "build-apple: cross-compiling & statically linking Swift iOS simulator arm64 (iOS 17.4)..."
+  xcrun --sdk iphonesimulator swiftc -parse-as-library -emit-module -emit-object \
+    -target arm64-apple-ios17.4-simulator \
+    -module-name Folio \
+    -I "$OUT_DIR/headers" \
+    "$SWIFT_DIR/Sources/Folio/Folio.swift" \
+    -o "$OUT_DIR/swift-ios-sim/Folio.o" \
+    -emit-module-path "$OUT_DIR/swift-ios-sim/Folio.swiftmodule"
+
+  xcrun --sdk iphonesimulator swiftc -parse-as-library \
+    -target arm64-apple-ios17.4-simulator \
+    -I "$OUT_DIR/headers" -I "$OUT_DIR/swift-ios-sim" \
+    "$SWIFT_DIR/Tests/standalone_test.swift" \
+    "$OUT_DIR/swift-ios-sim/Folio.o" \
+    "$OUT_DIR/ios-sim-arm64/libfolio.a" \
+    -o "$OUT_DIR/swift-ios-sim/folio_ios_sim_test"
+fi
+
+echo "build-apple: done ($OUT_DIR)"

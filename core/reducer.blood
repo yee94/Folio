@@ -335,6 +335,9 @@ pub fn apply_ops_to_validated(
 ) -> State fails { ReduceError } {
     let id_index_ready: bool = false
     let id_index: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(sip_key)
+    let applied_in_batch: Vec<Op> = []
+    let batch_index_ready: bool = false
+    let batch_index: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
 
     for raw_op in move ops {
         let op = validate_and_normalize_op(move raw_op, work.scope, sip_key)?
@@ -354,8 +357,25 @@ pub fn apply_ops_to_validated(
 
         let cur = map_u64_get(work.vector, op.actor)
         if op.seq <= cur {
-            // Duplicate delivery: check against live heads for equivocation, then skip idempotently
+            // Duplicate delivery: check against live heads and any earlier op in this batch
             check_dup_equivocation(work.heads, op, mut id_index_ready, mut id_index)?
+            if !applied_in_batch.is_empty() {
+                if !batch_index_ready {
+                    for i in 0..applied_in_batch.len() {
+                        batch_index.insert(op_id_key(applied_in_batch[i].actor, applied_in_batch[i].seq), i)
+                    }
+                    batch_index_ready = true
+                }
+                let id_k = op_id_key(op.actor, op.seq)
+                if batch_index.get_view_str(id_k) is .Some(prev_idx) {
+                    if !ops_equivalent(applied_in_batch[prev_idx], op) {
+                        fail ReduceError {
+                            code: FOLIO_ERR_CONFLICT_DUP
+                            msg: "conflicting duplicate op in batch for actor '${op.actor}' seq ${op.seq}"
+                        }
+                    }
+                }
+            }
             continue
         }
 
@@ -388,6 +408,10 @@ pub fn apply_ops_to_validated(
         if id_index_ready {
             id_index.insert(op_id_key(op.actor, op.seq), op_key.clone())
         }
+        if batch_index_ready {
+            batch_index.insert(op_id_key(op.actor, op.seq), applied_in_batch.len())
+        }
+        applied_in_batch.push(op.clone())
         next_tips.push(move op)
         next_tips.sort_by { a, b => compare_ops(a, b) }
         work.heads.insert(move op_key, move next_tips)

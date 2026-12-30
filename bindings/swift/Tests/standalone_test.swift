@@ -10,7 +10,32 @@ struct SwiftFolioStandaloneTests {
         }
     }
 
+    static func runParity(scope: String, opsPath: String) throws {
+        let opsData = try Data(contentsOf: URL(fileURLWithPath: opsPath))
+        let inst = try FolioInstance(scope: scope)
+        defer { inst.close() }
+        let expectedLen = try inst.submitBatch(opsData)
+        let res = try inst.readResult(chunkSize: 64)
+        assertTrue(UInt64(res.count) == expectedLen, "parity result length mismatch")
+        try inst.commit()
+        let stateData = try inst.readState(chunkSize: 64)
+        let progressData = try inst.readProgressJSON(chunkSize: 64)
+        let stateStr = String(data: stateData, encoding: .utf8)!
+        let progressStr = String(data: progressData, encoding: .utf8)!
+        print("{\"state\":\(stateStr),\"progress\":\(progressStr)}")
+    }
+
     static func main() {
+        let args = CommandLine.arguments
+        if args.count == 4 && args[1] == "--parity" {
+            do {
+                try runParity(scope: args[2], opsPath: args[3])
+                return
+            } catch {
+                fputs("PARITY ERROR: \(error)\n", stderr)
+                exit(1)
+            }
+        }
         do {
             // 1. ABI version & capability negotiation (ABI02)
             let abi = try FolioABI.verify()

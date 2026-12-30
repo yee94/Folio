@@ -408,6 +408,11 @@ public final class FolioSerialQueueRunner: @unchecked Sendable {
         self.queue = DispatchQueue(label: label, qos: .userInitiated)
     }
 
+    private func withWorkerThread<T>(_ body: () throws -> T) throws -> T {
+        _ = blood_thread_enter()
+        return try body()
+    }
+
     public func submitAndRead(
         opsJSON: Data,
         chunkSize: Int = 65536
@@ -415,8 +420,10 @@ public final class FolioSerialQueueRunner: @unchecked Sendable {
         try await withCheckedThrowingContinuation { cont in
             queue.async {
                 do {
-                    _ = try self.instance.submitBatch(opsJSON)
-                    let data = try self.instance.readResult(chunkSize: chunkSize)
+                    let data = try self.withWorkerThread {
+                        _ = try self.instance.submitBatch(opsJSON)
+                        return try self.instance.readResult(chunkSize: chunkSize)
+                    }
                     cont.resume(returning: data)
                 } catch {
                     cont.resume(throwing: error)
@@ -429,7 +436,9 @@ public final class FolioSerialQueueRunner: @unchecked Sendable {
         try await withCheckedThrowingContinuation { cont in
             queue.async {
                 do {
-                    try self.instance.commit()
+                    try self.withWorkerThread {
+                        try self.instance.commit()
+                    }
                     cont.resume()
                 } catch {
                     cont.resume(throwing: error)
@@ -442,7 +451,9 @@ public final class FolioSerialQueueRunner: @unchecked Sendable {
         try await withCheckedThrowingContinuation { cont in
             queue.async {
                 do {
-                    let data = try self.instance.readState(chunkSize: chunkSize)
+                    let data = try self.withWorkerThread {
+                        try self.instance.readState(chunkSize: chunkSize)
+                    }
                     cont.resume(returning: data)
                 } catch {
                     cont.resume(throwing: error)
@@ -454,6 +465,7 @@ public final class FolioSerialQueueRunner: @unchecked Sendable {
     public func close() async {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             queue.async {
+                _ = blood_thread_enter()
                 self.instance.close()
                 cont.resume()
             }

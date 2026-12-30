@@ -1,0 +1,300 @@
+namespace folio
+
+priv fn test_key_a() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes(b"0123456789abcdef")
+}
+
+priv fn test_key_b() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes(b"fedcba9876543210")
+}
+
+priv fn run_json(json: str) -> str {
+    let out = reduce_json_bytes(json, test_key_a())
+    out.to_str() ?? ""
+}
+
+test "causal put overwrite and deterministic concurrent tips" {
+    let req1 = """
+    {
+      "state": {"scope": "notes", "vector": {}, "heads": {}},
+      "ops": [
+        {"scope": "notes", "actor": "dev-b", "seq": 1, "deps": {}, "key": "doc.md", "kind": "put", "value": "from-b"},
+        {"scope": "notes", "actor": "dev-a", "seq": 1, "deps": {}, "key": "doc.md", "kind": "put", "value": "from-a"}
+      ]
+    }
+    """
+    let req2 = """
+    {
+      "state": {"scope": "notes", "vector": {}, "heads": {}},
+      "ops": [
+        {"scope": "notes", "actor": "dev-a", "seq": 1, "deps": {}, "key": "doc.md", "kind": "put", "value": "from-a"},
+        {"scope": "notes", "actor": "dev-b", "seq": 1, "deps": {}, "key": "doc.md", "kind": "put", "value": "from-b"}
+      ]
+    }
+    """
+    let out1 = reduce_json_bytes(req1, test_key_a()).to_str()?
+    let out2 = reduce_json_bytes(req2, test_key_b()).to_str()?
+    assert out1 == out2
+    assert out1.contains("\"vector\":{\"dev-a\":1,\"dev-b\":1}")
+
+    // Verify ordering: dev-a comes before dev-b in heads["doc.md"]
+    let pos_a = out1.find("\"actor\":\"dev-a\"")?
+    let pos_b = out1.find("\"actor\":\"dev-b\"")?
+    assert pos_a < pos_b
+}
+
+test "own dep must equal seq minus one" {
+    // seq=1 with non-zero own dep must fail
+    let bad_seq1 = """
+    {
+      "state": {"scope": "s", "vector": {}, "heads": {}},
+      "ops": [
+        {"scope": "s", "actor": "a", "seq": 1, "deps": {"a": 1}, "key": "k", "kind": "put", "value": "v"}
+      ]
+    }
+    """
+    assert run_json(bad_seq1).contains("\"error\"")
+
+    // seq=2 missing own dep must fail
+    let bad_seq2 = """
+    {
+      "state": {"scope": "s", "vector": {"a": 1}, "heads": {}},
+      "ops": [
+        {"scope": "s", "actor": "a", "seq": 2, "deps": {}, "key": "k", "kind": "put", "value": "v"}
+      ]
+    }
+    """
+    assert run_json(bad_seq2).contains("\"error\"")
+
+    // seq=2 with wrong own dep (2 instead of 1) must fail
+    let bad_seq2_high = """
+    {
+      "state": {"scope": "s", "vector": {"a": 1}, "heads": {}},
+      "ops": [
+        {"scope": "s", "actor": "a", "seq": 2, "deps": {"a": 2}, "key": "k", "kind": "put", "value": "v"}
+      ]
+    }
+    """
+    assert run_json(bad_seq2_high).contains("\"error\"")
+
+    // seq=2 with deps.a == 1 succeeds
+    let good_seq2 = """
+    {
+      "state": {"scope": "s", "vector": {"a": 1}, "heads": {}},
+      "ops": [
+        {"scope": "s", "actor": "a", "seq": 2, "deps": {"a": 1}, "key": "k", "kind": "put", "value": "v2"}
+      ]
+    }
+    """
+    let ok_out = run_json(good_seq2)
+    assert ok_out.contains("\"state\"")
+    assert ok_out.contains("\"a\":2")
+}
+
+test "delete and resolve semantics with concurrent branches" {
+    // Concurrent delete + put keep both tips
+    let req = """
+    {
+      "state": {"scope": "s", "vector": {}, "heads": {}},
+      "ops": [
+        {"scope": "s", "actor": "a", "seq": 1, "deps": {}, "key": "k", "kind": "put", "value": "v1"},
+        {"scope": "s", "actor": "a", "seq": 2, "deps": {"a": 1}, "key": "k", "kind": "delete", "value": ""},
+        {"scope": "s", "actor": "b", "seq": 1, "deps": {"a": 1}, "key": "k", "kind": "put", "value": "edit-b"},
+        {"scope": "s", "actor": "c", "seq": 1, "deps": {"a": 1}, "key": "k", "kind": "put", "value": "edit-c"}
+      ]
+    }
+    """
+    let (st0, ops0) = parse_reduce_request(req, test_key_a())?
+    let st1 = reduce_state(move st0, move ops0, test_key_a())?
+    assert count_conflict_keys(st1) == 1
+    let .Some(tips1) = st1.heads.get_view_str("k") else { fail ReduceError { code: -1, msg: "missing k" } }
+    assert tips1.len() == 3
+    assert tips1[0].actor == "a" && tips1[0].kind is .Delete
+    assert tips1[1].actor == "b" && tips1[1].value == "edit-b"
+    assert tips1[2].actor == "c" && tips1[2].value == "edit-c"
+
+    // Resolve observing only a:2 and b:1 keeps unobserved c:1
+    let resolve_partial_json = """
+    [
+      {"scope": "s", "actor": "a", "seq": 3, "deps": {"a": 2, "b": 1}, "key": "k", "kind": "resolve", "value": "merged-ab"}
+    ]
+    """
+    let ops_p = parse_ops_json(resolve_partial_json, test_key_a())?
+    let st2 = apply_ops_to_validated(move st1, move ops_p, test_key_a())?
+    let .Some(tips2) = st2.heads.get_view_str("k") else { fail ReduceError { code: -1, msg: "missing k" } }
+    assert tips2.len() == 2
+    assert tips2[0].actor == "a" && tips2[0].seq == 3 && tips2[0].kind is .Resolve
+    assert tips2[1].actor == "c" && tips2[1].seq == 1
+
+    // Final resolve observing a:3 and c:1 collapses to single tip
+    let resolve_all_json = """
+    [
+      {"scope": "s", "actor": "b", "seq": 2, "deps": {"a": 3, "b": 1, "c": 1}, "key": "k", "kind": "resolve", "value": "final"}
+    ]
+    """
+    let ops_f = parse_ops_json(resolve_all_json, test_key_a())?
+    let st3 = apply_ops_to_validated(move st2, move ops_f, test_key_a())?
+    assert count_conflict_keys(st3) == 0
+    let .Some(tips3) = st3.heads.get_view_str("k") else { fail ReduceError { code: -1, msg: "missing k" } }
+    assert tips3.len() == 1
+    assert tips3[0].value == "final"
+}
+
+test "delete with nonempty value rejected" {
+    let bad = """
+    {
+      "state": {"scope": "s", "vector": {}, "heads": {}},
+      "ops": [
+        {"scope": "s", "actor": "a", "seq": 1, "deps": {}, "key": "k", "kind": "delete", "value": "nope"}
+      ]
+    }
+    """
+    assert run_json(bad).contains("\"error\"")
+}
+
+test "arbitrary untrusted keys roundtrip cleanly" {
+    let req = r#"
+    {
+      "state": {"scope": "scope/1:2", "vector": {}, "heads": {}},
+      "ops": [
+        {"scope": "scope/1:2", "actor": "a:1", "seq": 1, "deps": {}, "key": "", "kind": "put", "value": "empty-key"},
+        {"scope": "scope/1:2", "actor": "a:1", "seq": 2, "deps": {"a:1": 1}, "key": "__proto__", "kind": "put", "value": "proto-safe"},
+        {"scope": "scope/1:2", "actor": "a:1", "seq": 3, "deps": {"a:1": 2}, "key": "line1\n\"quoted\"\\slash\u0000nul", "kind": "put", "value": "val\u0000end"},
+        {"scope": "scope/1:2", "actor": "a:1", "seq": 4, "deps": {"a:1": 3}, "key": "中文/🚀/key", "kind": "put", "value": "🎉"}
+      ]
+    }
+    "#
+    let out = run_json(req)
+    assert out.contains("\"state\"")
+    let doc = std.json.Doc.parse(out)?
+    let .Some(st_node) = doc.root().get("state") else { fail ReduceError { code: -1, msg: "no state" } }
+    let .Some(heads_node) = st_node.get("heads") else { fail ReduceError { code: -1, msg: "no heads" } }
+    assert heads_node.len() == 4
+    assert heads_node.get("").is_some()
+    assert heads_node.get("__proto__").is_some()
+    assert heads_node.get("中文/🚀/key").is_some()
+    assert heads_node.get("line1\n\"quoted\"\\slash\u{0}nul").is_some()
+}
+
+test "scope safety and missing dep reject whole batch" {
+    let cross_scope = """
+    {
+      "state": {"scope": "tenant-a", "vector": {}, "heads": {}},
+      "ops": [
+        {"scope": "tenant-a", "actor": "a", "seq": 1, "deps": {}, "key": "k1", "kind": "put", "value": "ok"},
+        {"scope": "tenant-b", "actor": "b", "seq": 1, "deps": {}, "key": "k2", "kind": "put", "value": "bad"}
+      ]
+    }
+    """
+    assert run_json(cross_scope).contains("\"error\"")
+
+    let missing_dep = """
+    {
+      "state": {"scope": "s", "vector": {}, "heads": {}},
+      "ops": [
+        {"scope": "s", "actor": "a", "seq": 1, "deps": {}, "key": "k1", "kind": "put", "value": "ok"},
+        {"scope": "s", "actor": "b", "seq": 1, "deps": {"c": 1}, "key": "k2", "kind": "put", "value": "missing"}
+      ]
+    }
+    """
+    assert run_json(missing_dep).contains("\"error\"")
+}
+
+test "duplicate idempotency and equivocation detection" {
+    // Identical duplicate is idempotent
+    let dup_ok = """
+    {
+      "state": {"scope": "s", "vector": {}, "heads": {}},
+      "ops": [
+        {"scope": "s", "actor": "a", "seq": 1, "deps": {}, "key": "k", "kind": "put", "value": "v1"},
+        {"scope": "s", "actor": "a", "seq": 1, "deps": {}, "key": "k", "kind": "put", "value": "v1"}
+      ]
+    }
+    """
+    assert run_json(dup_ok).contains("\"state\"")
+
+    // Conflicting duplicate on live head rejected
+    let dup_bad = """
+    {
+      "state": {"scope": "s", "vector": {}, "heads": {}},
+      "ops": [
+        {"scope": "s", "actor": "a", "seq": 1, "deps": {}, "key": "k", "kind": "put", "value": "v1"},
+        {"scope": "s", "actor": "a", "seq": 1, "deps": {}, "key": "k", "kind": "put", "value": "tampered"}
+      ]
+    }
+    """
+    assert run_json(dup_bad).contains("\"error\"")
+
+    // Conflicting duplicate after overwrite in same batch rejected
+    let dup_after_overwrite = """
+    {
+      "state": {"scope": "s", "vector": {}, "heads": {}},
+      "ops": [
+        {"scope": "s", "actor": "a", "seq": 1, "deps": {}, "key": "k", "kind": "put", "value": "v1"},
+        {"scope": "s", "actor": "a", "seq": 2, "deps": {"a": 1}, "key": "k", "kind": "put", "value": "v2"},
+        {"scope": "s", "actor": "a", "seq": 1, "deps": {}, "key": "k", "kind": "put", "value": "tampered"}
+      ]
+    }
+    """
+    assert run_json(dup_after_overwrite).contains("\"error\"")
+}
+
+test "cabi instance lifecycle chunked read and stale handle rejection" {
+    assert folio_abi_major() == 1
+    assert folio_abi_minor() == 0
+    assert (folio_capabilities() & 7) == 7
+
+    let handle: u64 = 0
+    assert folio_open("space-1", mut handle) == FOLIO_OK
+    assert handle != 0
+
+    let ops = """
+    [
+      {"scope": "space-1", "actor": "a", "seq": 1, "deps": {}, "key": "k", "kind": "put", "value": "hello-world"}
+    ]
+    """
+    let total_len: u64 = 0
+    assert folio_submit_batch(handle, ops, mut total_len) == FOLIO_OK
+    assert total_len > 0
+
+    // Submitting a second batch while pending exists must return FOLIO_ERR_PENDING_EXISTS
+    let dummy_total: u64 = 0
+    assert folio_submit_batch(handle, ops, mut dummy_total) == FOLIO_ERR_PENDING_EXISTS
+
+    // Read result in 16-byte chunks
+    let acc = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    let chunk_buf: [u8; 16] = [0; 16]
+    loop (step: u64 = 0) {
+        let written: u64 = 0
+        let tot: u64 = 0
+        let rc = folio_read_result(handle, offset, mut chunk_buf, mut written, mut tot)
+        assert tot == total_len
+        assert rc == FOLIO_OK || rc == FOLIO_ERR_BUFFER_TOO_SMALL
+        if written > 0 {
+            acc.push_bytes(chunk_buf[0..written])
+            offset += written
+        }
+        if rc == FOLIO_OK {
+            break
+        }
+        assert step < 100
+        continue(step + 1)
+    }
+    let staged_str = acc.to_str()?
+    assert staged_str.contains("\"hello-world\"")
+
+    // Abort clears pending without advancing committed state
+    assert folio_abort(handle) == FOLIO_OK
+    assert folio_commit(handle) == FOLIO_ERR_NO_PENDING
+
+    // Re-submit and commit
+    assert folio_submit_batch(handle, ops, mut total_len) == FOLIO_OK
+    assert folio_commit(handle) == FOLIO_OK
+
+    // Close and verify stale handle rejection
+    assert folio_close(handle) == FOLIO_OK
+    assert folio_close(handle) == FOLIO_ERR_INVALID_HANDLE
+    assert folio_commit(handle) == FOLIO_ERR_INVALID_HANDLE
+    assert folio_submit_batch(handle, ops, mut dummy_total) == FOLIO_ERR_INVALID_HANDLE
+}

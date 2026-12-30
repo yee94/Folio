@@ -163,7 +163,97 @@ static void test_instance_lifecycle_chunked_and_reopen(void) {
     printf("[PASS] C instance tx, chunked reads, abort, stale-handle rejection, and reopen\n");
 }
 
-int main(void) {
+static int run_parity(const char *scope, const char *ops_path) {
+    FILE *fp = fopen(ops_path, "rb");
+    if (fp == NULL) {
+        fprintf(stderr, "cannot open ops file: %s\n", ops_path);
+        return 2;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return 2;
+    }
+    long fsize = ftell(fp);
+    if (fsize < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return 2;
+    }
+    uint8_t *ops = (uint8_t *)malloc((size_t)fsize + 1u);
+    if (ops == NULL) {
+        fclose(fp);
+        return 2;
+    }
+    size_t nread = fread(ops, 1u, (size_t)fsize, fp);
+    fclose(fp);
+    if (nread != (size_t)fsize) {
+        free(ops);
+        return 2;
+    }
+
+    folio_call_error_t err = {0};
+    folio_client_t client = {0};
+    int32_t rc = folio_c_open(scope, &client, &err);
+    if (rc != FOLIO_OK) {
+        free(ops);
+        fprintf(stderr, "open failed: %s\n", folio_status_name(rc));
+        return 1;
+    }
+
+    uint64_t total_len = 0;
+    rc = folio_c_submit_batch(&client, ops, nread, &total_len, &err);
+    free(ops);
+    if (rc != FOLIO_OK) {
+        folio_c_close(&client, &err);
+        fprintf(stderr, "submit failed: %s\n", folio_status_name(rc));
+        return 1;
+    }
+
+    folio_buf_t res = {0};
+    rc = folio_c_read_result(&client, 64u, &res, &err);
+    if (rc != FOLIO_OK || res.len != (size_t)total_len) {
+        folio_buf_free(&res);
+        folio_c_close(&client, &err);
+        fprintf(stderr, "read_result failed: %s\n", folio_status_name(rc));
+        return 1;
+    }
+    folio_buf_free(&res);
+
+    rc = folio_c_commit(&client, &err);
+    if (rc != FOLIO_OK) {
+        folio_c_close(&client, &err);
+        fprintf(stderr, "commit failed: %s\n", folio_status_name(rc));
+        return 1;
+    }
+
+    folio_buf_t state = {0};
+    folio_buf_t progress = {0};
+    rc = folio_c_read_state(&client, 64u, &state, &err);
+    if (rc != FOLIO_OK) {
+        folio_buf_free(&state);
+        folio_c_close(&client, &err);
+        return 1;
+    }
+    rc = folio_c_read_progress(&client, 64u, &progress, &err);
+    if (rc != FOLIO_OK) {
+        folio_buf_free(&state);
+        folio_buf_free(&progress);
+        folio_c_close(&client, &err);
+        return 1;
+    }
+
+    printf("{\"state\":%.*s,\"progress\":%.*s}\n",
+           (int)state.len, (const char *)state.data,
+           (int)progress.len, (const char *)progress.data);
+    folio_buf_free(&state);
+    folio_buf_free(&progress);
+    folio_c_close(&client, &err);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "--parity") == 0) {
+        return run_parity(argv[2], argv[3]);
+    }
     test_abi_negotiation();
     test_stateless_reduce_and_resize();
     test_instance_lifecycle_chunked_and_reopen();

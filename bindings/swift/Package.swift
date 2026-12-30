@@ -4,7 +4,8 @@ import PackageDescription
 let package = Package(
     name: "Folio",
     platforms: [
-        .iOS(.v15),
+        // Blood 0.0.28 emits iOS arm64 / ios-sim-arm64 objects targeting iOS 17.4+.
+        .iOS(.v17),
         .macOS(.v13),
     ],
     products: [

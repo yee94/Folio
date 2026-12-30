@@ -16,6 +16,7 @@ import {
   hasExactDiskCasing,
   isHiddenSegment,
   isPathWithinRoot,
+  isSamePath,
   isSelectedFileName,
   normalizeExtensions,
   resolveCanonicalRoot,
@@ -28,6 +29,7 @@ import {
   type IntentDeleteOp,
   type IntentOp,
   type IntentPutOp,
+  NOFOLLOW_FLAG,
   type RecoveryRecord,
   STATE_DIR_NAME,
   type TrackedDocument,
@@ -39,9 +41,11 @@ import {
   generateDocId,
   loadPersistedState,
   makeDeterministicId,
+  readAllFromFdSync,
   readIntentSync,
   readRegularFileUtf8Strict,
   removeRecoveryArtifact,
+  renameFileSync,
   savePersistedState,
   saveRecoveryArtifact,
   sha256Utf8,
@@ -205,7 +209,7 @@ function unlinkIfRegularFile(filePath: string): void {
 
 function cleanupEmptyParentDirs(canonicalRoot: string, filePath: string): void {
   let current = path.dirname(filePath);
-  while (current !== canonicalRoot && isPathWithinRoot(canonicalRoot, current)) {
+  while (!isSamePath(canonicalRoot, current) && isPathWithinRoot(canonicalRoot, current)) {
     let st: fs.Stats;
     try {
       st = fs.lstatSync(current);
@@ -229,8 +233,17 @@ function cleanupEmptyParentDirs(canonicalRoot: string, filePath: string): void {
   }
 }
 
-function isDatalessPlaceholder(stat: fs.Stats): boolean {
+export function isDatalessPlaceholderStat(
+  stat: Pick<fs.Stats, "size" | "blocks">,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  // On Windows, NTFS/Win32 does not populate POSIX st_blocks (libuv/Bun reports blocks === 0 for all regular files).
+  if (platform === "win32") return false;
   return typeof stat.blocks === "number" && stat.size > 0 && stat.blocks === 0;
+}
+
+function isDatalessPlaceholder(stat: fs.Stats): boolean {
+  return isDatalessPlaceholderStat(stat);
 }
 
 function upsertConflict(state: AdapterPersistedState, record: ConflictRecord): boolean {
@@ -494,7 +507,7 @@ export class MarkdownAdapter implements Adapter {
           const actualOldPath = path.join(safeParent, actualName ?? path.basename(oldFullPath));
           try {
             if (fs.lstatSync(actualOldPath).isFile()) {
-              fs.renameSync(actualOldPath, backupPath);
+              renameFileSync(actualOldPath, backupPath);
             }
           } catch {}
         }
@@ -755,8 +768,8 @@ export class MarkdownAdapter implements Adapter {
           continue;
         }
 
-        // Open with O_NOFOLLOW to prevent symlink-swap TOCTOU
-        const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+        // Open with O_NOFOLLOW on POSIX to prevent symlink-swap TOCTOU
+        const openFlags = fs.constants.O_RDONLY | NOFOLLOW_FLAG;
         let fd: number;
         try {
           fd = fs.openSync(fullPath, openFlags);
@@ -785,7 +798,7 @@ export class MarkdownAdapter implements Adapter {
             continue;
           }
 
-          const buf = fs.readFileSync(fd);
+          const buf = readAllFromFdSync(fd, fstat.size);
           let content: string;
           try {
             content = new TextDecoder("utf-8", { fatal: true }).decode(buf);
@@ -851,10 +864,10 @@ export class MarkdownAdapter implements Adapter {
     const matchedNewDocIds = new Map<string, string>();
     const consumedOld = new Set<string>();
 
-    // Pass 1: Match renames by (dev, ino)
+    // Pass 1: Match renames by (dev, ino) when filesystem provides non-zero inodes
     const oldByInode = new Map<string, TrackedDocument>();
     for (const doc of disappeared) {
-      if (doc.dev !== null && doc.ino !== null) {
+      if (doc.dev !== null && doc.ino !== null && doc.ino > 0) {
         const inodeKey = `${doc.dev}:${doc.ino}`;
         if (!oldByInode.has(inodeKey)) {
           oldByInode.set(inodeKey, doc);
@@ -863,6 +876,7 @@ export class MarkdownAdapter implements Adapter {
     }
     for (const newKey of appearedKeys) {
       const info = scannedFiles.get(newKey)!;
+      if (typeof info.stat.ino !== "number" || info.stat.ino <= 0) continue;
       const inodeKey = `${info.stat.dev}:${info.stat.ino}`;
       const match = oldByInode.get(inodeKey);
       if (match && !consumedOld.has(match.path)) {
@@ -1386,12 +1400,12 @@ export class MarkdownAdapter implements Adapter {
             try {
               const oldSt = fs.lstatSync(oldFullPath);
               if (oldSt.isFile() && !oldSt.isSymbolicLink()) {
-                fs.renameSync(oldFullPath, backupPath);
+                renameFileSync(oldFullPath, backupPath);
                 movedOld = true;
               }
             } catch {}
 
-            fs.renameSync(op.tmpPath, fullPath);
+            renameFileSync(op.tmpPath, fullPath);
             this.onCrashHook?.("after-rename", op.key);
 
             if (movedOld) {

@@ -149,10 +149,27 @@ export function resolveCanonicalRoot(directory: string): string {
   }
 }
 
+function normalizeForPathComparison(p: string): string {
+  let normalized = path.resolve(p);
+  if (process.platform === "win32") {
+    if (normalized.startsWith("\\\\?\\")) {
+      normalized = normalized.slice(4);
+    }
+    normalized = normalized.toLowerCase();
+  }
+  return normalized;
+}
+
+export function isSamePath(a: string, b: string): boolean {
+  return normalizeForPathComparison(a) === normalizeForPathComparison(b);
+}
+
 export function isPathWithinRoot(canonicalRoot: string, candidateRealPath: string): boolean {
-  if (candidateRealPath === canonicalRoot) return true;
-  const prefix = canonicalRoot.endsWith(path.sep) ? canonicalRoot : canonicalRoot + path.sep;
-  return candidateRealPath.startsWith(prefix);
+  const root = normalizeForPathComparison(canonicalRoot);
+  const candidate = normalizeForPathComparison(candidateRealPath);
+  if (candidate === root) return true;
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  return candidate.startsWith(prefix);
 }
 
 /**
