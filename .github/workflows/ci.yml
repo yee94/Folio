@@ -31,12 +31,42 @@ jobs:
         with:
           bun-version: 1.5.0
       - run: bun run check
+      - run: bash bindings/scripts/build-c.sh && build/bindings/c/folio_test
       - run: bun scripts/verify-readme.ts
       - run: bash scripts/package.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: native-${{ matrix.os }}
           path: dist/*.tar.gz
+          if-no-files-found: error
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.5.0
+      - name: Install Blood and exercise the native DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = "$env:RUNNER_TEMP/install.ps1"
+          Invoke-WebRequest 'https://raw.githubusercontent.com/anomalyco/blood/c3b7430d145ebedb7248e0b92a86780d14c8c211/tools/install/install.ps1' -OutFile $installer
+          pwsh -File $installer -Version 0.0.28 -InstallRoot "$env:RUNNER_TEMP/blood" -NoPathUpdate
+          if ($LASTEXITCODE) { throw 'Install failed' }
+          New-Item -ItemType Directory -Force build | Out-Null
+          & "$env:RUNNER_TEMP/blood/bin/blood.exe" build folio_core --release --emit cdylib -o build/folio.dll
+          if ($LASTEXITCODE) { throw 'Native build failed' }
+          bun test --timeout 30000 core/ integration/
+          if ($LASTEXITCODE) { throw 'Windows tests failed' }
+          tar -czf folio-windows-x64.tar.gz build/folio.dll README.md package.json core sdk cli crypto adapters server integration
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-windows
+          path: folio-windows-x64.tar.gz
           if-no-files-found: error
   container:
     strategy:
@@ -65,7 +95,7 @@ jobs:
           if-no-files-found: error
   candidate:
     if: github.event_name == 'workflow_dispatch' && inputs.candidate && github.ref == 'refs/heads/main'
-    needs: [native, container]
+    needs: [native, windows, container]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

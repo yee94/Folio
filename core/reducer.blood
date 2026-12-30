@@ -1,0 +1,412 @@
+namespace folio
+
+pub const MAX_SAFE_INT: u64 = 9_007_199_254_740_991
+
+pub const FOLIO_OK: i32 = 0
+pub const FOLIO_ERR_INVALID_ARG: i32 = -1
+pub const FOLIO_ERR_BUFFER_TOO_SMALL: i32 = -2
+pub const FOLIO_ERR_INVALID_HANDLE: i32 = -3
+pub const FOLIO_ERR_BUSY: i32 = -4
+pub const FOLIO_ERR_MALFORMED_JSON: i32 = -5
+pub const FOLIO_ERR_SCOPE_MISMATCH: i32 = -6
+pub const FOLIO_ERR_MISSING_DEPS: i32 = -7
+pub const FOLIO_ERR_INVALID_STATE: i32 = -8
+pub const FOLIO_ERR_NO_PENDING: i32 = -9
+pub const FOLIO_ERR_PENDING_EXISTS: i32 = -10
+pub const FOLIO_ERR_CONFLICT_DUP: i32 = -11
+pub const FOLIO_ERR_INTERNAL: i32 = -12
+
+pub const FOLIO_CAP_JSON_REDUCE: u64 = 1
+pub const FOLIO_CAP_INSTANCE_TX: u64 = 2
+pub const FOLIO_CAP_CHUNKED_READ: u64 = 4
+
+@derive(Copy, Eq, Ord, Show)
+pub enum OpKind {
+    Put
+    Delete
+    Resolve
+}
+
+pub fn OpKind.as_str(k: OpKind) -> str {
+    match k {
+        .Put => "put"
+        .Delete => "delete"
+        .Resolve => "resolve"
+    }
+}
+
+pub fn parse_op_kind(s: str) -> Option<OpKind> {
+    match s {
+        "put" => .Some(.Put)
+        "delete" => .Some(.Delete)
+        "resolve" => .Some(.Resolve)
+        _ => .None
+    }
+}
+
+pub struct Op {
+    pub scope: str
+    pub actor: str
+    pub seq: u64
+    pub deps: std.SecureMap<str, u64>
+    pub key: str
+    pub kind: OpKind
+    pub value: str
+}
+
+pub struct State {
+    pub scope: str
+    pub vector: std.SecureMap<str, u64>
+    pub heads: std.SecureMap<str, Vec<Op>>
+}
+
+@derive(Eq, Show)
+pub struct ReduceError {
+    pub code: i32
+    pub msg: str
+}
+
+pub fn State.empty(scope: str, sip_key: std.crypto.SipKey) -> State {
+    State {
+        scope: scope.clone()
+        vector: std.SecureMap.with_key<str, u64>(sip_key)
+        heads: std.SecureMap.with_key<str, Vec<Op>>(sip_key)
+    }
+}
+
+pub fn map_u64_get(m: std.SecureMap<str, u64>, key: str) -> u64 {
+    if m.get_view_str(key) is .Some(v) {
+        v
+    } else {
+        0
+    }
+}
+
+priv fn op_id_key(actor: str, seq: u64) -> str {
+    "${actor.len()}:$actor:$seq"
+}
+
+pub fn compare_ops(a: Op, b: Op) -> Ordering {
+    let c = std.text.cmp(a.actor, b.actor)
+    if c is .Equal {
+        if a.seq < b.seq {
+            .Less
+        } else if a.seq > b.seq {
+            .Greater
+        } else {
+            .Equal
+        }
+    } else {
+        c
+    }
+}
+
+pub fn deps_equivalent(a: std.SecureMap<str, u64>, b: std.SecureMap<str, u64>) -> bool {
+    let a_keys = a.keys_view()
+    let a_vals = a.values_view()
+    for i in 0..a_keys.len() {
+        if a_vals[i] != map_u64_get(b, a_keys[i]) {
+            return false
+        }
+    }
+    let b_keys = b.keys_view()
+    let b_vals = b.values_view()
+    for i in 0..b_keys.len() {
+        if b_vals[i] != map_u64_get(a, b_keys[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn ops_equivalent(a: Op, b: Op) -> bool {
+    a.scope == b.scope
+        && a.actor == b.actor
+        && a.seq == b.seq
+        && a.key == b.key
+        && a.kind == b.kind
+        && a.value == b.value
+        && deps_equivalent(a.deps, b.deps)
+}
+
+priv fn canonicalize_counter_map(
+    m: std.SecureMap<str, u64>,
+    sip_key: std.crypto.SipKey,
+    what: str,
+    err_code: i32,
+) -> std.SecureMap<str, u64> fails { ReduceError } {
+    let out: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let keys = m.keys_view()
+    let vals = m.values_view()
+    for i in 0..keys.len() {
+        if keys[i].is_empty() {
+            fail ReduceError { code: err_code, msg: "$what actor must be nonempty" }
+        }
+        if vals[i] > MAX_SAFE_INT {
+            fail ReduceError { code: err_code, msg: "$what counter exceeds safe integer limit" }
+        }
+        if vals[i] > 0 {
+            out.insert(keys[i].clone(), vals[i])
+        }
+    }
+    out
+}
+
+pub fn validate_and_normalize_op(
+    move op: Op,
+    expected_scope: str,
+    sip_key: std.crypto.SipKey,
+) -> Op fails { ReduceError } {
+    if op.scope.is_empty() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "op scope must be nonempty" }
+    }
+    if op.scope != expected_scope {
+        fail ReduceError {
+            code: FOLIO_ERR_SCOPE_MISMATCH
+            msg: "op scope mismatch: expected '${expected_scope}', got '${op.scope}'"
+        }
+    }
+    if op.actor.is_empty() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "op actor must be nonempty" }
+    }
+    if op.seq == 0 || op.seq > MAX_SAFE_INT {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "op seq must be a positive safe integer" }
+    }
+    if op.kind is .Delete && !op.value.is_empty() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "delete op must have empty value" }
+    }
+    let clean_deps = canonicalize_counter_map(op.deps, sip_key, "op dep", FOLIO_ERR_MALFORMED_JSON)?
+    let own_dep = map_u64_get(clean_deps, op.actor)
+    if own_dep != op.seq - 1 {
+        fail ReduceError {
+            code: FOLIO_ERR_INVALID_STATE
+            msg: "op own dep must equal seq - 1 for actor '${op.actor}' (expected ${op.seq - 1}, got $own_dep)"
+        }
+    }
+    Op {
+        scope: move op.scope
+        actor: move op.actor
+        seq: op.seq
+        deps: move clean_deps
+        key: move op.key
+        kind: op.kind
+        value: move op.value
+    }
+}
+
+pub fn normalize_and_validate_state(move st: State, sip_key: std.crypto.SipKey) -> State fails { ReduceError } {
+    if st.scope.is_empty() {
+        fail ReduceError { code: FOLIO_ERR_INVALID_STATE, msg: "state scope must be nonempty" }
+    }
+
+    let clean_vec = canonicalize_counter_map(st.vector, sip_key, "state vector", FOLIO_ERR_INVALID_STATE)?
+    let clean_heads: std.SecureMap<str, Vec<Op>> = std.SecureMap.with_key<str, Vec<Op>>(sip_key)
+    let seen_ids: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(sip_key)
+
+    let h_keys = st.heads.keys_view()
+    let h_vals = st.heads.values_view()
+    for i in 0..h_keys.len() {
+        let key_ref = h_keys[i]
+        let ops_ref = h_vals[i]
+        if ops_ref.is_empty() {
+            continue
+        }
+        let sorted: Vec<Op> = Vec.with_capacity(ops_ref.len())
+        for j in 0..ops_ref.len() {
+            let h = validate_and_normalize_op(ops_ref[j].clone(), st.scope, sip_key)?
+            if h.key != key_ref {
+                fail ReduceError { code: FOLIO_ERR_INVALID_STATE, msg: "head op key does not match heads map key" }
+            }
+            if h.seq > map_u64_get(clean_vec, h.actor) {
+                fail ReduceError { code: FOLIO_ERR_INVALID_STATE, msg: "head op seq exceeds state vector" }
+            }
+            let d_keys = h.deps.keys_view()
+            let d_vals = h.deps.values_view()
+            for k in 0..d_keys.len() {
+                if d_vals[k] > map_u64_get(clean_vec, d_keys[k]) {
+                    fail ReduceError { code: FOLIO_ERR_INVALID_STATE, msg: "head op dep exceeds state vector" }
+                }
+            }
+            sorted.push(move h)
+        }
+        sorted.sort_by { a, b => compare_ops(a, b) }
+
+        // Deduplicate identical (actor, seq) and reject conflicting duplicates within the same key
+        let dedup: Vec<Op> = Vec.with_capacity(sorted.len())
+        for j in 0..sorted.len() {
+            if !dedup.is_empty() {
+                let prev_idx = dedup.len() - 1
+                if dedup[prev_idx].actor == sorted[j].actor && dedup[prev_idx].seq == sorted[j].seq {
+                    if !ops_equivalent(dedup[prev_idx], sorted[j]) {
+                        fail ReduceError { code: FOLIO_ERR_INVALID_STATE, msg: "conflicting duplicate head for actor/seq" }
+                    }
+                    continue
+                }
+            }
+            dedup.push(sorted[j].clone())
+        }
+
+        // Keep only causal maxima (prune any tip dominated by another tip in the same key)
+        let maxima: Vec<Op> = Vec.with_capacity(dedup.len())
+        for j in 0..dedup.len() {
+            let dominated = for k in 0..dedup.len() {
+                if k != j && dedup[j].seq <= map_u64_get(dedup[k].deps, dedup[j].actor) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dominated {
+                let id_k = op_id_key(dedup[j].actor, dedup[j].seq)
+                if seen_ids.get_view_str(id_k) is .Some(prev_key) {
+                    if prev_key != key_ref {
+                        fail ReduceError {
+                            code: FOLIO_ERR_INVALID_STATE
+                            msg: "duplicate actor/seq across distinct keys in state heads"
+                        }
+                    }
+                } else {
+                    seen_ids.insert(move id_k, key_ref.clone())
+                }
+                maxima.push(dedup[j].clone())
+            }
+        }
+        if !maxima.is_empty() {
+            clean_heads.insert(key_ref.clone(), move maxima)
+        }
+    }
+
+    State {
+        scope: st.scope.clone()
+        vector: move clean_vec
+        heads: move clean_heads
+    }
+}
+
+priv fn check_dup_equivocation(
+    heads: std.SecureMap<str, Vec<Op>>,
+    op: Op,
+    mut id_index_ready: bool,
+    mut id_index: std.SecureMap<str, str>,
+) fails { ReduceError } {
+    // O(1) fast path: check op's own key first
+    if heads.get_view_str(op.key) is .Some(tips) {
+        for i in 0..tips.len() {
+            if tips[i].actor == op.actor && tips[i].seq == op.seq {
+                if !ops_equivalent(tips[i], op) {
+                    fail ReduceError {
+                        code: FOLIO_ERR_CONFLICT_DUP
+                        msg: "conflicting duplicate op for actor '${op.actor}' seq ${op.seq}"
+                    }
+                }
+                return
+            }
+        }
+    }
+    // Lazy O(1)-amortized cross-key equivocation check against live tips
+    if !id_index_ready {
+        let keys = heads.keys_view()
+        let vals = heads.values_view()
+        for i in 0..keys.len() {
+            let tips = vals[i]
+            for j in 0..tips.len() {
+                id_index.insert(op_id_key(tips[j].actor, tips[j].seq), keys[i].clone())
+            }
+        }
+        id_index_ready = true
+    }
+    let id_k = op_id_key(op.actor, op.seq)
+    if id_index.get_view_str(id_k) is .Some(existing_key) {
+        if existing_key != op.key {
+            fail ReduceError {
+                code: FOLIO_ERR_CONFLICT_DUP
+                msg: "conflicting duplicate op on different key for actor '${op.actor}' seq ${op.seq}"
+            }
+        }
+    }
+}
+
+/// Applies `ops` atomically to a validated `work` State (consumes `work`; caller
+/// keeps original State untouched if this fails).
+pub fn apply_ops_to_validated(
+    move work: State,
+    move ops: Vec<Op>,
+    sip_key: std.crypto.SipKey,
+) -> State fails { ReduceError } {
+    let id_index_ready: bool = false
+    let id_index: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(sip_key)
+
+    for raw_op in move ops {
+        let op = validate_and_normalize_op(move raw_op, work.scope, sip_key)?
+
+        // Verify all causal dependencies are satisfied by current vector
+        let d_keys = op.deps.keys_view()
+        let d_vals = op.deps.values_view()
+        for i in 0..d_keys.len() {
+            let have = map_u64_get(work.vector, d_keys[i])
+            if d_vals[i] > have {
+                fail ReduceError {
+                    code: FOLIO_ERR_MISSING_DEPS
+                    msg: "missing dependency: actor '${d_keys[i]}' requires seq ${d_vals[i]}, have $have"
+                }
+            }
+        }
+
+        let cur = map_u64_get(work.vector, op.actor)
+        if op.seq <= cur {
+            // Duplicate delivery: check against live heads for equivocation, then skip idempotently
+            check_dup_equivocation(work.heads, op, mut id_index_ready, mut id_index)?
+            continue
+        }
+
+        if op.seq != cur + 1 {
+            fail ReduceError {
+                code: FOLIO_ERR_MISSING_DEPS
+                msg: "missing sequence gap for actor '${op.actor}': expected ${cur + 1}, got ${op.seq}"
+            }
+        }
+
+        // Advance vector for actor
+        work.vector.insert(op.actor.clone(), op.seq)
+
+        // Update MV-register tips for op.key:
+        // keep all existing tips NOT dominated by op.deps, then insert op and sort by (actor, seq).
+        let next_tips: Vec<Op> = []
+        if work.heads.get_view_str(op.key) is .Some(existing) {
+            for i in 0..existing.len() {
+                let tip = existing[i]
+                let obs = map_u64_get(op.deps, tip.actor)
+                if tip.seq > obs {
+                    next_tips.push(tip.clone())
+                } else if id_index_ready {
+                    // Lazy index maintenance: removed tip is no longer live
+                    let _ = id_index.remove(op_id_key(tip.actor, tip.seq))
+                }
+            }
+        }
+        let op_key = op.key.clone()
+        if id_index_ready {
+            id_index.insert(op_id_key(op.actor, op.seq), op_key.clone())
+        }
+        next_tips.push(move op)
+        next_tips.sort_by { a, b => compare_ops(a, b) }
+        work.heads.insert(move op_key, move next_tips)
+    }
+    work
+}
+
+pub fn reduce_state(move st: State, move ops: Vec<Op>, sip_key: std.crypto.SipKey) -> State fails { ReduceError } {
+    let validated = normalize_and_validate_state(move st, sip_key)?
+    apply_ops_to_validated(move validated, move ops, sip_key)?
+}
+
+pub fn count_conflict_keys(st: State) -> u64 {
+    let count: u64 = 0
+    let vals = st.heads.values_view()
+    for i in 0..vals.len() {
+        if vals[i].len() > 1 {
+            count += 1
+        }
+    }
+    count
+}

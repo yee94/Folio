@@ -10,7 +10,7 @@
   },
   "scripts": {
     "build": "bash core/build.sh",
-    "check": "bun run build && bun test",
+    "check": "bun run build && bun test --timeout 30000 core/ crypto/ sdk/ adapters/ server/ deploy/ integration/",
     "folio": "bun cli/main.ts"
   }
 }

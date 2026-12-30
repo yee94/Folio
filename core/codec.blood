@@ -1,0 +1,269 @@
+namespace folio
+
+priv fn parse_u64_counter(node: std.json.DocNode, what: str) -> u64 fails { ReduceError } {
+    let .Some(v) = node.as_u64() else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "expected non-negative integer for $what" }
+    }
+    if v > MAX_SAFE_INT {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "counter exceeds safe integer limit for $what" }
+    }
+    v
+}
+
+priv fn parse_counter_map(
+    node: std.json.DocNode,
+    sip_key: std.crypto.SipKey,
+    what: str,
+) -> std.SecureMap<str, u64> fails { ReduceError } {
+    if !node.is_object() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "expected object for $what" }
+    }
+    let out: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let it = node.fields()
+    while it.next(node) is .Some(f) {
+        let k = f.key_str()
+        let v = parse_u64_counter(f.value, what)?
+        if k.is_empty() {
+            fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "actor key must be nonempty in $what" }
+        }
+        if v == 0 {
+            let _ = out.remove(k)
+        } else {
+            out.insert(move k, v)
+        }
+    }
+    out
+}
+
+priv fn parse_req_str(obj: std.json.DocNode, field: str, ctx: str) -> str fails { ReduceError } {
+    let .Some(v) = obj.get(field) else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing required field '$field' in $ctx" }
+    }
+    let .Some(s) = v.as_str() else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "expected string for '$field' in $ctx" }
+    }
+    s
+}
+
+priv fn parse_op_node(node: std.json.DocNode, sip_key: std.crypto.SipKey) -> Op fails { ReduceError } {
+    if !node.is_object() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "op must be a JSON object" }
+    }
+    let scope = parse_req_str(node, "scope", "op")?
+    let actor = parse_req_str(node, "actor", "op")?
+    let .Some(seq_node) = node.get("seq") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing required field 'seq' in op" }
+    }
+    let seq = parse_u64_counter(seq_node, "op.seq")?
+    let .Some(deps_node) = node.get("deps") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing required field 'deps' in op" }
+    }
+    let deps = parse_counter_map(deps_node, sip_key, "op.deps")?
+    let key = parse_req_str(node, "key", "op")?
+    let kind_str = parse_req_str(node, "kind", "op")?
+    let .Some(kind) = parse_op_kind(kind_str) else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "invalid op kind '$kind_str'" }
+    }
+    let value = parse_req_str(node, "value", "op")?
+    Op {
+        scope: move scope
+        actor: move actor
+        seq: seq
+        deps: move deps
+        key: move key
+        kind: kind
+        value: move value
+    }
+}
+
+priv fn parse_op_array(node: std.json.DocNode, sip_key: std.crypto.SipKey, ctx: str) -> Vec<Op> fails { ReduceError } {
+    if !node.is_array() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "expected array for $ctx" }
+    }
+    let out: Vec<Op> = Vec.with_capacity(node.len())
+    let it = node.elems()
+    while it.next(node) is .Some(elem) {
+        let op = parse_op_node(elem, sip_key)?
+        out.push(move op)
+    }
+    out
+}
+
+priv fn parse_state_node(node: std.json.DocNode, sip_key: std.crypto.SipKey) -> State fails { ReduceError } {
+    if !node.is_object() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "state must be a JSON object" }
+    }
+    let scope = parse_req_str(node, "scope", "state")?
+    let .Some(vec_node) = node.get("vector") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing required field 'vector' in state" }
+    }
+    let vector = parse_counter_map(vec_node, sip_key, "state.vector")?
+    let .Some(heads_node) = node.get("heads") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing required field 'heads' in state" }
+    }
+    if !heads_node.is_object() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "expected object for state.heads" }
+    }
+    let heads: std.SecureMap<str, Vec<Op>> = std.SecureMap.with_key<str, Vec<Op>>(sip_key)
+    let it = heads_node.fields()
+    while it.next(heads_node) is .Some(f) {
+        let k = f.key_str()
+        let ops = parse_op_array(f.value, sip_key, "state.heads[key]")?
+        heads.insert(move k, move ops)
+    }
+    State {
+        scope: move scope
+        vector: move vector
+        heads: move heads
+    }
+}
+
+pub fn parse_reduce_request(bytes: [u8], sip_key: std.crypto.SipKey) -> (State, Vec<Op>) fails { ReduceError } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch {
+        std.json.Bad { .. } => fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "malformed JSON input" }
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "reduce input must be a JSON object" }
+    }
+    let .Some(st_node) = root.get("state") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing required field 'state'" }
+    }
+    let .Some(ops_node) = root.get("ops") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing required field 'ops'" }
+    }
+    let st = parse_state_node(st_node, sip_key)?
+    let ops = parse_op_array(ops_node, sip_key, "ops")?
+    (move st, move ops)
+}
+
+pub fn parse_state_json(bytes: [u8], sip_key: std.crypto.SipKey) -> State fails { ReduceError } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch {
+        std.json.Bad { .. } => fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "malformed JSON state" }
+    }
+    parse_state_node(doc.root(), sip_key)?
+}
+
+pub fn parse_ops_json(bytes: [u8], sip_key: std.crypto.SipKey) -> Vec<Op> fails { ReduceError } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch {
+        std.json.Bad { .. } => fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "malformed JSON ops" }
+    }
+    parse_op_array(doc.root(), sip_key, "ops")?
+}
+
+priv fn sorted_u64_indices(m: std.SecureMap<str, u64>) -> Vec<u64> {
+    let keys = m.keys_view()
+    let idxs: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        idxs.push(i)
+    }
+    idxs.sort_by { a, b => std.text.cmp(keys[a], keys[b]) }
+    idxs
+}
+
+priv fn sorted_heads_indices(m: std.SecureMap<str, Vec<Op>>) -> Vec<u64> {
+    let keys = m.keys_view()
+    let idxs: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        idxs.push(i)
+    }
+    idxs.sort_by { a, b => std.text.cmp(keys[a], keys[b]) }
+    idxs
+}
+
+priv fn write_counter_map(mut w: std.json.Writer, m: std.SecureMap<str, u64>) {
+    let keys = m.keys_view()
+    let vals = m.values_view()
+    let order = sorted_u64_indices(m)
+    w.begin_object()
+    for i in 0..order.len() {
+        let idx = order[i]
+        w.field_u64(keys[idx], vals[idx])
+    }
+    w.end_object()
+}
+
+priv fn write_op(mut w: std.json.Writer, op: Op) {
+    w.begin_object()
+    w.field_str("scope", op.scope)
+    w.field_str("actor", op.actor)
+    w.field_u64("seq", op.seq)
+    w.key("deps")
+    write_counter_map(mut w, op.deps)
+    w.field_str("key", op.key)
+    w.field_str("kind", op.kind.as_str())
+    w.field_str("value", op.value)
+    w.end_object()
+}
+
+priv fn write_state(mut w: std.json.Writer, st: State) {
+    w.begin_object()
+    w.field_str("scope", st.scope)
+    w.key("vector")
+    write_counter_map(mut w, st.vector)
+    w.key("heads")
+    let keys = st.heads.keys_view()
+    let vals = st.heads.values_view()
+    let order = sorted_heads_indices(st.heads)
+    w.begin_object()
+    for i in 0..order.len() {
+        let idx = order[i]
+        w.key(keys[idx])
+        w.begin_array()
+        let tips = vals[idx]
+        for j in 0..tips.len() {
+            write_op(mut w, tips[j])
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.end_object()
+}
+
+pub fn encode_state_result(st: State) -> std.bytes.Bytes {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("state")
+    write_state(mut w, st)
+    w.end_object()
+    w.finish_bytes()
+}
+
+pub fn encode_state_only(st: State) -> std.bytes.Bytes {
+    let w = std.json.Writer.with_capacity(256)
+    write_state(mut w, st)
+    w.finish_bytes()
+}
+
+pub fn encode_error_result(msg: str) -> std.bytes.Bytes {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_str("error", msg)
+    w.end_object()
+    w.finish_bytes()
+}
+
+pub fn encode_progress(st: State, pending: bool, committed_batches: u64) -> std.bytes.Bytes {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("scope", st.scope)
+    w.key("vector")
+    write_counter_map(mut w, st.vector)
+    w.field_u64("headKeys", st.heads.len())
+    w.field_u64("conflictKeys", count_conflict_keys(st))
+    w.field_bool("pending", pending)
+    w.field_u64("committedBatches", committed_batches)
+    w.end_object()
+    w.finish_bytes()
+}
+
+pub fn reduce_json_bytes(input: [u8], sip_key: std.crypto.SipKey) -> std.bytes.Bytes {
+    let res: Result<State, ReduceError> = try {
+        let (st, ops) = parse_reduce_request(input, sip_key)?
+        reduce_state(move st, move ops, sip_key)?
+    }
+    match move res {
+        .Ok(next_st) => encode_state_result(next_st)
+        .Err(err) => encode_error_result(err.msg)
+    }
+}

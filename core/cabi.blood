@@ -1,0 +1,302 @@
+namespace folio
+
+priv struct Instance {
+    sip_key: std.crypto.SipKey
+    committed: State
+    pending_state: Option<State>
+    last_result: Option<std.bytes.Bytes>
+    cached_state_json: Option<std.bytes.Bytes>
+    cached_progress_json: Option<std.bytes.Bytes>
+    committed_batches: u64
+}
+
+priv fn make_sip_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    std.crypto.SipKey.random() catch {
+        std.os.Errno { .. } => std.crypto.SipKey.from_bytes(b"folio-fallback01")
+    }
+}
+
+priv fn copy_chunk(
+    src: [u8],
+    offset: u64,
+    mut out: [u8],
+    mut out_written: u64,
+    mut out_total_len: u64,
+) -> i32 {
+    let total = src.len()
+    out_total_len = total
+    if offset > total {
+        out_written = 0
+        return FOLIO_ERR_INVALID_ARG
+    }
+    let rem = total - offset
+    if rem == 0 {
+        out_written = 0
+        return FOLIO_OK
+    }
+    let n = std.slice.copy_from(mut out, src[offset..total])
+    out_written = n
+    if offset + n < total {
+        FOLIO_ERR_BUFFER_TOO_SMALL
+    } else {
+        FOLIO_OK
+    }
+}
+
+@export("folio_abi_major")
+pub fn folio_abi_major() -> u32 { 1 }
+
+@export("folio_abi_minor")
+pub fn folio_abi_minor() -> u32 { 0 }
+
+@export("folio_capabilities")
+pub fn folio_capabilities() -> u64 {
+    FOLIO_CAP_JSON_REDUCE | FOLIO_CAP_INSTANCE_TX | FOLIO_CAP_CHUNKED_READ
+}
+
+@export("folio_reduce_json")
+pub fn folio_reduce_json(
+    input: [u8],
+    mut out: [u8],
+    mut out_needed: u64,
+) -> i32 {
+    let sip_key = provide { std.sys.Random.Live } { make_sip_key() }
+    let encoded = reduce_json_bytes(input, sip_key)
+    let needed = encoded.len()
+    out_needed = needed
+    if out.len() < needed {
+        return FOLIO_ERR_BUFFER_TOO_SMALL
+    }
+    let _ = std.slice.copy_from(mut out, encoded.view_of())
+    FOLIO_OK
+}
+
+@export("folio_open")
+pub fn folio_open(scope: [u8], mut out_handle: u64) -> i32 {
+    out_handle = 0
+    if scope.len() == 0 {
+        return FOLIO_ERR_INVALID_ARG
+    }
+    let scope_str = std.text.from_utf8_slice(scope) catch {
+        std.Malformed { .. } => return FOLIO_ERR_INVALID_ARG
+    }
+    let sip_key = provide { std.sys.Random.Live } { make_sip_key() }
+    let inst = Instance {
+        sip_key: sip_key
+        committed: State.empty(scope_str, sip_key)
+        pending_state: .None
+        last_result: .None
+        cached_state_json: .None
+        cached_progress_json: .None
+        committed_batches: 0
+    }
+    match std.hot.try_box_new_shared(move inst) {
+        .Ok(h) => {
+            out_handle = h
+            FOLIO_OK
+        }
+        .Err(_) => FOLIO_ERR_INTERNAL
+    }
+}
+
+@export("folio_open_with_state")
+pub fn folio_open_with_state(state_json: [u8], mut out_handle: u64) -> i32 {
+    out_handle = 0
+    let sip_key = provide { std.sys.Random.Live } { make_sip_key() }
+    let res: Result<State, ReduceError> = try {
+        let parsed = parse_state_json(state_json, sip_key)?
+        normalize_and_validate_state(move parsed, sip_key)?
+    }
+    let valid_st = match move res {
+        .Ok(s) => s
+        .Err(e) => return e.code
+    }
+    let inst = Instance {
+        sip_key: sip_key
+        committed: move valid_st
+        pending_state: .None
+        last_result: .None
+        cached_state_json: .None
+        cached_progress_json: .None
+        committed_batches: 0
+    }
+    match std.hot.try_box_new_shared(move inst) {
+        .Ok(h) => {
+            out_handle = h
+            FOLIO_OK
+        }
+        .Err(_) => FOLIO_ERR_INTERNAL
+    }
+}
+
+@export("folio_submit_batch")
+pub fn folio_submit_batch(
+    handle: u64,
+    ops_json: [u8],
+    mut out_total_len: u64,
+) -> i32 {
+    out_total_len = 0
+    match move std.hot.try_box_claim<Instance>(handle) {
+        .Claimed(inst) => {
+            let code: i32 = if inst.pending_state.is_some() {
+                FOLIO_ERR_PENDING_EXISTS
+            } else {
+                inst.cached_progress_json = .None
+                let res: Result<State, ReduceError> = try {
+                    let ops = parse_ops_json(ops_json, inst.sip_key)?
+                    apply_ops_to_validated(inst.committed.clone(), move ops, inst.sip_key)?
+                }
+                match move res {
+                    .Ok(next_st) => {
+                        let encoded = encode_state_result(next_st)
+                        out_total_len = encoded.len()
+                        inst.pending_state = .Some(move next_st)
+                        inst.last_result = .Some(move encoded)
+                        FOLIO_OK
+                    }
+                    .Err(err) => {
+                        let encoded = encode_error_result(err.msg)
+                        out_total_len = encoded.len()
+                        inst.last_result = .Some(move encoded)
+                        err.code
+                    }
+                }
+            }
+            std.hot.box_put(handle, move inst)
+            code
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_read_result")
+pub fn folio_read_result(
+    handle: u64,
+    offset: u64,
+    mut out: [u8],
+    mut out_written: u64,
+    mut out_total_len: u64,
+) -> i32 {
+    out_written = 0
+    out_total_len = 0
+    match move std.hot.try_box_claim<Instance>(handle) {
+        .Claimed(inst) => {
+            let code: i32 = if inst.last_result is .Some(buf) {
+                copy_chunk(buf.view_of(), offset, mut out, mut out_written, mut out_total_len)
+            } else {
+                FOLIO_ERR_NO_PENDING
+            }
+            std.hot.box_put(handle, move inst)
+            code
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_commit")
+pub fn folio_commit(handle: u64) -> i32 {
+    match move std.hot.try_box_claim<Instance>(handle) {
+        .Claimed(inst) => {
+            let staged = std.mem.replace(mut inst.pending_state, .None)
+            let code: i32 = match move staged {
+                .Some(next_st) => {
+                    inst.committed = move next_st
+                    inst.last_result = .None
+                    inst.cached_state_json = .None
+                    inst.cached_progress_json = .None
+                    inst.committed_batches += 1
+                    FOLIO_OK
+                }
+                .None => FOLIO_ERR_NO_PENDING
+            }
+            std.hot.box_put(handle, move inst)
+            code
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_abort")
+pub fn folio_abort(handle: u64) -> i32 {
+    match move std.hot.try_box_claim<Instance>(handle) {
+        .Claimed(inst) => {
+            inst.pending_state = .None
+            inst.last_result = .None
+            inst.cached_progress_json = .None
+            std.hot.box_put(handle, move inst)
+            FOLIO_OK
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_read_state")
+pub fn folio_read_state(
+    handle: u64,
+    offset: u64,
+    mut out: [u8],
+    mut out_written: u64,
+    mut out_total_len: u64,
+) -> i32 {
+    out_written = 0
+    out_total_len = 0
+    match move std.hot.try_box_claim<Instance>(handle) {
+        .Claimed(inst) => {
+            if inst.cached_state_json.is_none() {
+                inst.cached_state_json = .Some(encode_state_only(inst.committed))
+            }
+            let code: i32 = if inst.cached_state_json is .Some(buf) {
+                copy_chunk(buf.view_of(), offset, mut out, mut out_written, mut out_total_len)
+            } else {
+                FOLIO_ERR_INTERNAL
+            }
+            std.hot.box_put(handle, move inst)
+            code
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_read_progress")
+pub fn folio_read_progress(
+    handle: u64,
+    offset: u64,
+    mut out: [u8],
+    mut out_written: u64,
+    mut out_total_len: u64,
+) -> i32 {
+    out_written = 0
+    out_total_len = 0
+    match move std.hot.try_box_claim<Instance>(handle) {
+        .Claimed(inst) => {
+            if inst.cached_progress_json.is_none() {
+                inst.cached_progress_json = .Some(
+                    encode_progress(inst.committed, inst.pending_state.is_some(), inst.committed_batches)
+                )
+            }
+            let code: i32 = if inst.cached_progress_json is .Some(buf) {
+                copy_chunk(buf.view_of(), offset, mut out, mut out_written, mut out_total_len)
+            } else {
+                FOLIO_ERR_INTERNAL
+            }
+            std.hot.box_put(handle, move inst)
+            code
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_close")
+pub fn folio_close(handle: u64) -> i32 {
+    if std.hot.try_box_drop<Instance>(handle) {
+        FOLIO_OK
+    } else {
+        FOLIO_ERR_INVALID_HANDLE
+    }
+}
