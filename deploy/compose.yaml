@@ -1,0 +1,36 @@
+name: folio
+
+services:
+  folio:
+    # Pin an explicit version tag or @sha256 digest in production; never rely on :latest.
+    image: ${FOLIO_IMAGE:-ghcr.io/yee94/folio-server:0.1.0-rc.1}
+    restart: unless-stopped
+    init: true
+    # Publish sync port on loopback only by default.
+    # Place an explicit HTTPS reverse proxy or private network forwarder in front.
+    ports:
+      - "127.0.0.1:${FOLIO_BIND_PORT:-8080}:8080"
+    environment:
+      FOLIO_DIR: /data
+      FOLIO_HOST: 0.0.0.0
+      FOLIO_PORT: "8080"
+      FOLIO_REQUIRE_EXISTING_IDENTITY: ${FOLIO_REQUIRE_EXISTING_IDENTITY:-0}
+    volumes:
+      - folio_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "bun", "/app/deploy/healthcheck.ts"]
+      interval: 15s
+      timeout: 4s
+      start_period: 5s
+      retries: 3
+
+volumes:
+  folio_data:
+    name: ${FOLIO_DATA_VOLUME:-folio-data}

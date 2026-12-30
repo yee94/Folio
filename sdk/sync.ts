@@ -92,7 +92,7 @@ export function remote(
     if (id && !valid.test(id)) throw Error("invalid_hash");
     const response = await fetch(path + (id ? "/" + id : ""), {
       method: body ? "PUT" : "GET",
-      body,
+      body: body as BodyInit | undefined,
       headers: {
         Authorization: `Bearer ${token}`,
         ...(kind ? { "x-folio-kind": kind } : {}),

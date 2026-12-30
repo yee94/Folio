@@ -238,15 +238,26 @@ export class Replica {
   }
   snapshot() {
     this.capture();
-    return pack(this.c, { kind: "snapshot", state: this.read().state });
+    return this.db.transaction(() => {
+      const { state, intent } = this.read();
+      if (intent) throw Error("pending_apply");
+      const covered = (
+        this.db.query("SELECT hash FROM blocks").all() as { hash: string }[]
+      ).map((r) => r.hash);
+      return pack(this.c, { kind: "snapshot", state, covered });
+    })();
   }
   *outbox(unsentOnly = false) {
-    for (const row of this.db
+    for (const { hash } of this.db
       .query(
-        `SELECT hash,data FROM blocks WHERE data IS NOT NULL ${unsentOnly ? "AND sent=0" : ""} ORDER BY rowid`,
+        `SELECT hash FROM blocks WHERE data IS NOT NULL ${unsentOnly ? "AND sent=0" : ""} ORDER BY rowid`,
       )
-      .all() as { hash: string; data: Uint8Array }[])
-      yield row;
+      .all() as { hash: string }[]) {
+      const row = this.db
+        .query("SELECT data FROM blocks WHERE hash=?")
+        .get(hash) as { data: Uint8Array };
+      yield { hash, data: row.data };
+    }
   }
   has(hash: string) {
     return !!this.db.query("SELECT 1 FROM blocks WHERE hash=?").get(hash);
@@ -268,6 +279,18 @@ export class Replica {
           if (Object.keys(s.state.vector).length)
             throw Error("snapshot_requires_empty_target");
           if (p.state.vector[this.actor]) throw Error("writer_identity_reused");
+          const remember = this.db.query(
+            "INSERT OR IGNORE INTO blocks(hash,sent) VALUES (?,1)",
+          );
+          for (const h of p.covered) {
+            if (
+              typeof h !== "string" ||
+              !/^[0-9a-f]{64}$/.test(h) ||
+              h === hash
+            )
+              throw Error("invalid_manifest");
+            remember.run(h);
+          }
           s.state = p.state;
         } else {
           const vector = { ...s.state.vector };

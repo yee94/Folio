@@ -1,0 +1,13 @@
+# BuildKit Dockerfile-specific ignore file for `docker build -f deploy/Dockerfile .`
+# Allowlist only server/ sources and deploy/healthcheck.ts from the repo root context.
+*
+!server/**
+server/**/*.test.ts
+server/**/*.spec.ts
+server/**/*.db*
+server/**/*.sqlite*
+server/**/*.key
+server/**/*.secret
+server/**/.env*
+server/**/.DS_Store
+!deploy/healthcheck.ts

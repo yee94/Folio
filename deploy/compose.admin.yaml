@@ -1,0 +1,24 @@
+# Optional overlay to temporarily enable the restricted Admin API via a mounted secret file.
+# Admin routes are isolated on a dedicated loopback-only port (default 127.0.0.1:8081) so the
+# sync port (8080) never routes admin requests even while an admin session is active.
+#
+# Enable:
+#   docker compose --env-file deploy/.env -f deploy/compose.yaml -f deploy/compose.admin.yaml up -d
+# Disable after provisioning (sync continues uninterrupted):
+#   docker compose --env-file deploy/.env -f deploy/compose.yaml up -d
+#
+# Ensure the host secret file is readable by container uid 1000 (bun) and never committed to git.
+services:
+  folio:
+    ports:
+      - "127.0.0.1:${FOLIO_ADMIN_BIND_PORT:-8081}:8081"
+    environment:
+      FOLIO_ADMIN_TOKEN_FILE: /run/secrets/folio_admin_token
+      FOLIO_ADMIN_HOST: 0.0.0.0
+      FOLIO_ADMIN_PORT: "8081"
+    secrets:
+      - folio_admin_token
+
+secrets:
+  folio_admin_token:
+    file: ${FOLIO_ADMIN_TOKEN_HOST_FILE:-./folio-admin.secret}

@@ -40,7 +40,7 @@ const usage = `folio 0.1.0-rc.1 — Bun + Blood
   resolve CONFIG DECISION_JSON
   sync CONFIG EXCHANGE_DIRECTORY [--snapshot | --bootstrap HASH]
   sync CONFIG --server [--snapshot | --bootstrap HASH]
-  provision CONFIG ADMIN_TOKEN_FILE
+  provision CONFIG ADMIN_TOKEN_FILE [LOCAL_ADMIN_URL]
   capabilities
 Paths in generated configs are absolute. Protect private configs and state.
 --join for controlled local setup only. Trust both public identities before sharing.`;
@@ -126,7 +126,7 @@ export async function main(args: string[]) {
   }
   if (cmd === "provision") {
     if (!c.url || c.mode === "peer") throw Error("server_config_required");
-    const url = new URL(c.url);
+    const url = new URL(values[1] ?? c.url);
     if (
       !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
       !["http:", "https:"].includes(url.protocol)

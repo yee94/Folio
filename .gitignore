@@ -4,6 +4,7 @@
 node_modules/
 .DS_Store
 .env*
+!deploy/.env.example
 *.db*
 *.sqlite*
 *.key

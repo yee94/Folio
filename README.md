@@ -1,0 +1,100 @@
+# Folio
+
+Folio 是一个可嵌入的离线同步库。Blood 核心按因果关系合并操作，Bun 宿主负责 SQLite 持久化、文件读写、签名加密和网络交换。Runmark、Yuri 等应用可以只嵌入原生库，自行决定数据如何保存和传输。
+
+**当前为候选版。请先用数据副本试用。** 现在适合验证两端交换、冲突和恢复。尚未达到 100 倍性能目标或完成五端正式验收。规格描述的是目标范围，见[本版限制](#本版限制)。
+
+## 开始使用
+
+从[私有发布页](https://github.com/yee94/Folio/releases)下载匹配平台的压缩包并核对 `SHA256SUMS`，解压后在目录内运行。预编译包需要 Bun 1.5.0，使用时无需 Blood 编译器。自行从源码构建还需要 [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)。
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+bun run build
+bun test integration
+```
+
+运行 `bun cli/main.ts help` 查看命令。示例在临时目录生成两个独立写入身份，交换目录里只保存密文。请在同一个终端依次执行。
+
+### 同步两个 Markdown 目录
+
+```sh
+demo=$(mktemp -d)
+mkdir "$demo/a" "$demo/b"
+printf '# Folio\n\n第一篇笔记\n' > "$demo/a/note.md"
+bun cli/main.ts init "$demo/a.json" notes markdown "$demo/a"
+bun cli/main.ts init "$demo/b.json" notes markdown "$demo/b" --join "$demo/a.json" > "$demo/b.pub"
+bun cli/main.ts trust "$demo/a.json" "$demo/b.pub"
+bun cli/main.ts sync "$demo/a.json" "$demo/exchange"
+bun cli/main.ts sync "$demo/b.json" "$demo/exchange"
+cmp "$demo/a/note.md" "$demo/b/note.md"
+```
+
+在 B 编辑后，再分别运行 B、A 的 `sync`。每次调用执行一轮同步。`--join` 仅供同一可信主机初始化，读取已有空间凭据并生成新设备身份。不要发送源配置给其他人。两端分开使用时只将各自的私有配置安全放到对应设备，修正本机绝对路径，首次使用前完成双方公钥核对。每份写入身份只能由一个实例持有。
+
+### 同步两份 SQLite 数据库
+
+示例依赖系统 `sqlite3` 工具。两端预先建立相同表结构。`keys` 是稳定业务键，`columns` 必须包含全部键。只同步声明的列，`local_note` 留在本机。
+
+```sh
+demo=$(mktemp -d)
+sqlite3 "$demo/a.db" 'CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT NOT NULL, local_note TEXT);'
+sqlite3 "$demo/b.db" 'CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT NOT NULL, local_note TEXT);'
+sqlite3 "$demo/a.db" "INSERT INTO notes VALUES('n1','Folio','local only');"
+printf '%s\n' '[{"name":"notes","keys":["id"],"columns":["id","title"]}]' > "$demo/tables.json"
+bun cli/main.ts init "$demo/a.json" records sqlite "$demo/a.db" "$demo/tables.json"
+bun cli/main.ts init "$demo/b.json" records sqlite "$demo/b.db" "$demo/tables.json" --join "$demo/a.json" > "$demo/b.pub"
+bun cli/main.ts trust "$demo/a.json" "$demo/b.pub"
+bun cli/main.ts sync "$demo/a.json" "$demo/exchange"
+bun cli/main.ts sync "$demo/b.json" "$demo/exchange"
+sqlite3 "$demo/b.db" 'SELECT * FROM notes;'
+```
+
+预期输出 `n1|Folio|`。删除和更新也会传播。不要让两个不同的同步工具同时改写同一数据集。
+
+## 接入自己的应用
+
+```ts
+import { Replica, generateIdentity, generateKey } from './sdk'
+import { MarkdownAdapter } from './adapters/markdown'
+import { directory, sync } from './sdk/sync'
+
+// 首次创建后由宿主安全保存密钥与写入身份，后续重用。
+const identity = generateIdentity()
+const key = generateKey()
+const notes = new Replica({
+  scope: 'notes', mode: 'peer', file: './private/metadata.db',
+  identity, key, writers: [], adapter: new MarkdownAdapter('./notes'),
+})
+try {
+  await sync(notes, directory('./transfer/notes'))
+} finally {
+  notes.close()
+}
+```
+
+宿主预先创建上述目录。其他写入者必须在 `writers` 中显式登记公钥。自定义适配器实现 [Adapter](sdk/types.ts)，自定义通信实现 [Exchange](sdk/sync.ts)。同步可能执行文件扫描和本地数据库操作，嵌入时应在独立工作线程调用。原生接口见 [folio.h](core/folio.h)。
+
+### 冲突与恢复
+
+- 用 `status CONFIG` 查询连续进度、冲突数和是否有待恢复的写入。`sent` 只表示本轮已交付的块数，`peerApplied: unknown` 表示没有接收端的应用证明。`missing` 非零时先补齐前驱，CLI 返回状态码 2。
+- `conflicts CONFIG` 返回对象键和分支 ID。SDK 的 `conflicts()` 另含分支内容。保存选择为 JSON 文件，字段为 `key`、当前完整 `branches` 列表和 `value`。Markdown 的值是完整正文，SQLite 使用适配器编码后的整条记录，`null` 表示删除。`resolve CONFIG DECISION_JSON` 提交新操作，下轮同步传播裁决。
+- `sync CONFIG DIRECTORY --snapshot` 发布加密快照，返回其哈希。新建空目标用 `sync CONFIG DIRECTORY --bootstrap HASH` 安装指定基线并补尾部。已有数据的目标会拒绝直接恢复。快照和操作都必须来自可信写入者。
+- 配置文件包含私钥、空间密钥和访问令牌。旁边的 `.db` 含本地明文视图、进度及待发记录。二者放在私有目录，随业务数据一起做一致性备份。不要在写入身份不变时删除或回滚元数据。
+
+## 可选的自托管服务
+
+参见 [Docker 部署](deploy/README.md)。服务只需运行 Bun 容器。公网使用由部署方提供的 HTTPS 反向代理，私网可经已有网络访问。Folio 不要求 Tandem，也不提供组网或任意端口中继。
+
+CLI 配置默认 `peer`。使用服务器时在首次打开元数据库之前为两个设备的配置设置相同的 `mode` 和 `url`。`hosted` 可发布快照，`journal` 仅托管增量，不能单独保证新机恢复。管理入口应仅限本机。客户端和管理员同机时，可用 `provision CONFIG ADMIN_TOKEN_FILE http://127.0.0.1:8081` 初始化空间。异机时只交付令牌摘要，按部署指南开户。普通设备调用 `sync CONFIG --server`。严禁把管理令牌放进设备配置或上传客户端私钥。Agent 说明见 [同步](skills/folio/SKILL.md) 与 [部署](skills/folio-deploy/SKILL.md)。
+
+## 本版限制
+
+- 宿主使用批量扫描和本地写入意图，业务库与元数据库之间没有分布式事务。外部编辑器并发写入时请先备份。Markdown 以相对路径识别文件，改名和编辑并发需要人工核对。
+- 当前 SDK 使用单块快照和全量状态编码，未压缩批次上限 64 MiB，实际可用大小还受内存与服务配置约束。尚未完成大库分块续传、历史裁剪、冷热分区或自动快照选择。同步时会列举块索引。
+- 设备公钥列表由宿主管理。配置中的空间访问令牌是共享凭据，当前 CLI 未提供完整账号审批、在线密钥轮换或模式迁移。仅在互信设备和隔离测试数据上使用。
+- 原生库提供合并原语。CLI 及两种适配器依赖 Bun。尚未验证真实 Runmark、Yuri 产品接入。CI 候选包不代表所有平台和性能规格达标。
+
+## 规格与验收
+
+[同步模型](specs/001-离线同步与空间隔离.md) · [独立部署](specs/002-独立部署与管理及Agent接入.md) · [存储模式](specs/003-存储模式与恢复来源.md) · [原生 ABI](specs/004-跨语言嵌入接口.md) · [性能门槛](specs/005-性能极限与最终验收.md)
