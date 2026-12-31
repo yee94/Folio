@@ -147,7 +147,34 @@ public final class FolioJvmTest {
             "expected conflictKeys=0 after resolve");
         require(FolioNative.close(reopened) == FOLIO_OK, "close reopened failed");
 
-        System.out.println("[PASS] JNI tx, chunked read (" + chunks + " chunks), abort, stale-handle, and reopen");
+        // 4. Spec 006 v1.1 delta transaction & covers()
+        long replCaps = (1L << 3) | (1L << 4) | (1L << 5);
+        require((caps & replCaps) == replCaps, "missing v1.1 replication caps: " + caps);
+        long dh = FolioNative.restoreDelta("{\"scope\":\"jni-delta\",\"formatEpoch\":1}".getBytes(StandardCharsets.UTF_8), status);
+        require(status[0] == FOLIO_OK && dh != 0L, "restoreDelta failed: " + status[0]);
+        String d1 = "{\"batchId\":\"jb1\",\"expectedVector\":{},\"ops\":["
+            + "{\"scope\":\"jni-delta\",\"actor\":\"px\",\"seq\":1,\"deps\":{},\"key\":\"k1\",\"kind\":\"put\",\"value\":\"v1\"},"
+            + "{\"scope\":\"jni-delta\",\"actor\":\"px\",\"seq\":2,\"deps\":{\"px\":1},\"key\":\"k2\",\"kind\":\"put\",\"value\":\"v2\"}"
+            + "]}";
+        FolioNative.submitDelta(dh, d1.getBytes(StandardCharsets.UTF_8), status);
+        require(status[0] == FOLIO_OK, "submitDelta 1 failed: " + status[0]);
+        require(FolioNative.commit(dh) == FOLIO_OK, "commit delta 1 failed");
+        String d2 = "{\"batchId\":\"jb2\",\"expectedVector\":{\"px\":2},\"ops\":["
+            + "{\"scope\":\"jni-delta\",\"actor\":\"px\",\"seq\":3,\"deps\":{\"px\":2},\"key\":\"k2\",\"kind\":\"put\",\"value\":\"v2-new\"}"
+            + "]}";
+        FolioNative.submitDelta(dh, d2.getBytes(StandardCharsets.UTF_8), status);
+        require(status[0] == FOLIO_OK, "submitDelta 2 failed: " + status[0]);
+        byte[] cand2 = FolioNative.readResultAll(dh, 32, status);
+        String cand2Str = new String(cand2, StandardCharsets.UTF_8);
+        require(!cand2Str.contains("\"k1\"") && cand2Str.contains("\"k2\""), "unexpected delta candidate: " + cand2Str);
+        require(FolioNative.commit(dh) == FOLIO_OK, "commit delta 2 failed");
+        require(FolioNative.close(dh) == FOLIO_OK, "close delta handle failed");
+
+        String covReq = "{\"have\":{\"scope\":\"jni-delta\",\"formatEpoch\":1,\"vector\":{\"px\":3}},\"need\":{\"scope\":\"jni-delta\",\"formatEpoch\":1,\"vector\":{\"px\":2}}}";
+        byte[] covOut = FolioNative.coversJson(covReq.getBytes(StandardCharsets.UTF_8), status);
+        require(status[0] == FOLIO_OK && new String(covOut, StandardCharsets.UTF_8).contains("\"covers\":true"), "coversJson failed");
+
+        System.out.println("[PASS] JNI tx, delta tx, covers, chunked read (" + chunks + " chunks), abort, stale-handle, and reopen");
         System.out.println("ALL JVM JNI TESTS PASSED");
     }
 }

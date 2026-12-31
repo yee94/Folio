@@ -154,7 +154,7 @@ priv fn adm_overview(c: Config, db: u64) -> Reply needs { std.sys.Fs, std.sys.Cl
     w.field_str("instanceFingerprint", c.fingerprint)
     w.field_str("version", VERSION)
     w.field_u64("protocolVersion", 1)
-    let versions: Vec<u64> = [1]
+    let versions: Vec<u64> = [1, 2]
     w.field("supportedProtocols", versions)
     w.field_bool("ready", ready)
     w.field_u64("spaceCount", list.len())
@@ -343,7 +343,8 @@ pub fn admin_request(c: Config, db: u64, r: Request, actor: str) -> Reply needs 
     if parts.len() < 3 || !parts[0].is_empty() || parts[parts.len() - 1].is_empty() {
         fail issue(404, "not_found")
     }
-    if parts[1] != "v1" { fail issue(404, "not_found") }
+    if parts[1] != "v1" && parts[1] != "v2" { fail issue(404, "not_found") }
+    let is_v2 = parts[1] == "v2"
 
     if parts[2] == "admin" {
         if parts.len() == 4 {
@@ -376,20 +377,29 @@ pub fn admin_request(c: Config, db: u64, r: Request, actor: str) -> Reply needs 
 
     if parts[2] == "spaces" {
         if parts.len() == 3 {
-            if r.method == "GET" { return adm_list_spaces(c, db)? }
-            if r.method == "POST" { return adm_create_space(c, db, r)? }
+            if r.method == "GET" { return adm_list_spaces(c, db, is_v2)? }
+            if r.method == "POST" { return adm_create_space(c, db, r, is_v2)? }
             fail issue(405, "method_not_allowed")
         }
         let space = parts[3]
         if parts.len() == 4 {
-            if r.method == "GET" { return adm_get_space(c, db, space)? }
-            if r.method == "PATCH" { return adm_update_space(c, db, space, r)? }
+            if r.method == "GET" { return adm_get_space(c, db, space, is_v2)? }
+            if r.method == "PATCH" { return adm_update_space(c, db, space, r, is_v2)? }
             if r.method == "DELETE" { return adm_delete_space(c, db, space)? }
             fail issue(405, "method_not_allowed")
         }
         if parts.len() == 5 && parts[4] == "purge" {
             if r.method != "POST" { fail issue(405, "method_not_allowed") }
             return adm_purge_space(c, db, space, r)?
+        }
+        if is_v2 && parts.len() == 5 && parts[4] == "grants" {
+            if r.method == "GET" { return v2_adm_list_grants(db, space)? }
+            if r.method == "POST" { return v2_adm_create_grant(db, space, r)? }
+            fail issue(405, "method_not_allowed")
+        }
+        if is_v2 && parts.len() == 6 && parts[4] == "grants" {
+            if r.method != "DELETE" { fail issue(405, "method_not_allowed") }
+            return v2_adm_revoke_grant(db, space, parts[5])?
         }
         fail issue(404, "not_found")
     }

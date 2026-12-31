@@ -1,0 +1,803 @@
+namespace fsrv
+
+priv enum V2Route {
+    Status
+    Blocks
+    Block { id: str }
+    Checkpoints
+    Checkpoint { id: str }
+}
+
+priv fn v2_parse_route(path: str, space: str) -> V2Route fails { Err } {
+    if path.contains("%") || path.contains("..") || path.contains("//") {
+        fail issue(400, "invalid_path")
+    }
+    if !valid_space(space) {
+        fail issue(400, "invalid_space")
+    }
+    let parts = path.split("/")
+    if parts.len() < 5 || !parts[0].is_empty() || parts[1] != "v2" || parts[2] != "spaces" || parts[3] != space {
+        fail issue(404, "not_found")
+    }
+    if parts.len() == 5 && parts[4] == "status" {
+        return .Status
+    }
+    if parts.len() == 5 && parts[4] == "blocks" {
+        return .Blocks
+    }
+    if parts.len() == 6 && parts[4] == "blocks" && !parts[5].is_empty() {
+        return .Block { id: parts[5].clone() }
+    }
+    if parts.len() == 5 && parts[4] == "checkpoints" {
+        return .Checkpoints
+    }
+    if parts.len() == 6 && parts[4] == "checkpoints" && !parts[5].is_empty() {
+        return .Checkpoint { id: parts[5].clone() }
+    }
+    fail issue(404, "not_found")
+}
+
+priv fn v2_handle_status(c: Config, db: u64, r: Request, space: str) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    if r.method != "GET" {
+        fail issue(405, "method_not_allowed")
+    }
+    let (_, _, _) = v2_auth_grant(db, space, r.token, "read")?
+    let _ = blk_sweep_space(c, db, space, true)?
+    let .Some(sp) = blk_load_space(db, space)? else {
+        fail issue(404, "space_not_found")
+    }
+    let meta = v2_load_meta(db, space)?
+    let stats_rows = rows(
+        db,
+        "SELECT evicted_count,evicted_bytes,evicted_through_seq,last_cleanup_at,cleanup_pending FROM spaces WHERE space=?",
+        [space.clone()],
+    )?
+    let ev_count: u64 = if stats_rows.is_empty() { 0 } else { number(stats_rows[0][0]) }
+    let ev_bytes: u64 = if stats_rows.is_empty() { 0 } else { number(stats_rows[0][1]) }
+    let ev_seq: u64 = if stats_rows.is_empty() { 0 } else { number(stats_rows[0][2]) }
+    let last_cleanup_str = if stats_rows.is_empty() { "" } else { stats_rows[0][3].clone() }
+    let cleanup_pending = if stats_rows.is_empty() { "" } else { stats_rows[0][4].clone() }
+
+    let jrange = rows(
+        db,
+        "SELECT COALESCE(MIN(seq),0),COALESCE(MAX(seq),0),COUNT(*) FROM blocks WHERE space=? AND kind='journal'",
+        [space.clone()],
+    )?
+    let j_min: u64 = if jrange.is_empty() { 0 } else { number(jrange[0][0]) }
+    let j_max: u64 = if jrange.is_empty() { 0 } else { number(jrange[0][1]) }
+    let j_cnt: u64 = if jrange.is_empty() { 0 } else { number(jrange[0][2]) }
+
+    let ts = now()
+    let backup_expired = if meta.backup_expires_at is .Some(bexp) { ts >= bexp } else { false }
+
+    let (latest_cp, last_complete_cp) = v2_status_checkpoints(c, db, sp)?
+    let recoverable = sp.mode == "hosted" && last_complete_cp.is_some()
+
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_str("space", sp.space)
+    w.field_str("tenant", sp.tenant)
+    w.field_str("mode", sp.mode)
+    w.field_bool("v2Enabled", meta.v2_enabled)
+    w.field_str("status", sp.status)
+    w.field_u64("policyEpoch", sp.policy_version)
+    w.field_u64("policyVersion", sp.policy_version)
+    w.field_u64("maxBytes", sp.max_bytes)
+    w.field_u64("maxBatchBytes", sp.max_batch_bytes)
+    if sp.retention_ms is .Some(ret) { w.field_u64("retentionMs", ret) } else { w.field_null("retentionMs") }
+    w.field_u64("usedBytes", sp.used_bytes)
+    w.field_u64("blockCount", sp.block_count)
+    w.field_bool("overQuota", sp.used_bytes > sp.max_bytes)
+    w.field_u64("checkpointRevision", meta.checkpoint_revision)
+    w.field_bool("independentlyRecoverable", recoverable)
+    if latest_cp is .Some(lc) {
+        w.key("latestCheckpoint")
+        w.begin_object()
+        w.field_str("checkpointId", lc.checkpoint_id)
+        w.field_u64("revision", lc.revision)
+        w.field_str("scope", lc.scope)
+        w.field_u64("formatEpoch", lc.format_epoch)
+        w.field_u64("policyEpoch", lc.policy_epoch)
+        w.field_bool("complete", lc.complete)
+        w.field("missingBlocks", lc.missing_blocks)
+        w.field_u64("createdAt", lc.created_at)
+        w.end_object()
+    } else {
+        w.field_null("latestCheckpoint")
+    }
+    if last_complete_cp is .Some(cc) {
+        w.key("lastCompleteCheckpoint")
+        w.begin_object()
+        w.field_str("checkpointId", cc.checkpoint_id)
+        w.field_u64("revision", cc.revision)
+        w.field_str("scope", cc.scope)
+        w.field_u64("formatEpoch", cc.format_epoch)
+        w.field_u64("policyEpoch", cc.policy_epoch)
+        w.field_u64("createdAt", cc.created_at)
+        w.end_object()
+    } else {
+        w.field_null("lastCompleteCheckpoint")
+    }
+
+    w.key("journalRange")
+    w.begin_object()
+    if j_cnt == 0 {
+        w.field_null("minSeq")
+        w.field_null("maxSeq")
+    } else {
+        w.field_u64("minSeq", j_min)
+        w.field_u64("maxSeq", j_max)
+    }
+    w.field_u64("count", j_cnt)
+    w.field_u64("evictedThroughSeq", ev_seq)
+    w.field_bool("hasGap", ev_seq > 0)
+    w.end_object()
+
+    w.key("eviction")
+    w.begin_object()
+    w.field_u64("evictedCount", ev_count)
+    w.field_u64("evictedBytes", ev_bytes)
+    w.field_u64("evictedThroughSeq", ev_seq)
+    if last_cleanup_str.is_empty() { w.field_null("lastCleanupAt") } else { w.field_u64("lastCleanupAt", number(last_cleanup_str)) }
+    if cleanup_pending.is_empty() { w.field_null("cleanupPending") } else { w.field_str("cleanupPending", cleanup_pending) }
+    w.end_object()
+
+    w.key("transition")
+    w.begin_object()
+    w.field_bool("remoteWritesFrozen", meta.remote_writes_frozen)
+    w.field_bool("cleanupComplete", cleanup_pending.is_empty())
+    if cleanup_pending.is_empty() { w.field_null("cleanupPending") } else { w.field_str("cleanupPending", cleanup_pending) }
+    if meta.backup_expires_at is .Some(bexp) { w.field_u64("backupExpiresAt", bexp) } else { w.field_null("backupExpiresAt") }
+    w.field_bool("backupExpired", backup_expired)
+    if meta.last_mode_transition_at is .Some(tat) { w.field_u64("lastModeTransitionAt", tat) } else { w.field_null("lastModeTransitionAt") }
+    if meta.last_recovery_source.is_empty() { w.field_null("lastRecoverySource") } else { w.field_str("lastRecoverySource", meta.last_recovery_source) }
+    w.end_object()
+
+    w.field_str("semanticVectorScope", "client_only")
+    w.field_str("instanceFingerprint", c.fingerprint)
+    w.end_object()
+    json(200, w.finish())
+}
+
+priv enum V2ByteRange {
+    Slice { start: u64, end: u64 }
+    Unsatisfiable
+}
+
+priv fn v2_parse_strict_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+    }
+    let v = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow {} => return .None
+    }
+    .Some(v)
+}
+
+pub fn v2_parse_byte_range(raw: str, total: u64) -> V2ByteRange fails { Err } {
+    let trimmed = raw.trim()
+    if trimmed.len() < 7 { fail issue(400, "invalid_range") }
+    let prefix = trimmed[0..6]
+    if !std.text.eq_ignore_ascii_case(prefix, "bytes=") {
+        fail issue(400, "invalid_range")
+    }
+    let spec = trimmed[6..trimmed.len()].trim()
+    if spec.is_empty() || spec.contains(",") {
+        fail issue(400, "invalid_range")
+    }
+    let dash: u64 = spec.len()
+    for i in 0..spec.len() {
+        if spec.byte(i) == 45 {
+            dash = i
+            break
+        }
+    }
+    if dash == spec.len() {
+        fail issue(400, "invalid_range")
+    }
+    let left = spec[0..dash].trim()
+    let right = spec[dash + 1..spec.len()].trim()
+    if left.is_empty() && right.is_empty() {
+        fail issue(400, "invalid_range")
+    }
+    if left.is_empty() {
+        let .Some(suffix) = v2_parse_strict_u64(right) else { fail issue(400, "invalid_range") }
+        if total == 0 || suffix == 0 {
+            return .Unsatisfiable
+        }
+        let start = if suffix >= total { 0 } else { total - suffix }
+        return .Slice { start: start, end: total - 1 }
+    }
+    let .Some(start) = v2_parse_strict_u64(left) else { fail issue(400, "invalid_range") }
+    if right.is_empty() {
+        if total == 0 || start >= total {
+            return .Unsatisfiable
+        }
+        return .Slice { start: start, end: total - 1 }
+    }
+    let .Some(end_raw) = v2_parse_strict_u64(right) else { fail issue(400, "invalid_range") }
+    if start > end_raw {
+        fail issue(400, "invalid_range")
+    }
+    if total == 0 || start >= total {
+        return .Unsatisfiable
+    }
+    let end = if end_raw >= total { total - 1 } else { end_raw }
+    .Slice { start: start, end: end }
+}
+
+priv fn v2_raw_policy_epoch(r: Request) -> str {
+    if !r.policy_epoch.is_empty() { r.policy_epoch.clone() } else { r.policy.clone() }
+}
+
+priv fn v2_require_policy_epoch(r: Request) -> u64 fails { Err } {
+    let raw = v2_raw_policy_epoch(r)
+    if raw.is_empty() {
+        fail issue(400, "missing_policy_epoch")
+    }
+    let .Some(v) = v2_parse_strict_u64(raw) else {
+        fail issue(400, "invalid_policy_epoch")
+    }
+    if v == 0 || v > 9007199254740991 {
+        fail issue(400, "invalid_policy_epoch")
+    }
+    v
+}
+
+priv fn v2_optional_policy_epoch(r: Request) -> Option<u64> fails { Err } {
+    let raw = v2_raw_policy_epoch(r)
+    if raw.is_empty() {
+        return .None
+    }
+    let .Some(v) = v2_parse_strict_u64(raw) else {
+        fail issue(400, "invalid_policy_epoch")
+    }
+    if v == 0 || v > 9007199254740991 {
+        fail issue(400, "invalid_policy_epoch")
+    }
+    .Some(v)
+}
+
+priv fn v2_range_not_satisfiable_reply(total: u64, request_id: str) -> Reply {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("error", "range_not_satisfiable")
+    w.field_str("message", "Requested byte range is not satisfiable")
+    w.field_str("requestId", request_id)
+    w.end_object()
+    let body = w.finish_bytes()
+    Reply {
+        status: 416,
+        body: move body,
+        kind: "",
+        content_range: "bytes */$total",
+        accept_ranges: false,
+    }
+}
+
+priv fn v2_handle_block_get(c: Config, db: u64, r: Request, space: str, block_id: str) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let (sp, _, _) = v2_auth_grant(db, space, r.token, "read")?
+    if !valid_id(block_id) {
+        fail issue(400, "invalid_block_id")
+    }
+    let _ = blk_sweep_space(c, db, space, true)?
+    if sp.mode == "peer" {
+        fail issue(403, "mode_disallows_storage")
+    }
+    let .Some(blk) = blk_load_block(db, space, block_id)? else {
+        fail issue(404, "block_not_found")
+    }
+    if !blk_valid_kind(blk.kind) {
+        fail issue(500, "invalid_metadata")
+    }
+    let data = blob_read_verified(c.dir, sp.internal_id, block_id, blk.size)?
+    let total = data.len()
+    if r.range.is_empty() {
+        return Reply {
+            status: 200,
+            body: move data,
+            kind: blk.kind,
+            content_range: "",
+            accept_ranges: true,
+        }
+    }
+    match v2_parse_byte_range(r.range, total)? {
+        .Unsatisfiable => v2_range_not_satisfiable_reply(total, r.request_id)
+        .Slice { start, end } => {
+            let slice_len = (end - start) + 1
+            let out = std.bytes.Bytes.with_capacity(slice_len)
+            out.push_bytes(data.view_range(start, end + 1))
+            Reply {
+                status: 206,
+                body: move out,
+                kind: blk.kind,
+                content_range: "bytes $start-$end/$total",
+                accept_ranges: true,
+            }
+        }
+    }
+}
+
+priv fn v2_handle_block_put(c: Config, db: u64, r: Request, space: str, block_id: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
+    let (sp, meta, _) = v2_auth_grant(db, space, r.token, "write")?
+    if meta.remote_writes_frozen {
+        fail issue(409, "writes_frozen")
+    }
+    let epoch = v2_require_policy_epoch(r)?
+    blk_put_core(c, db, r, space, sp, block_id, .Some(epoch), "stale_policy_epoch", true)?
+}
+
+priv fn v2_block_in_latest_checkpoint(db: u64, space: str, block_id: str) -> bool needs { folio_sql.Sqlite } fails { Err } {
+    let meta = v2_load_meta(db, space)?
+    if meta.latest_checkpoint_id.is_empty() {
+        return false
+    }
+    let req_json = scalar(
+        db,
+        "SELECT required_blocks_json FROM space_checkpoints WHERE space=? AND checkpoint_id=?",
+        [space.clone(), meta.latest_checkpoint_id.clone()],
+    )?
+    if req_json.is_empty() {
+        return false
+    }
+    let doc = std.json.Doc.parse(req_json) ?? return false
+    let root = doc.root()
+    if !root.is_array() { return false }
+    for i in 0..root.len() {
+        if root.at(i) is .Some(n) {
+            if n.as_str() is .Some(bid) {
+                if bid == block_id { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn v2_handle_block_delete(c: Config, db: u64, r: Request, space: str, block_id: str) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let (sp_auth, meta, _) = v2_auth_grant(db, space, r.token, "delete")?
+    if meta.remote_writes_frozen {
+        fail issue(409, "writes_frozen")
+    }
+    if v2_optional_policy_epoch(r)? is .Some(ep) {
+        if ep != sp_auth.policy_version {
+            fail issue(409, "stale_policy_epoch")
+        }
+    }
+    if !valid_id(block_id) {
+        fail issue(400, "invalid_block_id")
+    }
+    let force = query_param(r.query, "force") == "true"
+    let _ = blk_sweep_space(c, db, space, true)?
+
+    let file_to_remove = ""
+    let freed_bytes: u64 = 0
+    exec(db, "BEGIN IMMEDIATE", [])?
+    let committed = false
+    defer {
+        if !committed {
+            blk_rollback_quiet(db)
+        }
+    }
+    let .Some(sp) = blk_load_space(db, space)? else {
+        fail issue(404, "space_not_found")
+    }
+    let .Some(blk) = blk_load_block(db, space, block_id)? else {
+        fail issue(404, "block_not_found")
+    }
+    if !force && v2_block_in_latest_checkpoint(db, space, block_id)? {
+        fail issue(409, "block_referenced_by_checkpoint")
+    }
+    exec(db, "DELETE FROM blocks WHERE space=? AND id=?", [space.clone(), block_id.clone()])?
+    blk_recompute_stats_tx(db, space)?
+    let ts = now()
+    exec(
+        db,
+        "UPDATE spaces SET last_cleanup_at=CAST(? AS INTEGER),updated_at=CAST(? AS INTEGER) WHERE space=?",
+        ["$ts", "$ts", space.clone()],
+    )?
+    file_to_remove = blob_file_path(c.dir, sp.internal_id, block_id)?
+    freed_bytes = blk.size
+    exec(db, "COMMIT", [])?
+    committed = true
+    blob_unlink_quiet(file_to_remove)
+
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_bool("deleted", true)
+    w.field_str("id", block_id)
+    w.field_u64("freedBytes", freed_bytes)
+    w.end_object()
+    json(200, w.finish())
+}
+
+priv fn v2_parse_limit(query: str) -> u64 fails { Err } {
+    let raw = query_param(query, "limit")
+    if raw.is_empty() {
+        // Check if caller passed empty `limit=` explicitly
+        let pairs = query.split("&")
+        for i in 0..pairs.len() {
+            if pairs[i] == "limit" || pairs[i].starts_with("limit=") {
+                fail issue(400, "invalid_limit")
+            }
+        }
+        return 100
+    }
+    let .Some(v) = v2_parse_strict_u64(raw) else { fail issue(400, "invalid_limit") }
+    if v < 1 || v > 1000 {
+        fail issue(400, "invalid_limit")
+    }
+    v
+}
+
+priv fn v2_handle_blocks_list(c: Config, db: u64, r: Request, space: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
+    let (sp_auth, _, grant) = v2_auth_grant(db, space, r.token, "read")?
+    if sp_auth.mode == "peer" {
+        fail issue(403, "mode_disallows_storage")
+    }
+    let limit = v2_parse_limit(r.query)?
+    let kind_param = query_param(r.query, "kind")
+    if !kind_param.is_empty() && !blk_valid_kind(kind_param) {
+        fail issue(400, "invalid_kind")
+    }
+    let scope_param = query_param(r.query, "scope")
+    if !scope_param.is_empty() {
+        if !v2_valid_scope_value(scope_param) {
+            fail issue(400, "invalid_scope")
+        }
+        if !v2_scope_allowed(grant.scopes_json, scope_param) {
+            fail issue(403, "grant_scope_denied")
+        }
+    }
+    let cursor_param = query_param(r.query, "cursor")
+    if !cursor_param.is_empty() && !valid_id(cursor_param) {
+        fail issue(400, "invalid_cursor")
+    }
+
+    let _ = blk_sweep_space(c, db, space, true)?
+
+    let items: Vec<Vec<str>> = []
+    let next_cursor = ""
+    let cut_seq: u64 = 0
+    let cut_policy_epoch: u64 = 0
+    let cut_tenant = ""
+    let cut_scope = ""
+    let cut_evicted_seq: u64 = 0
+
+    exec(db, "BEGIN IMMEDIATE", [])?
+    let committed = false
+    defer {
+        if !committed {
+            blk_rollback_quiet(db)
+        }
+    }
+
+    let .Some(sp) = blk_load_space(db, space)? else {
+        fail issue(404, "space_not_found")
+    }
+    if sp.mode == "peer" {
+        fail issue(403, "mode_disallows_storage")
+    }
+    let ts = now()
+    let fetch_lim = limit + 1
+    let last_seq: u64 = 0
+    let eff_kind = kind_param.clone()
+    let cur_expires_at: u64 = ts + c.cursor_ttl_ms
+
+    if cursor_param.is_empty() {
+        let max_seq = number(scalar(db, "SELECT COALESCE(MAX(seq),0) FROM blocks WHERE space=?", [space.clone()])?)
+        cut_seq = if max_seq > sp.evicted_through_seq { max_seq } else { sp.evicted_through_seq }
+        cut_policy_epoch = sp.policy_version
+        cut_tenant = sp.tenant.clone()
+        cut_scope = if scope_param.is_empty() { "*" } else { scope_param.clone() }
+        cut_evicted_seq = sp.evicted_through_seq
+    } else {
+        let cur_rows = rows(
+            db,
+            "SELECT space,tenant,scope,kind,grant_id,policy_epoch,cut_seq,last_seq,expires_at FROM list_cursors WHERE cursor=?",
+            [cursor_param.clone()],
+        )?
+        if cur_rows.is_empty() {
+            exec(db, "COMMIT", [])?
+            committed = true
+            fail issue(410, "cursor_expired")
+        }
+        let cr = cur_rows[0]
+        if cr[0] != sp.space || cr[1] != sp.tenant || cr[4] != grant.grant_id {
+            fail issue(403, "cursor_mismatch")
+        }
+        if !scope_param.is_empty() && scope_param != cr[2] {
+            fail issue(403, "cursor_mismatch")
+        }
+        if !kind_param.is_empty() && kind_param != cr[3] {
+            fail issue(403, "cursor_mismatch")
+        }
+        let c_exp = number(cr[8])
+        if ts >= c_exp {
+            exec(db, "DELETE FROM list_cursors WHERE cursor=?", [cursor_param.clone()])?
+            exec(db, "COMMIT", [])?
+            committed = true
+            fail issue(410, "cursor_expired")
+        }
+        let c_epoch = number(cr[5])
+        if c_epoch != sp.policy_version {
+            exec(db, "DELETE FROM list_cursors WHERE cursor=?", [cursor_param.clone()])?
+            exec(db, "COMMIT", [])?
+            committed = true
+            fail issue(409, "cursor_stale_policy")
+        }
+        let c_last = number(cr[7])
+        if sp.evicted_through_seq > c_last {
+            exec(db, "DELETE FROM list_cursors WHERE cursor=?", [cursor_param.clone()])?
+            exec(db, "COMMIT", [])?
+            committed = true
+            fail issue(410, "cursor_gap_expired")
+        }
+        cut_seq = number(cr[6])
+        cut_policy_epoch = c_epoch
+        cut_tenant = cr[1].clone()
+        cut_scope = cr[2].clone()
+        eff_kind = cr[3].clone()
+        last_seq = c_last
+        cur_expires_at = c_exp
+        cut_evicted_seq = sp.evicted_through_seq
+    }
+
+    let raw_rows = if eff_kind.is_empty() {
+        rows(
+            db,
+            "SELECT seq,id,kind,size,created_at,expires_at FROM blocks WHERE space=? AND seq>CAST(? AS INTEGER) AND seq<=CAST(? AS INTEGER) ORDER BY seq ASC LIMIT CAST(? AS INTEGER)",
+            [space.clone(), "$last_seq", "$cut_seq", "$fetch_lim"],
+        )?
+    } else {
+        rows(
+            db,
+            "SELECT seq,id,kind,size,created_at,expires_at FROM blocks WHERE space=? AND seq>CAST(? AS INTEGER) AND seq<=CAST(? AS INTEGER) AND kind=? ORDER BY seq ASC LIMIT CAST(? AS INTEGER)",
+            [space.clone(), "$last_seq", "$cut_seq", eff_kind.clone(), "$fetch_lim"],
+        )?
+    }
+
+    let has_more = raw_rows.len() > limit
+    let take = if has_more { limit } else { raw_rows.len() }
+    for i in 0..take {
+        items.push(raw_rows[i].clone())
+    }
+    if has_more && take > 0 {
+        let next_last = number(raw_rows[take - 1][0])
+        next_cursor = random_hex()?
+        exec(
+            db,
+            "INSERT INTO list_cursors(cursor,space,tenant,scope,kind,grant_id,policy_epoch,cut_seq,last_seq,created_at,expires_at) VALUES(?,?,?,?,?,?,CAST(? AS INTEGER),CAST(? AS INTEGER),CAST(? AS INTEGER),CAST(? AS INTEGER),CAST(? AS INTEGER))",
+            [
+                next_cursor.clone(),
+                sp.space.clone(),
+                cut_tenant.clone(),
+                cut_scope.clone(),
+                eff_kind,
+                grant.grant_id.clone(),
+                "$cut_policy_epoch",
+                "$cut_seq",
+                "$next_last",
+                "$ts",
+                "$cur_expires_at",
+            ],
+        )?
+    }
+
+    exec(db, "COMMIT", [])?
+    committed = true
+
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+    for i in 0..items.len() {
+        let row = items[i]
+        w.begin_object()
+        w.field_str("id", row[1])
+        w.field_str("kind", row[2])
+        w.field_u64("size", number(row[3]))
+        w.field_u64("seq", number(row[0]))
+        w.field_u64("createdAt", number(row[4]))
+        if row[5].is_empty() { w.field_null("expiresAt") } else { w.field_u64("expiresAt", number(row[5])) }
+        w.end_object()
+    }
+    w.end_array()
+    if !next_cursor.is_empty() {
+        w.field_str("next", next_cursor)
+    } else {
+        w.field_null("next")
+    }
+    w.key("cut")
+    w.begin_object()
+    w.field_u64("seq", cut_seq)
+    w.field_u64("policyEpoch", cut_policy_epoch)
+    w.field_str("tenant", cut_tenant)
+    w.field_str("space", space)
+    w.field_str("scope", cut_scope)
+    w.field_u64("evictedThroughSeq", cut_evicted_seq)
+    w.end_object()
+    w.end_object()
+    json(200, w.finish())
+}
+
+priv fn v2_handle_blocks_bulk_delete(c: Config, db: u64, r: Request, space: str) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let (sp_auth, meta, _) = v2_auth_grant(db, space, r.token, "delete")?
+    if meta.remote_writes_frozen {
+        fail issue(409, "writes_frozen")
+    }
+    if v2_optional_policy_epoch(r)? is .Some(ep) {
+        if ep != sp_auth.policy_version {
+            fail issue(409, "stale_policy_epoch")
+        }
+    }
+    let filter = blk_parse_filter(r.query)?
+    let (purged_blocks, purged_bytes) = purge(c, db, space, filter)?
+    let .Some(sp) = blk_load_space(db, space)? else {
+        fail issue(404, "space_not_found")
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("space", space)
+    w.field_str("filter", filter)
+    w.field_u64("purgedBlocks", purged_blocks)
+    w.field_u64("purgedBytes", purged_bytes)
+    w.field_u64("usedBytes", sp.used_bytes)
+    w.field_u64("blockCount", sp.block_count)
+    w.end_object()
+    json(200, w.finish())
+}
+
+pub fn v2_sync_limit(c: Config, db: u64, r: Request, space: str) -> u64 needs { std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let _ = c
+    if !r.sync {
+        fail issue(404, "not_found")
+    }
+    let route = v2_parse_route(r.path, space)?
+    match route {
+        .Status => {
+            if r.method != "GET" { fail issue(405, "method_not_allowed") }
+            let (_, _, _) = v2_auth_grant(db, space, r.token, "read")?
+            0
+        }
+        .Blocks => {
+            if r.method == "GET" {
+                let (sp, _, _) = v2_auth_grant(db, space, r.token, "read")?
+                if sp.mode == "peer" { fail issue(403, "mode_disallows_storage") }
+                0
+            } else if r.method == "DELETE" {
+                let (sp, meta, _) = v2_auth_grant(db, space, r.token, "delete")?
+                if meta.remote_writes_frozen { fail issue(409, "writes_frozen") }
+                if v2_optional_policy_epoch(r)? is .Some(ep) {
+                    if ep != sp.policy_version { fail issue(409, "stale_policy_epoch") }
+                }
+                let _ = blk_parse_filter(r.query)?
+                0
+            } else {
+                fail issue(405, "method_not_allowed")
+            }
+        }
+        .Block { id } => {
+            if r.method == "GET" {
+                let (sp, _, _) = v2_auth_grant(db, space, r.token, "read")?
+                if !valid_id(id) { fail issue(400, "invalid_block_id") }
+                if sp.mode == "peer" { fail issue(403, "mode_disallows_storage") }
+                0
+            } else if r.method == "DELETE" {
+                let (sp, meta, _) = v2_auth_grant(db, space, r.token, "delete")?
+                if meta.remote_writes_frozen { fail issue(409, "writes_frozen") }
+                if v2_optional_policy_epoch(r)? is .Some(ep) {
+                    if ep != sp.policy_version { fail issue(409, "stale_policy_epoch") }
+                }
+                if !valid_id(id) { fail issue(400, "invalid_block_id") }
+                0
+            } else if r.method == "PUT" {
+                let (sp, meta, _) = v2_auth_grant(db, space, r.token, "write")?
+                if meta.remote_writes_frozen { fail issue(409, "writes_frozen") }
+                if !valid_id(id) { fail issue(400, "invalid_block_id") }
+                if !blk_valid_kind(r.kind) { fail issue(400, "invalid_kind") }
+                let ep = v2_require_policy_epoch(r)?
+                if ep != sp.policy_version { fail issue(409, "stale_policy_epoch") }
+                if !blk_mode_allows_kind(sp.mode, r.kind) {
+                    if sp.mode == "peer" { fail issue(403, "mode_disallows_storage") }
+                    fail issue(403, "mode_disallows_kind")
+                }
+                let batch_cap = if sp.max_batch_bytes < BLOB_MAX_HARD_BYTES {
+                    sp.max_batch_bytes
+                } else {
+                    BLOB_MAX_HARD_BYTES
+                }
+                let check_ts = now()
+                let live_existing = rows(
+                    db,
+                    "SELECT size FROM blocks WHERE space=? AND id=? AND (expires_at IS NULL OR expires_at>CAST(? AS INTEGER))",
+                    [space.clone(), id.clone(), "$check_ts"],
+                )?
+                if !live_existing.is_empty() {
+                    let ex_size = number(live_existing[0][0])
+                    let cap = if ex_size > batch_cap { ex_size } else { batch_cap }
+                    if cap < BLOB_MAX_HARD_BYTES { cap } else { BLOB_MAX_HARD_BYTES }
+                } else {
+                    if sp.mode == "hosted" && sp.used_bytes > sp.max_bytes {
+                        fail issue(507, "quota_exceeded")
+                    }
+                    batch_cap
+                }
+            } else {
+                fail issue(405, "method_not_allowed")
+            }
+        }
+        .Checkpoints => {
+            if r.method == "GET" {
+                let (sp, _, _) = v2_auth_grant(db, space, r.token, "read")?
+                if sp.mode == "peer" { fail issue(403, "mode_disallows_storage") }
+                0
+            } else if r.method == "POST" {
+                let (sp, meta, _) = v2_auth_grant(db, space, r.token, "checkpoint")?
+                if sp.mode == "peer" { fail issue(403, "mode_disallows_storage") }
+                if sp.mode != "hosted" { fail issue(403, "mode_disallows_checkpoints") }
+                if meta.remote_writes_frozen { fail issue(409, "writes_frozen") }
+                if v2_optional_policy_epoch(r)? is .Some(ep) {
+                    if ep != sp.policy_version { fail issue(409, "stale_policy_epoch") }
+                }
+                V2_MAX_CHECKPOINT_JSON_BYTES
+            } else {
+                fail issue(405, "method_not_allowed")
+            }
+        }
+        .Checkpoint { id } => {
+            if r.method != "GET" { fail issue(405, "method_not_allowed") }
+            let (sp, _, _) = v2_auth_grant(db, space, r.token, "read")?
+            if sp.mode == "peer" { fail issue(403, "mode_disallows_storage") }
+            if id != "latest" && !v2_valid_ident(id) { fail issue(404, "checkpoint_not_found") }
+            0
+        }
+    }
+}
+
+pub fn v2_sync_request(c: Config, db: u64, r: Request, space: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
+    if !r.sync {
+        fail issue(404, "not_found")
+    }
+    let route = v2_parse_route(r.path, space)?
+    match route {
+        .Status => v2_handle_status(c, db, r, space)?
+        .Blocks => {
+            if r.method == "GET" {
+                v2_handle_blocks_list(c, db, r, space)?
+            } else if r.method == "DELETE" {
+                v2_handle_blocks_bulk_delete(c, db, r, space)?
+            } else {
+                fail issue(405, "method_not_allowed")
+            }
+        }
+        .Block { id } => {
+            if r.method == "PUT" {
+                v2_handle_block_put(c, db, r, space, id)?
+            } else if r.method == "GET" {
+                v2_handle_block_get(c, db, r, space, id)?
+            } else if r.method == "DELETE" {
+                v2_handle_block_delete(c, db, r, space, id)?
+            } else {
+                fail issue(405, "method_not_allowed")
+            }
+        }
+        .Checkpoints => {
+            if r.method == "POST" {
+                v2_handle_checkpoint_post(c, db, r, space)?
+            } else if r.method == "GET" {
+                v2_handle_checkpoints_list(c, db, r, space)?
+            } else {
+                fail issue(405, "method_not_allowed")
+            }
+        }
+        .Checkpoint { id } => {
+            if r.method != "GET" { fail issue(405, "method_not_allowed") }
+            v2_handle_checkpoint_get(c, db, r, space, id)?
+        }
+    }
+}

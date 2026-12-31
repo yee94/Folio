@@ -6,7 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       candidate:
-        description: Publish the verified release candidate to the private repository
+        description: Publish verified release candidate (vX.Y.Z-rc.N) from verified main SHA
+        type: boolean
+        default: false
+      release:
+        description: Publish verified stable release (vX.Y.Z, e.g. v0.1.0) from verified main SHA
         type: boolean
         default: false
 permissions:
@@ -31,11 +35,12 @@ jobs:
         run: sudo apt-get install -y sqlite3 libsqlite3-dev
       - run: bash scripts/build-server.sh
       - run: python3 scripts/test_server.py
+      - run: python3 scripts/test_server_v2.py --bin build/folio-server
       - run: blood check && blood lint && blood test
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
           bun-version: 1.5.0
-      - run: bun run build && bun test --timeout 30000 core/
+      - run: bun run build && bun test --timeout 30000 core/ sdk/
       - name: Build and test each Blood CLI independently
         run: |
           bash scripts/build-cli.sh file
@@ -55,6 +60,20 @@ jobs:
           python3 scripts/test-native-hosted.py
       - run: bash bindings/scripts/build-c.sh && build/bindings/c/folio_test
       - run: bash scripts/package.sh
+      - name: Package standalone desktop native SDK library, header, C wrapper, and checksums
+        run: |
+          set -euo pipefail
+          platform=$(uname -s | tr '[:upper:]' '[:lower:]')
+          arch=$(uname -m)
+          bash bindings/scripts/package-desktop.sh
+          case "${platform}-${arch}" in
+            darwin-arm64) target="macos-arm64" ;;
+            darwin-x86_64) target="macos-x64" ;;
+            linux-x86_64) target="linux-x64" ;;
+            linux-aarch64|linux-arm64) target="linux-arm64" ;;
+            *) echo "unsupported desktop target ${platform}-${arch}" >&2; exit 1 ;;
+          esac
+          tar -czf "dist/folio-sdk-native-${platform}-${arch}.tar.gz" -C "build/bindings/desktop" "$target"
       - if: runner.os == 'Linux'
         name: Build Android arm64 SDK and verify Kotlin against packaged classes
         run: |
@@ -101,7 +120,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Server build failed' }
           & "$env:RUNNER_TEMP/blood/bin/blood.exe" build fadmin.main --release -o build/folio-admin.exe
           if ($LASTEXITCODE) { throw 'Admin build failed' }
-          bun test --timeout 30000 core/
+          bun test --timeout 30000 core/ sdk/
           if ($LASTEXITCODE) { throw 'Windows tests failed' }
       - name: Standalone Windows CLIs
         shell: pwsh
@@ -125,6 +144,8 @@ jobs:
             if ($LASTEXITCODE) { throw 'Installed package verification failed' }
             bun scripts/test-space-sdk.ts
             if ($LASTEXITCODE) { throw 'Space SDK verification failed' }
+            bun test --timeout 30000 core/ sdk/replication.test.ts
+            if ($LASTEXITCODE) { throw 'Extracted Windows replication SDK verification failed' }
           } finally { Pop-Location }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -148,16 +169,16 @@ jobs:
       - run: docker compose -f deploy/compose.yaml -f deploy/compose.admin.yaml config -q
       - run: docker build -f deploy/Dockerfile --build-arg FOLIO_REVISION="$GITHUB_SHA" -t folio-server:ci .
       - run: FOLIO_IMAGE=folio-server:ci FOLIO_SKIP_BUILD=1 bash deploy/smoke.sh
-      - if: inputs.candidate
+      - if: inputs.candidate || inputs.release
         run: docker save folio-server:ci | gzip > "folio-server-$(uname -m).tar.gz"
-      - if: inputs.candidate
+      - if: inputs.candidate || inputs.release
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: container-${{ matrix.os }}
           path: folio-server-*.tar.gz
           if-no-files-found: error
   candidate:
-    if: github.event_name == 'workflow_dispatch' && inputs.candidate && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && inputs.candidate && !inputs.release && github.ref == 'refs/heads/main'
     needs: [native, windows, container]
     runs-on: ubuntu-24.04
     permissions:
@@ -166,12 +187,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.5.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: '*'
           merge-multiple: true
           path: dist
-      - name: Publish immutable candidate only
+      - name: Verify and publish immutable release candidate
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
@@ -179,8 +203,8 @@ jobs:
           set -euo pipefail
           tag="v$(python3 -c 'import json;print(json.load(open("../package.json"))["version"])')"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]
-          test "$(gh repo view --json visibility --jq .visibility)" = PRIVATE
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          ! gh release view "$tag" >/dev/null 2>&1
           test -s Folio.aar
           test -s folio-apple-arm64.tar.gz
           if test -d dist; then mv dist/folio-*.tar.gz .; fi
@@ -189,5 +213,70 @@ jobs:
               test -s "folio-$kind-$target.tar.gz"
             done
           done
+          for pkg in folio-linux-x86_64.tar.gz folio-darwin-arm64.tar.gz folio-windows-x64.tar.gz \
+                     folio-sdk-native-linux-x86_64.tar.gz folio-sdk-native-darwin-arm64.tar.gz folio-sdk-native-windows-x86_64.tar.gz; do
+            test -s "$pkg"
+          done
+          unpack_dir=$(mktemp -d)
+          trap 'rm -rf "$unpack_dir"' EXIT
+          tar -xzf folio-linux-x86_64.tar.gz -C "$unpack_dir"
+          (cd "$unpack_dir/folio-linux-x86_64" && test -s build/libfolio.so && bun test --timeout 30000 core/ sdk/replication.test.ts)
           sha256sum *.tar.gz Folio.aar > SHA256SUMS
+          sha256sum -c SHA256SUMS
           gh release create "$tag" --prerelease --target "$GITHUB_SHA" --title "Folio $tag" --notes-file ../RELEASE.md *.tar.gz Folio.aar SHA256SUMS
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.release && !inputs.candidate && github.ref == 'refs/heads/main'
+    needs: [native, windows, container]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.5.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: '*'
+          merge-multiple: true
+          path: dist
+      - name: Verify artifacts, unpack-and-run SDK tests, checksum, and publish stable release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$(python3 -c 'import json;print(json.load(open("../package.json"))["version"])')"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          ! gh release view "$tag" >/dev/null 2>&1
+          test -s Folio.aar
+          test -s folio-apple-arm64.tar.gz
+          if test -d dist; then mv dist/folio-*.tar.gz .; fi
+          for kind in file sqlite host; do
+            for target in linux-x86_64 darwin-arm64 windows-x86_64; do
+              test -s "folio-$kind-$target.tar.gz"
+            done
+          done
+          for pkg in folio-linux-x86_64.tar.gz folio-darwin-arm64.tar.gz folio-windows-x64.tar.gz \
+                     folio-sdk-native-linux-x86_64.tar.gz folio-sdk-native-darwin-arm64.tar.gz folio-sdk-native-windows-x86_64.tar.gz \
+                     folio-server-x86_64.tar.gz folio-server-aarch64.tar.gz; do
+            test -s "$pkg"
+          done
+          unpack_dir=$(mktemp -d)
+          trap 'rm -rf "$unpack_dir"' EXIT
+          tar -xzf folio-linux-x86_64.tar.gz -C "$unpack_dir"
+          (
+            cd "$unpack_dir/folio-linux-x86_64"
+            test -s build/libfolio.so
+            test -s sdk/replication.ts
+            bun test --timeout 30000 core/ sdk/replication.test.ts
+            bun scripts/test-space-sdk.ts
+          )
+          tar -xzf folio-sdk-native-linux-x86_64.tar.gz -C "$unpack_dir"
+          (cd "$unpack_dir/linux-x64" && sha256sum -c SHA256SUMS.txt)
+          sha256sum *.tar.gz Folio.aar > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Folio $tag" --notes-file ../RELEASE.md *.tar.gz Folio.aar SHA256SUMS

@@ -1,0 +1,541 @@
+namespace fsrv
+
+pub struct V2SpaceMeta {
+    pub v2_enabled: bool
+    pub checkpoint_revision: u64
+    pub latest_checkpoint_id: str
+    pub backup_expires_at: Option<u64>
+    pub remote_writes_frozen: bool
+    pub last_mode_transition_at: Option<u64>
+    pub last_recovery_source: str
+}
+
+pub struct V2Grant {
+    pub grant_id: str
+    pub space: str
+    pub device_id: str
+    pub actor: str
+    pub issuer: str
+    pub app: str
+    pub scopes_json: str
+    pub operations_json: str
+    pub policy_epoch: u64
+    pub created_at: u64
+    pub expires_at: Option<u64>
+    pub revoked_at: Option<u64>
+}
+
+pub fn v2_default_meta() -> V2SpaceMeta {
+    V2SpaceMeta {
+        v2_enabled: false,
+        checkpoint_revision: 0,
+        latest_checkpoint_id: "",
+        backup_expires_at: .None,
+        remote_writes_frozen: false,
+        last_mode_transition_at: .None,
+        last_recovery_source: "",
+    }
+}
+
+pub fn v2_valid_ident(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57)
+            || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || b == 45
+            || b == 46
+            || b == 58
+            || b == 95
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn v2_valid_scope_pattern(s: str) -> bool {
+    if s == "*" { return true }
+    if s.is_empty() || s.len() > 128 { return false }
+    if s.contains("..") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 42 {
+            // '*' is only permitted as trailing "/*"
+            if i != s.len() - 1 || i == 0 || s.byte(i - 1) != 47 {
+                return false
+            }
+            continue
+        }
+        let ok = (b >= 48 && b <= 57)
+            || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || b == 45
+            || b == 46
+            || b == 47
+            || b == 58
+            || b == 95
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn v2_valid_scope_value(s: str) -> bool {
+    if s == "*" { return true }
+    if s.is_empty() || s.len() > 128 { return false }
+    if s.contains("..") || s.contains("*") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57)
+            || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || b == 45
+            || b == 46
+            || b == 47
+            || b == 58
+            || b == 95
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn v2_valid_operation(op: str) -> bool {
+    op == "read" || op == "write" || op == "checkpoint" || op == "delete"
+}
+
+pub fn v2_scope_pattern_matches(pattern: str, target: str) -> bool {
+    if pattern == "*" { return true }
+    if target == "*" { return false }
+    if pattern == target { return true }
+    if pattern.ends_with("/*") && pattern.len() >= 2 {
+        let prefix = pattern[0..(pattern.len() - 1)]
+        return target.starts_with(prefix)
+    }
+    false
+}
+
+pub fn v2_scope_allowed(scopes_json: str, target: str) -> bool {
+    let doc = std.json.Doc.parse(scopes_json) ?? return false
+    let root = doc.root()
+    if !root.is_array() { return false }
+    for i in 0..root.len() {
+        if root.at(i) is .Some(node) {
+            if node.as_str() is .Some(pat) {
+                if v2_scope_pattern_matches(pat, target) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn v2_op_allowed(ops_json: str, required_op: str) -> bool {
+    let doc = std.json.Doc.parse(ops_json) ?? return false
+    let root = doc.root()
+    if !root.is_array() { return false }
+    for i in 0..root.len() {
+        if root.at(i) is .Some(node) {
+            if node.as_str() is .Some(op) {
+                if op == required_op {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn v2_load_meta(db: u64, space: str) -> V2SpaceMeta needs { folio_sql.Sqlite } fails { Err } {
+    let data = rows(
+        db,
+        "SELECT v2_enabled,checkpoint_revision,COALESCE(latest_checkpoint_id,''),backup_expires_at,remote_writes_frozen,last_mode_transition_at,COALESCE(last_recovery_source,'') FROM space_v2_meta WHERE space=?",
+        [space.clone()],
+    )?
+    if data.is_empty() {
+        return v2_default_meta()
+    }
+    let a = data[0]
+    let backup_exp: Option<u64> = if a[3].is_empty() { .None } else { .Some(number(a[3])) }
+    let trans_at: Option<u64> = if a[5].is_empty() { .None } else { .Some(number(a[5])) }
+    V2SpaceMeta {
+        v2_enabled: a[0] == "1",
+        checkpoint_revision: number(a[1]),
+        latest_checkpoint_id: a[2].clone(),
+        backup_expires_at: backup_exp,
+        remote_writes_frozen: a[4] == "1",
+        last_mode_transition_at: trans_at,
+        last_recovery_source: a[6].clone(),
+    }
+}
+
+pub fn v2_is_enabled(db: u64, space: str) -> bool needs { folio_sql.Sqlite } fails { Err } {
+    scalar(db, "SELECT v2_enabled FROM space_v2_meta WHERE space=?", [space.clone()])? == "1"
+}
+
+pub fn v2_ensure_meta_tx(db: u64, space: str, enabled: bool) needs { folio_sql.Sqlite } fails { Err } {
+    let flag = if enabled { "1" } else { "0" }
+    exec(
+        db,
+        "INSERT INTO space_v2_meta(space,v2_enabled,checkpoint_revision,remote_writes_frozen) VALUES(?,CAST(? AS INTEGER),0,0) ON CONFLICT(space) DO UPDATE SET v2_enabled=MAX(space_v2_meta.v2_enabled,CAST(? AS INTEGER))",
+        [space.clone(), flag.clone(), flag],
+    )?
+}
+
+pub fn v2_check_v1_disabled(db: u64, sp: BlkSpace, token_hash: str) needs { folio_sql.Sqlite } fails { Err } {
+    let matches_legacy = valid_id(sp.token_hash) && equal(token_hash, sp.token_hash)
+    if matches_legacy {
+        fail issue(403, "legacy_auth_disabled")
+    }
+    let grant_hit = scalar(
+        db,
+        "SELECT grant_id FROM space_grants WHERE space=? AND token_hash=?",
+        [sp.space.clone(), token_hash.clone()],
+    )?
+    if !grant_hit.is_empty() {
+        fail issue(403, "legacy_auth_disabled")
+    }
+    fail issue(401, "unauthorized")
+}
+
+pub fn v2_auth_grant(db: u64, space: str, token: str, required_op: str) -> (BlkSpace, V2SpaceMeta, V2Grant) needs { std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    if !valid_space(space) {
+        fail issue(400, "invalid_space")
+    }
+    if token.is_empty() {
+        fail issue(401, "unauthorized")
+    }
+    let token_hash = sha(token)
+    let maybe_sp = blk_load_space(db, space)?
+    let .Some(sp) = maybe_sp else {
+        let _ = equal(token_hash, "0000000000000000000000000000000000000000000000000000000000000000")
+        fail issue(401, "unauthorized")
+    }
+    let meta = v2_load_meta(db, space)?
+    if !meta.v2_enabled {
+        let _ = equal(token_hash, "0000000000000000000000000000000000000000000000000000000000000000")
+        fail issue(401, "unauthorized")
+    }
+    let data = rows(
+        db,
+        "SELECT grant_id,space,device_id,actor,issuer,app,scopes_json,operations_json,token_hash,policy_epoch,created_at,expires_at,revoked_at FROM space_grants WHERE space=? AND token_hash=?",
+        [space.clone(), token_hash.clone()],
+    )?
+    if data.is_empty() {
+        let _ = equal(token_hash, "0000000000000000000000000000000000000000000000000000000000000000")
+        fail issue(401, "unauthorized")
+    }
+    let row = data[0]
+    if !equal(token_hash, row[8]) {
+        fail issue(401, "unauthorized")
+    }
+    let expires_at: Option<u64> = if row[11].is_empty() { .None } else { .Some(number(row[11])) }
+    let revoked_at: Option<u64> = if row[12].is_empty() { .None } else { .Some(number(row[12])) }
+    if revoked_at is .Some(_) {
+        fail issue(401, "grant_revoked")
+    }
+    if expires_at is .Some(exp) {
+        if now() >= exp {
+            fail issue(401, "grant_expired")
+        }
+    }
+    if sp.status == "suspended" {
+        fail issue(403, "space_suspended")
+    }
+    let grant = V2Grant {
+        grant_id: row[0].clone(),
+        space: row[1].clone(),
+        device_id: row[2].clone(),
+        actor: row[3].clone(),
+        issuer: row[4].clone(),
+        app: row[5].clone(),
+        scopes_json: row[6].clone(),
+        operations_json: row[7].clone(),
+        policy_epoch: number(row[9]),
+        created_at: number(row[10]),
+        expires_at: expires_at,
+        revoked_at: revoked_at,
+    }
+    if !required_op.is_empty() && !v2_op_allowed(grant.operations_json, required_op) {
+        fail issue(403, "grant_operation_denied")
+    }
+    (sp, meta, grant)
+}
+
+pub fn v2_space_json(db: u64, space: str) -> str needs { folio_sql.Sqlite } fails { Err } {
+    let base = space_json(db, space)?
+    let meta = v2_load_meta(db, space)?
+    let pv = number(scalar(db, "SELECT policy_version FROM spaces WHERE space=?", [space.clone()])?)
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("v2Enabled", meta.v2_enabled)
+    w.field_u64("policyEpoch", pv)
+    w.field_u64("checkpointRevision", meta.checkpoint_revision)
+    if meta.latest_checkpoint_id.is_empty() {
+        w.field_null("latestCheckpointId")
+    } else {
+        w.field_str("latestCheckpointId", meta.latest_checkpoint_id)
+    }
+    w.field_bool("remoteWritesFrozen", meta.remote_writes_frozen)
+    if meta.backup_expires_at is .Some(bexp) {
+        w.field_u64("backupExpiresAt", bexp)
+    } else {
+        w.field_null("backupExpiresAt")
+    }
+    if meta.last_mode_transition_at is .Some(tat) {
+        w.field_u64("lastModeTransitionAt", tat)
+    } else {
+        w.field_null("lastModeTransitionAt")
+    }
+    if meta.last_recovery_source.is_empty() {
+        w.field_null("lastRecoverySource")
+    } else {
+        w.field_str("lastRecoverySource", meta.last_recovery_source)
+    }
+    w.end_object()
+    let extra = w.finish()
+    // Strip enclosing braces from extra and splice into base object.
+    if extra.len() < 2 { fail issue(500, "invalid_metadata") }
+    adm_extend_object(base, extra[1..(extra.len() - 1)].clone())?
+}
+
+priv fn v2_parse_str_array(node: std.json.DocNode, max_items: u64, err_code: str) -> Vec<str> fails { Err } {
+    if !node.is_array() || node.len() == 0 || node.len() > max_items {
+        fail issue(400, err_code)
+    }
+    let out: Vec<str> = []
+    for i in 0..node.len() {
+        let .Some(el) = node.at(i) else { fail issue(400, err_code) }
+        let .Some(s) = el.as_str() else { fail issue(400, err_code) }
+        out.push(s)
+    }
+    out
+}
+
+priv fn v2_encode_str_array(items: Vec<str>) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.value(items)
+    w.finish()
+}
+
+pub fn v2_adm_create_grant(db: u64, space: str, r: Request) -> Reply needs { std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
+    if !valid_space(space) { fail issue(400, "invalid_space") }
+    let doc = adm_parse_body(r.body)?
+    let root = doc.root()
+
+    let device_id = if root.get("deviceId") is .Some(n) {
+        let .Some(s) = n.as_str() else { fail issue(400, "invalid_device_id") }
+        s
+    } else { fail issue(400, "invalid_device_id") }
+    if !v2_valid_ident(device_id) { fail issue(400, "invalid_device_id") }
+
+    let actor = if root.get("actor") is .Some(n) {
+        let .Some(s) = n.as_str() else { fail issue(400, "invalid_actor") }
+        s
+    } else { fail issue(400, "invalid_actor") }
+    if !v2_valid_ident(actor) { fail issue(400, "invalid_actor") }
+
+    let issuer = if root.get("issuer") is .Some(n) {
+        if n.is_null() { "admin" } else {
+            let .Some(s) = n.as_str() else { fail issue(400, "invalid_issuer") }
+            if !v2_valid_ident(s) { fail issue(400, "invalid_issuer") }
+            s
+        }
+    } else { "admin" }
+
+    let app = if root.get("app") is .Some(n) {
+        if n.is_null() { "folio" } else {
+            let .Some(s) = n.as_str() else { fail issue(400, "invalid_app") }
+            if !v2_valid_ident(s) { fail issue(400, "invalid_app") }
+            s
+        }
+    } else { "folio" }
+
+    let grant_id = if root.get("grantId") is .Some(n) {
+        if n.is_null() { adm_new_uuid()? } else {
+            let .Some(s) = n.as_str() else { fail issue(400, "invalid_grant_id") }
+            if !v2_valid_ident(s) { fail issue(400, "invalid_grant_id") }
+            s
+        }
+    } else { adm_new_uuid()? }
+
+    let scopes: Vec<str> = if root.get("scopes") is .Some(n) {
+        let parsed = v2_parse_str_array(n, 64, "invalid_scopes")?
+        for i in 0..parsed.len() {
+            if !v2_valid_scope_pattern(parsed[i]) { fail issue(400, "invalid_scopes") }
+        }
+        parsed
+    } else {
+        ["*"]
+    }
+
+    let ops: Vec<str> = if root.get("operations") is .Some(n) {
+        let parsed = v2_parse_str_array(n, 8, "invalid_operations")?
+        for i in 0..parsed.len() {
+            if !v2_valid_operation(parsed[i]) { fail issue(400, "invalid_operations") }
+        }
+        parsed
+    } else {
+        ["read", "write", "checkpoint", "delete"]
+    }
+
+    let created_at = now()
+    let expires_at: Option<u64> = if root.get("expiresAt") is .Some(n) {
+        if n.is_null() { .None } else {
+            let .Some(v) = adm_as_pos_int(n) else { fail issue(400, "invalid_expires_at") }
+            .Some(v)
+        }
+    } else if root.get("ttlMs") is .Some(n) {
+        if n.is_null() { .None } else {
+            let .Some(v) = adm_as_pos_int(n) else { fail issue(400, "invalid_ttl") }
+            .Some(created_at + v)
+        }
+    } else { .None }
+
+    let raw_token = ""
+    let token_hash = if root.get("tokenHash") is .Some(n) {
+        if n.is_null() {
+            raw_token = random_hex()?
+            sha(raw_token)
+        } else {
+            let .Some(s) = n.as_str() else { fail issue(400, "invalid_token_hash") }
+            if !valid_id(s) { fail issue(400, "invalid_token_hash") }
+            s
+        }
+    } else {
+        raw_token = random_hex()?
+        sha(raw_token)
+    }
+
+    let scopes_json = v2_encode_str_array(scopes)
+    let ops_json = v2_encode_str_array(ops)
+    let exp_arg = if expires_at is .Some(v) { "$v" } else { "" }
+
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer adm_rollback_quiet(db)
+
+    let sp_rows = rows(db, "SELECT tenant,policy_version FROM spaces WHERE space=?", [space.clone()])?
+    if sp_rows.is_empty() { fail issue(404, "space_not_found") }
+    if !v2_is_enabled(db, space)? { fail issue(409, "v2_not_enabled") }
+    let tenant = sp_rows[0][0].clone()
+    let policy_epoch = number(sp_rows[0][1])
+
+    if !scalar(db, "SELECT 1 FROM space_grants WHERE grant_id=?", [grant_id.clone()])?.is_empty() {
+        fail issue(409, "grant_conflict")
+    }
+    if !scalar(db, "SELECT 1 FROM space_grants WHERE token_hash=?", [token_hash.clone()])?.is_empty() {
+        fail issue(409, "grant_conflict")
+    }
+
+    exec(
+        db,
+        "INSERT INTO space_grants(grant_id,space,device_id,actor,issuer,app,scopes_json,operations_json,token_hash,policy_epoch,created_at,expires_at,revoked_at) VALUES(?,?,?,?,?,?,?,?,?,CAST(? AS INTEGER),CAST(? AS INTEGER),CAST(NULLIF(?,'') AS INTEGER),NULL)",
+        [
+            grant_id.clone(),
+            space.clone(),
+            device_id.clone(),
+            actor.clone(),
+            issuer.clone(),
+            app.clone(),
+            scopes_json.clone(),
+            ops_json.clone(),
+            token_hash,
+            "$policy_epoch",
+            "$created_at",
+            exp_arg,
+        ],
+    )?
+    exec(db, "COMMIT", [])?
+
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_str("grantId", grant_id)
+    w.field_str("space", space)
+    w.field_str("tenant", tenant)
+    w.field_str("deviceId", device_id)
+    w.field_str("actor", actor)
+    w.field_str("issuer", issuer)
+    w.field_str("app", app)
+    w.field_raw("scopes", scopes_json) ?? fail issue(500, "internal_error")
+    w.field_raw("operations", ops_json) ?? fail issue(500, "internal_error")
+    w.field_u64("policyEpoch", policy_epoch)
+    w.field_u64("createdAt", created_at)
+    if expires_at is .Some(exp) { w.field_u64("expiresAt", exp) } else { w.field_null("expiresAt") }
+    w.field_null("revokedAt")
+    if !raw_token.is_empty() {
+        w.field_str("token", raw_token)
+    }
+    w.end_object()
+    json(201, w.finish())
+}
+
+pub fn v2_adm_list_grants(db: u64, space: str) -> Reply needs { std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    if !valid_space(space) { fail issue(400, "invalid_space") }
+    if scalar(db, "SELECT 1 FROM spaces WHERE space=?", [space.clone()])?.is_empty() {
+        fail issue(404, "space_not_found")
+    }
+    let data = rows(
+        db,
+        "SELECT grant_id,device_id,actor,issuer,app,scopes_json,operations_json,policy_epoch,created_at,expires_at,revoked_at FROM space_grants WHERE space=? ORDER BY created_at ASC, grant_id ASC",
+        [space.clone()],
+    )?
+    let ts = now()
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("space", space)
+    w.key("grants")
+    w.begin_array()
+    for i in 0..data.len() {
+        let row = data[i]
+        let has_exp = !row[9].is_empty()
+        let exp_val = number(row[9])
+        let has_rev = !row[10].is_empty()
+        let active = !has_rev && (!has_exp || ts < exp_val)
+        w.begin_object()
+        w.field_str("grantId", row[0])
+        w.field_str("deviceId", row[1])
+        w.field_str("actor", row[2])
+        w.field_str("issuer", row[3])
+        w.field_str("app", row[4])
+        w.field_raw("scopes", row[5]) ?? fail issue(500, "invalid_metadata")
+        w.field_raw("operations", row[6]) ?? fail issue(500, "invalid_metadata")
+        w.field_u64("policyEpoch", number(row[7]))
+        w.field_u64("createdAt", number(row[8]))
+        if has_exp { w.field_u64("expiresAt", exp_val) } else { w.field_null("expiresAt") }
+        if has_rev { w.field_u64("revokedAt", number(row[10])) } else { w.field_null("revokedAt") }
+        w.field_bool("active", active)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    json(200, w.finish())
+}
+
+pub fn v2_adm_revoke_grant(db: u64, space: str, grant_id: str) -> Reply needs { std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    if !valid_space(space) { fail issue(400, "invalid_space") }
+    if !v2_valid_ident(grant_id) { fail issue(404, "grant_not_found") }
+    let ts = now()
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer adm_rollback_quiet(db)
+    let found = scalar(
+        db,
+        "SELECT grant_id FROM space_grants WHERE space=? AND grant_id=? AND revoked_at IS NULL",
+        [space.clone(), grant_id.clone()],
+    )?
+    if found.is_empty() { fail issue(404, "grant_not_found") }
+    exec(
+        db,
+        "UPDATE space_grants SET revoked_at=CAST(? AS INTEGER) WHERE space=? AND grant_id=? AND revoked_at IS NULL",
+        ["$ts", space.clone(), grant_id.clone()],
+    )?
+    exec(db, "DELETE FROM list_cursors WHERE grant_id=?", [grant_id.clone()])?
+    exec(db, "COMMIT", [])?
+
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_bool("revoked", true)
+    w.field_str("grantId", grant_id)
+    w.field_str("space", space)
+    w.field_u64("revokedAt", ts)
+    w.end_object()
+    json(200, w.finish())
+}

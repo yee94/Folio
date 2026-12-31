@@ -16,7 +16,15 @@ enum class FolioStatus(val code: Int) {
     NO_PENDING(-9),
     PENDING_EXISTS(-10),
     CONFLICT_DUP(-11),
-    INTERNAL(-12);
+    INTERNAL(-12),
+    UNSUPPORTED(-13),
+    STALE_BASE(-14),
+    PRUNED_HISTORY(-15),
+    UNAUTHORIZED(-16),
+    CORRUPT_CHECKPOINT(-17),
+    INCOMPARABLE(-18),
+    CANCELLED(-19),
+    FRAME_TOO_LARGE(-20);
 
     companion object {
         fun fromCode(code: Int): FolioStatus? = values().firstOrNull { it.code == code }
@@ -28,7 +36,11 @@ object FolioCapabilities {
     const val JSON_REDUCE: Long = 1L shl 0
     const val INSTANCE_TX: Long = 1L shl 1
     const val CHUNKED_READ: Long = 1L shl 2
+    const val DELTA_TX: Long = 1L shl 3
+    const val CHECKPOINT_STREAM: Long = 1L shl 4
+    const val REPLICATION: Long = 1L shl 5
     const val ALL_V1: Long = JSON_REDUCE or INSTANCE_TX or CHUNKED_READ
+    const val ALL_REPLICATION: Long = ALL_V1 or DELTA_TX or CHECKPOINT_STREAM or REPLICATION
 }
 
 data class FolioAbiInfo(
@@ -180,6 +192,29 @@ class FolioInstance private constructor(
 
     fun submitBatch(opsJson: String): Long =
         submitBatch(opsJson.toByteArray(StandardCharsets.UTF_8))
+
+    /** Stage an incremental delta transaction (`{batchId?, expectedVector?, ops}` JSON, Spec 006 F1). */
+    fun submitDelta(reqJson: ByteArray): Long = synchronized(lock) {
+        FolioAbi.verify(FolioCapabilities.DELTA_TX)
+        val h = requireOpenHandleLocked()
+        val statusOut = IntArray(1)
+        val totalLen = FolioNative.submitDelta(h, reqJson, statusOut)
+        if (statusOut[0] == FolioStatus.OK.code) {
+            return totalLen
+        }
+        var detail: String? = null
+        if (totalLen > 0L) {
+            val errStatus = IntArray(1)
+            val errBytes = FolioNative.readResultAll(h, 4096, errStatus)
+            if (errStatus[0] == FolioStatus.OK.code && errBytes != null) {
+                detail = String(errBytes, StandardCharsets.UTF_8)
+            }
+        }
+        throw FolioException(statusOut[0], detail = detail)
+    }
+
+    fun submitDelta(reqJson: String): Long =
+        submitDelta(reqJson.toByteArray(StandardCharsets.UTF_8))
 
     /** Read buffered submit result using chunked reads; never re-executes the batch. */
     fun readResult(chunkSize: Int = 65536): ByteArray = synchronized(lock) {

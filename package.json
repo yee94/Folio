@@ -1,13 +1,14 @@
 {
   "name": "@yee94/folio",
-  "version": "0.1.0-rc.8",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./sdk/index.ts"
+    ".": "./sdk/index.ts",
+    "./replication": "./sdk/replication.ts"
   },
   "scripts": {
-    "build": "bash core/build.sh",
-    "check": "bun run build && bash scripts/build-server.sh && bash scripts/build-cli.sh && bun test --timeout 30000 core/ && bun scripts/test-space-sdk.ts && python3 scripts/package-cli.py"
+    "build": "bash core/build.sh --release --check-header",
+    "check": "bun run build && bash scripts/build-server.sh && bash scripts/build-cli.sh && bun test --timeout 30000 core/ sdk/ && bun scripts/test-space-sdk.ts && python3 scripts/package-cli.py"
   }
 }

@@ -16,6 +16,14 @@ public enum FolioStatus: Int32, Sendable, Equatable {
     case pendingExists = -10
     case conflictDup = -11
     case internalError = -12
+    case unsupported = -13
+    case staleBase = -14
+    case prunedHistory = -15
+    case unauthorized = -16
+    case corruptCheckpoint = -17
+    case incomparable = -18
+    case cancelled = -19
+    case frameTooLarge = -20
 }
 
 /// Errors thrown by the Swift Folio binding.
@@ -69,6 +77,7 @@ public struct FolioProgress: Codable, Sendable, Equatable {
     public let conflictKeys: UInt64
     public let pending: Bool
     public let committedBatches: UInt64
+    public let lastCommittedBatch: String?
 }
 
 /// Capability constants mirrored from `core/folio.h`.
@@ -76,7 +85,11 @@ public enum FolioCapabilities {
     public static let jsonReduce: UInt64 = UInt64(FOLIO_CAP_JSON_REDUCE)
     public static let instanceTx: UInt64 = UInt64(FOLIO_CAP_INSTANCE_TX)
     public static let chunkedRead: UInt64 = UInt64(FOLIO_CAP_CHUNKED_READ)
+    public static let deltaTx: UInt64 = UInt64(FOLIO_CAP_DELTA_TX)
+    public static let checkpointStream: UInt64 = UInt64(FOLIO_CAP_CHECKPOINT_STREAM)
+    public static let replication: UInt64 = UInt64(FOLIO_CAP_REPLICATION)
     public static let allV1: UInt64 = jsonReduce | instanceTx | chunkedRead
+    public static let allReplication: UInt64 = allV1 | deltaTx | checkpointStream | replication
 }
 
 @inline(__always)
@@ -174,6 +187,33 @@ public enum FolioABI {
         }
         return str
     }
+
+    /// Evaluate `covers(have, need)` against native replication core (Spec 006 F3).
+    public static func coversJSON(_ requestJSON: Data, initialCapacity: Int = 1024) throws -> Data {
+        try verify(requiredCapabilities: FolioCapabilities.replication)
+        var cap = max(initialCapacity, 64)
+        var outBuf = [UInt8](repeating: 0, count: cap)
+        for _ in 0..<4 {
+            var needed: UInt64 = 0
+            let rc: Int32 = requestJSON.withUnsafeBytes { rawIn in
+                let inPtr = rawIn.bindMemory(to: UInt8.self).baseAddress
+                return outBuf.withUnsafeMutableBufferPointer { outPtr in
+                    folio_covers(inPtr, rawIn.count, outPtr.baseAddress, outPtr.count, &needed)
+                }
+            }
+            try checkBloodTrap()
+            if rc == FOLIO_OK {
+                return Data(outBuf.prefix(Int(needed)))
+            }
+            if rc == FOLIO_ERR_BUFFER_TOO_SMALL {
+                cap = max(Int(needed), 1)
+                outBuf = [UInt8](repeating: 0, count: cap)
+                continue
+            }
+            throw mapError(rc)
+        }
+        throw FolioError.status(.bufferTooSmall, detail: "covers output buffer did not converge")
+    }
 }
 
 /// Thread-safe, serially driven wrapper around an opaque `folio_handle_t` instance.
@@ -259,6 +299,39 @@ public final class FolioInstance: @unchecked Sendable {
     @discardableResult
     public func submitBatch(_ opsJSON: String) throws -> UInt64 {
         try submitBatch(Data(opsJSON.utf8))
+    }
+
+    /// Stage an incremental delta transaction (`{batchId?, expectedVector?, ops}` JSON, Spec 006 F1).
+    @discardableResult
+    public func submitDelta(_ reqJSON: Data) throws -> UInt64 {
+        try FolioABI.verify(requiredCapabilities: FolioCapabilities.deltaTx)
+        lock.lock()
+        defer { lock.unlock() }
+
+        let h = try requireOpenHandleLocked()
+        var totalLen: UInt64 = 0
+        let rc: Int32 = reqJSON.withUnsafeBytes { rawBuf in
+            folio_submit_delta(h, rawBuf.bindMemory(to: UInt8.self).baseAddress, rawBuf.count, &totalLen)
+        }
+        try checkBloodTrap()
+
+        if rc == FOLIO_OK {
+            return totalLen
+        }
+
+        var detail: String? = nil
+        if totalLen > 0 {
+            if let errBytes = try? readAllChunksLocked(handle: h, chunkSize: 4096, reader: folio_read_result),
+               let errText = String(data: errBytes, encoding: .utf8) {
+                detail = errText
+            }
+        }
+        throw mapError(rc, detail: detail)
+    }
+
+    @discardableResult
+    public func submitDelta(_ reqJSON: String) throws -> UInt64 {
+        try submitDelta(Data(reqJSON.utf8))
     }
 
     /// Read buffered result JSON from the last `submitBatch` using caller-owned chunks.

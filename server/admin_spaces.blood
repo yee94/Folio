@@ -11,6 +11,18 @@ priv struct AdmSpacePatch {
     has_max_batch: bool
     max_batch_val: Option<u64>
     purge: Option<bool>
+    v2_enabled: Option<bool>
+    freeze_writes: Option<bool>
+    verified_recovery_source: Option<str>
+    backup_expires_at: Option<u64>
+    backup_retention_ms: Option<u64>
+}
+
+priv struct AdmUpdateOutcome {
+    cleanup_mode: str
+    mode_changed: bool
+    prior_policy_version: u64
+    verified_source: str
 }
 
 priv struct AdmDeletedInfo {
@@ -46,7 +58,7 @@ priv fn adm_compute_retention_ms(mode: str, has_req: bool, req_val: Option<u64>)
     .Some(v)
 }
 
-priv fn adm_list_spaces(c: Config, db: u64) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+priv fn adm_list_spaces(c: Config, db: u64, is_v2: bool) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
     sweep(c, db)?
     let list = rows(db, "SELECT space FROM spaces ORDER BY created_at ASC, space ASC", [])?
     let w = std.json.Writer.with_capacity(512)
@@ -54,7 +66,7 @@ priv fn adm_list_spaces(c: Config, db: u64) -> Reply needs { std.sys.Fs, std.sys
     w.key("spaces")
     w.begin_array()
     for i in 0..list.len() {
-        let item = space_json(db, list[i][0])?
+        let item = if is_v2 { v2_space_json(db, list[i][0])? } else { space_json(db, list[i][0])? }
         w.raw(item) ?? fail issue(500, "invalid_metadata")
     }
     w.end_array()
@@ -72,6 +84,7 @@ priv fn adm_create_space_tx(
     max_batch_bytes: u64,
     retention_ms: Option<u64>,
     tenant: str,
+    v2_enabled: bool,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
     exec(db, "BEGIN IMMEDIATE", [])?
     errdefer adm_rollback_quiet(db)
@@ -87,12 +100,14 @@ priv fn adm_create_space_tx(
     if !existing.is_empty() {
         let ex = existing[0]
         let ex_ret: Option<u64> = if ex[4].is_empty() { .None } else { .Some(number(ex[4])) }
+        let ex_v2 = v2_is_enabled(db, space)?
         let same = equal(ex[0], token_hash)
             && ex[1] == mode
             && number(ex[2]) == max_bytes
             && number(ex[3]) == max_batch_bytes
             && adm_opt_u64_eq(ex_ret, retention_ms)
             && ex[5] == tenant
+            && ex_v2 == v2_enabled
         if same {
             exec(db, "COMMIT", [])?
             return false
@@ -127,11 +142,14 @@ priv fn adm_create_space_tx(
             "$now_ms",
         ],
     )?
+    if v2_enabled {
+        v2_ensure_meta_tx(db, space, true)?
+    }
     exec(db, "COMMIT", [])?
     true
 }
 
-priv fn adm_create_space(c: Config, db: u64, r: Request) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
+priv fn adm_create_space(c: Config, db: u64, r: Request, is_v2: bool) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
     let doc = adm_parse_body(r.body)?
     let root = doc.root()
 
@@ -141,11 +159,30 @@ priv fn adm_create_space(c: Config, db: u64, r: Request) -> Reply needs { std.sy
     } else { fail issue(400, "invalid_space") }
     if !valid_space(space) { fail issue(400, "invalid_space") }
 
+    let v2_enabled = if is_v2 {
+        if root.get("v2Enabled") is .Some(n) {
+            let .Some(b) = n.as_bool() else { fail issue(400, "invalid_json") }
+            if !b { fail issue(409, "v2_downgrade_forbidden") }
+            true
+        } else { true }
+    } else if root.get("v2Enabled") is .Some(n) {
+        let .Some(b) = n.as_bool() else { fail issue(400, "invalid_json") }
+        b
+    } else { false }
+
     let token_hash = if root.get("tokenHash") is .Some(n) {
-        let .Some(s) = n.as_str() else { fail issue(400, "invalid_token_hash") }
-        s
-    } else { fail issue(400, "invalid_token_hash") }
-    if !valid_id(token_hash) { fail issue(400, "invalid_token_hash") }
+        if is_v2 && n.is_null() {
+            "disabled"
+        } else {
+            let .Some(s) = n.as_str() else { fail issue(400, "invalid_token_hash") }
+            if !valid_id(s) { fail issue(400, "invalid_token_hash") }
+            s
+        }
+    } else if is_v2 {
+        "disabled"
+    } else {
+        fail issue(400, "invalid_token_hash")
+    }
 
     let mode = if root.get("mode") is .Some(n) {
         let .Some(s) = n.as_str() else { fail issue(400, "invalid_mode") }
@@ -176,20 +213,57 @@ priv fn adm_create_space(c: Config, db: u64, r: Request) -> Reply needs { std.sy
     let ret_val: Option<u64> = if root.get("retentionMs") is .Some(n) { adm_as_pos_int(n) } else { .None }
     let retention_ms = adm_compute_retention_ms(mode, has_ret, ret_val)?
 
-    let created = adm_create_space_tx(c, db, space, token_hash, mode, max_bytes, max_batch_bytes, retention_ms, tenant)?
+    let created = adm_create_space_tx(c, db, space, token_hash, mode, max_bytes, max_batch_bytes, retention_ms, tenant, v2_enabled)?
     let status: u64 = if created { 201 } else { 200 }
     let suffix = if created { "\"created\":true" } else { "\"created\":false" }
-    let body = adm_extend_object(space_json(db, space)?, suffix)?
+    let base = if is_v2 || v2_enabled { v2_space_json(db, space)? } else { space_json(db, space)? }
+    let body = adm_extend_object(base, suffix)?
     json(status, body)
 }
 
-priv fn adm_get_space(c: Config, db: u64, space: str) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+priv fn adm_get_space(c: Config, db: u64, space: str, is_v2: bool) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
     if !valid_space(space) { fail issue(400, "invalid_space") }
     if scalar(db, "SELECT 1 FROM spaces WHERE space=?", [space.clone()])?.is_empty() {
         fail issue(404, "space_not_found")
     }
     let _ = purge(c, db, space, "expired")?
-    json(200, space_json(db, space)?)
+    let body = if is_v2 { v2_space_json(db, space)? } else { space_json(db, space)? }
+    json(200, body)
+}
+
+priv fn adm_is_mode_downgrade(from: str, to: str) -> bool {
+    (from == "hosted" && (to == "journal" || to == "peer")) || (from == "journal" && to == "peer")
+}
+
+priv fn adm_parse_recovery_sources(node: std.json.DocNode) -> Option<str> fails { Err } {
+    if node.is_null() { return .None }
+    if !node.is_array() || node.len() > 32 { fail issue(400, "invalid_recovery_sources") }
+    let first_verified: Option<str> = .None
+    for i in 0..node.len() {
+        let .Some(item) = node.at(i) else { fail issue(400, "invalid_recovery_sources") }
+        if !item.is_object() { fail issue(400, "invalid_recovery_sources") }
+        let src_id = if item.get("sourceId") is .Some(sn) {
+            let .Some(s) = sn.as_str() else { fail issue(400, "invalid_recovery_sources") }
+            if !v2_valid_ident(s) { fail issue(400, "invalid_recovery_sources") }
+            s
+        } else { fail issue(400, "invalid_recovery_sources") }
+        if item.get("kind") is .Some(kn) {
+            if !kn.is_null() {
+                let .Some(k) = kn.as_str() else { fail issue(400, "invalid_recovery_sources") }
+                if k != "device" && k != "nas" && k != "offline_backup" {
+                    fail issue(400, "invalid_recovery_sources")
+                }
+            }
+        }
+        let verified = if item.get("verified") is .Some(vn) {
+            let .Some(b) = vn.as_bool() else { fail issue(400, "invalid_recovery_sources") }
+            b
+        } else { false }
+        if verified && first_verified.is_none() {
+            first_verified = .Some(src_id)
+        }
+    }
+    first_verified
 }
 
 priv fn adm_parse_patch(body: std.bytes.Bytes) -> AdmSpacePatch fails { Err } {
@@ -219,7 +293,10 @@ priv fn adm_parse_patch(body: std.bytes.Bytes) -> AdmSpacePatch fails { Err } {
         .Some(s)
     } else { .None }
 
-    let expected_pv: Option<u64> = if root.get("expectedPolicyVersion") is .Some(n) {
+    let expected_pv: Option<u64> = if root.get("expectedPolicyEpoch") is .Some(n) {
+        let .Some(v) = adm_as_pos_int(n) else { fail issue(400, "invalid_policy_version") }
+        .Some(v)
+    } else if root.get("expectedPolicyVersion") is .Some(n) {
         let .Some(v) = adm_as_pos_int(n) else { fail issue(400, "invalid_policy_version") }
         .Some(v)
     } else { .None }
@@ -239,6 +316,42 @@ priv fn adm_parse_patch(body: std.bytes.Bytes) -> AdmSpacePatch fails { Err } {
         }
     } else { .None }
 
+    let v2_opt: Option<bool> = if root.get("v2Enabled") is .Some(n) {
+        if n.is_null() {
+            .None
+        } else {
+            let .Some(b) = n.as_bool() else { fail issue(400, "invalid_json") }
+            .Some(b)
+        }
+    } else { .None }
+
+    let freeze_opt: Option<bool> = if root.get("freezeWrites") is .Some(n) {
+        if n.is_null() {
+            .None
+        } else {
+            let .Some(b) = n.as_bool() else { fail issue(400, "invalid_json") }
+            .Some(b)
+        }
+    } else { .None }
+
+    let verified_src: Option<str> = if root.get("recoverySources") is .Some(n) {
+        adm_parse_recovery_sources(n)?
+    } else { .None }
+
+    let backup_exp: Option<u64> = if root.get("backupExpiresAt") is .Some(n) {
+        if n.is_null() { .None } else {
+            let .Some(v) = adm_as_pos_int(n) else { fail issue(400, "invalid_backup_expiry") }
+            .Some(v)
+        }
+    } else { .None }
+
+    let backup_ret: Option<u64> = if root.get("backupRetentionMs") is .Some(n) {
+        if n.is_null() { .None } else {
+            let .Some(v) = adm_as_pos_int(n) else { fail issue(400, "invalid_backup_expiry") }
+            .Some(v)
+        }
+    } else { .None }
+
     AdmSpacePatch {
         mode: mode,
         max_bytes: max_bytes,
@@ -250,10 +363,15 @@ priv fn adm_parse_patch(body: std.bytes.Bytes) -> AdmSpacePatch fails { Err } {
         has_max_batch: has_mb,
         max_batch_val: mb_val,
         purge: purge_opt,
+        v2_enabled: v2_opt,
+        freeze_writes: freeze_opt,
+        verified_recovery_source: verified_src,
+        backup_expires_at: backup_exp,
+        backup_retention_ms: backup_ret,
     }
 }
 
-priv fn adm_update_space_tx(db: u64, space: str, patch: AdmSpacePatch) -> str needs { std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+priv fn adm_update_space_tx(db: u64, space: str, patch: AdmSpacePatch) -> AdmUpdateOutcome needs { std.sys.Clock, folio_sql.Sqlite } fails { Err } {
     exec(db, "BEGIN IMMEDIATE", [])?
     errdefer adm_rollback_quiet(db)
 
@@ -304,17 +422,35 @@ priv fn adm_update_space_tx(db: u64, space: str, patch: AdmSpacePatch) -> str ne
         if patch.mode.is_some() { ADM_MAX_HARD_BLOCK_BYTES } else { ex_max_batch }
     }
 
-    let policy_changed = next_mode != ex_mode
+    let ex_v2 = v2_is_enabled(db, space)?
+    if patch.v2_enabled is .Some(false) {
+        if ex_v2 { fail issue(409, "v2_downgrade_forbidden") }
+    }
+    let next_v2 = if ex_v2 { true } else if patch.v2_enabled is .Some(true) { true } else { false }
+
+    let mode_changed = next_mode != ex_mode
+    let verified_source = ""
+    if next_v2 && adm_is_mode_downgrade(ex_mode, next_mode) {
+        let .Some(src) = patch.verified_recovery_source else {
+            fail issue(409, "recovery_source_required")
+        }
+        verified_source = src.clone()
+    } else if patch.verified_recovery_source is .Some(src) {
+        verified_source = src.clone()
+    }
+
+    let policy_changed = mode_changed
         || next_max_bytes != ex_max_bytes
         || !adm_opt_u64_eq(next_ret, ex_ret)
         || next_max_batch != ex_max_batch
         || !equal(next_token_hash, ex_token_hash)
+        || next_v2 != ex_v2
 
     let next_pv = if policy_changed { ex_pv + 1 } else { ex_pv }
 
     let cleanup_mode = if patch.purge is .Some(true) {
         if next_mode == "peer" { "all" } else { "disallowed" }
-    } else if next_mode != ex_mode && next_mode == "peer" {
+    } else if mode_changed && next_mode == "peer" {
         if patch.purge is .Some(false) { "" } else { "all" }
     } else {
         ""
@@ -338,6 +474,28 @@ priv fn adm_update_space_tx(db: u64, space: str, patch: AdmSpacePatch) -> str ne
             space.clone(),
         ],
     )?
+    if next_v2 {
+        v2_ensure_meta_tx(db, space, true)?
+        if patch.freeze_writes is .Some(fw) {
+            let fw_flag = if fw { "1" } else { "0" }
+            exec(db, "UPDATE space_v2_meta SET remote_writes_frozen=CAST(? AS INTEGER) WHERE space=?", [fw_flag, space.clone()])?
+        }
+        let next_bexp: Option<u64> = if patch.backup_expires_at is .Some(v) {
+            .Some(v)
+        } else if patch.backup_retention_ms is .Some(ms) {
+            .Some(now_ms + ms)
+        } else { .None }
+        if next_bexp is .Some(bexp) {
+            exec(db, "UPDATE space_v2_meta SET backup_expires_at=CAST(? AS INTEGER) WHERE space=?", ["$bexp", space.clone()])?
+        }
+        if mode_changed {
+            exec(
+                db,
+                "UPDATE space_v2_meta SET last_mode_transition_at=CAST(? AS INTEGER),last_recovery_source=COALESCE(NULLIF(?,''),last_recovery_source) WHERE space=?",
+                ["$now_ms", verified_source.clone(), space.clone()],
+            )?
+        }
+    }
 
     if next_mode == "journal" {
         if next_ret is .Some(ret) {
@@ -352,25 +510,70 @@ priv fn adm_update_space_tx(db: u64, space: str, patch: AdmSpacePatch) -> str ne
     }
 
     exec(db, "COMMIT", [])?
-    cleanup_mode
+    AdmUpdateOutcome {
+        cleanup_mode: cleanup_mode,
+        mode_changed: mode_changed,
+        prior_policy_version: ex_pv,
+        verified_source: verified_source,
+    }
 }
 
-priv fn adm_update_space(c: Config, db: u64, space: str, r: Request) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+priv fn adm_update_space(c: Config, db: u64, space: str, r: Request, is_v2: bool) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
     if !valid_space(space) { fail issue(400, "invalid_space") }
     let patch = adm_parse_patch(r.body)?
-    let cleanup_mode = adm_update_space_tx(db, space, patch)?
+    let outcome = adm_update_space_tx(db, space, patch)?
 
     let purged_blocks: u64 = 0
     let purged_bytes: u64 = 0
-    if !cleanup_mode.is_empty() {
-        let (pb, pbytes) = purge(c, db, space, cleanup_mode)?
+    if !outcome.cleanup_mode.is_empty() {
+        let (pb, pbytes) = purge(c, db, space, outcome.cleanup_mode)?
         purged_blocks = pb
         purged_bytes = pbytes
     }
     let _ = purge(c, db, space, "expired")?
 
-    let suffix = "\"purgedBlocks\":$purged_blocks,\"purgedBytes\":$purged_bytes"
-    let body = adm_extend_object(space_json(db, space)?, suffix)?
+    let v2_on = is_v2 || v2_is_enabled(db, space)?
+    if !v2_on {
+        let suffix = "\"purgedBlocks\":$purged_blocks,\"purgedBytes\":$purged_bytes"
+        let body = adm_extend_object(space_json(db, space)?, suffix)?
+        return json(200, body)
+    }
+
+    let meta = v2_load_meta(db, space)?
+    let pending = scalar(db, "SELECT COALESCE(cleanup_pending,'') FROM spaces WHERE space=?", [space.clone()])?
+    let ts = now()
+    let backup_expired = if meta.backup_expires_at is .Some(bexp) { ts >= bexp } else { false }
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_u64("purgedBlocks", purged_blocks)
+    w.field_u64("purgedBytes", purged_bytes)
+    w.field_bool("remoteWritesStopped", outcome.mode_changed || meta.remote_writes_frozen)
+    if outcome.mode_changed {
+        w.field_u64("frozenPriorPolicyEpoch", outcome.prior_policy_version)
+    } else {
+        w.field_null("frozenPriorPolicyEpoch")
+    }
+    w.key("cleanup")
+    w.begin_object()
+    w.field_str("status", if pending.is_empty() { "completed" } else { "pending" })
+    w.field_u64("purgedBlocks", purged_blocks)
+    w.field_u64("purgedBytes", purged_bytes)
+    if pending.is_empty() { w.field_null("pending") } else { w.field_str("pending", pending) }
+    w.end_object()
+    w.key("backup")
+    w.begin_object()
+    if meta.backup_expires_at is .Some(bexp) { w.field_u64("expiresAt", bexp) } else { w.field_null("expiresAt") }
+    w.field_bool("expired", backup_expired)
+    w.end_object()
+    if outcome.verified_source.is_empty() {
+        w.field_null("verifiedRecoverySource")
+    } else {
+        w.field_str("verifiedRecoverySource", outcome.verified_source)
+    }
+    w.end_object()
+    let extra = w.finish()
+    if extra.len() < 2 { fail issue(500, "invalid_metadata") }
+    let body = adm_extend_object(v2_space_json(db, space)?, extra[1..(extra.len() - 1)].clone())?
     json(200, body)
 }
 

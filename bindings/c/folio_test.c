@@ -163,6 +163,53 @@ static void test_instance_lifecycle_chunked_and_reopen(void) {
     printf("[PASS] C instance tx, chunked reads, abort, stale-handle rejection, and reopen\n");
 }
 
+static void test_delta_and_covers(void) {
+    folio_call_error_t err = {0};
+    uint64_t repl_caps = FOLIO_CAP_DELTA_TX | FOLIO_CAP_CHECKPOINT_STREAM | FOLIO_CAP_REPLICATION;
+    assert(folio_c_verify_abi(repl_caps, &err) == FOLIO_OK);
+
+    folio_client_t client = {0};
+    const char *restore_req = "{\"scope\":\"c-delta\",\"formatEpoch\":1}";
+    assert(folio_c_restore_delta((const uint8_t *)restore_req, strlen(restore_req), &client, &err) == FOLIO_OK);
+
+    const char *delta1 =
+        "{\"batchId\":\"cb1\",\"expectedVector\":{},\"ops\":["
+        "{\"scope\":\"c-delta\",\"actor\":\"a\",\"seq\":1,\"deps\":{},\"key\":\"k1\",\"kind\":\"put\",\"value\":\"v1\"},"
+        "{\"scope\":\"c-delta\",\"actor\":\"a\",\"seq\":2,\"deps\":{\"a\":1},\"key\":\"k2\",\"kind\":\"put\",\"value\":\"v2\"}"
+        "]}";
+    uint64_t tot = 0;
+    assert(folio_c_submit_delta(&client, (const uint8_t *)delta1, strlen(delta1), &tot, &err) == FOLIO_OK);
+    folio_buf_t cand1 = {0};
+    assert(folio_c_read_result(&client, 32u, &cand1, &err) == FOLIO_OK);
+    require_contains(&cand1, "\"batchId\":\"cb1\"");
+    require_contains(&cand1, "\"k1\"");
+    folio_buf_free(&cand1);
+    assert(folio_c_commit(&client, &err) == FOLIO_OK);
+
+    const char *delta2 =
+        "{\"batchId\":\"cb2\",\"expectedVector\":{\"a\":2},\"ops\":["
+        "{\"scope\":\"c-delta\",\"actor\":\"a\",\"seq\":3,\"deps\":{\"a\":2},\"key\":\"k2\",\"kind\":\"put\",\"value\":\"v2-next\"}"
+        "]}";
+    assert(folio_c_submit_delta(&client, (const uint8_t *)delta2, strlen(delta2), &tot, &err) == FOLIO_OK);
+    folio_buf_t cand2 = {0};
+    assert(folio_c_read_result(&client, 32u, &cand2, &err) == FOLIO_OK);
+    assert(strstr((const char *)cand2.data, "\"k1\"") == NULL);
+    require_contains(&cand2, "\"k2\"");
+    folio_buf_free(&cand2);
+    assert(folio_c_commit(&client, &err) == FOLIO_OK);
+
+    const char *cov_req =
+        "{\"have\":{\"scope\":\"c-delta\",\"formatEpoch\":1,\"vector\":{\"a\":3}},"
+        "\"need\":{\"scope\":\"c-delta\",\"formatEpoch\":1,\"vector\":{\"a\":2}}}";
+    folio_buf_t cov_out = {0};
+    assert(folio_c_covers((const uint8_t *)cov_req, strlen(cov_req), &cov_out, &err) == FOLIO_OK);
+    require_contains(&cov_out, "\"covers\":true");
+    folio_buf_free(&cov_out);
+
+    assert(folio_c_close(&client, &err) == FOLIO_OK);
+    printf("[PASS] C v1.1 delta tx, changed-only output, and covers()\n");
+}
+
 static int run_parity(const char *scope, const char *ops_path) {
     FILE *fp = fopen(ops_path, "rb");
     if (fp == NULL) {
@@ -257,6 +304,7 @@ int main(int argc, char **argv) {
     test_abi_negotiation();
     test_stateless_reduce_and_resize();
     test_instance_lifecycle_chunked_and_reopen();
+    test_delta_and_covers();
     printf("ALL C ABI TESTS PASSED\n");
     return 0;
 }

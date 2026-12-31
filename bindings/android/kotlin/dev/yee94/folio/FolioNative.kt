@@ -73,4 +73,8 @@ object FolioNative {
     @JvmStatic external fun readProgressAll(handle: Long, chunkSize: Int, statusOut: IntArray): ByteArray?
 
     @JvmStatic external fun close(handle: Long): Int
+
+    @JvmStatic external fun restoreDelta(reqJson: ByteArray, statusOut: IntArray): Long
+    @JvmStatic external fun submitDelta(handle: Long, reqJson: ByteArray, statusOut: IntArray): Long
+    @JvmStatic external fun coversJson(reqJson: ByteArray, statusOut: IntArray): ByteArray?
 }

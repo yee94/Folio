@@ -1,0 +1,503 @@
+namespace folio
+
+pub const DEFAULT_CHECKPOINT_CHUNK_BYTES: u64 = 65536
+pub const MAX_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024
+
+pub struct CheckpointPartMeta {
+    pub part_id: str
+    pub byte_length: u64
+    pub digest: str
+}
+
+pub struct CheckpointManifestData {
+    pub scope: str
+    pub format_epoch: u64
+    pub policy_epoch: u64
+    pub checkpoint_id: str
+    pub cut: std.SecureMap<str, u64>
+    pub parts: Vec<CheckpointPartMeta>
+    pub required_blocks: Vec<str>
+    pub signer: str
+    pub proof: str
+}
+
+pub struct CheckpointExportStream {
+    pub manifest_json: std.bytes.Bytes
+    pub parts: Vec<std.bytes.Bytes>
+}
+
+pub struct CheckpointImportStream {
+    pub sip_key: std.crypto.SipKey
+    pub manifest: CheckpointManifestData
+    pub total_expected_bytes: u64
+    pub received_parts: Vec<Option<std.bytes.Bytes>>
+    pub received_count: u64
+}
+
+pub fn checkpoint_signing_input(m: CheckpointManifestData) -> std.bytes.Bytes {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("tag", "folio:replication:checkpoint:v1")
+    w.field_str("scope", m.scope)
+    w.field_u64("formatEpoch", m.format_epoch)
+    w.field_u64("policyEpoch", m.policy_epoch)
+    w.field_str("checkpointId", m.checkpoint_id)
+    w.key("cut")
+    write_counter_map(mut w, m.cut)
+    w.key("parts")
+    w.begin_array()
+    for i in 0..m.parts.len() {
+        w.begin_object()
+        w.field_str("partId", m.parts[i].part_id)
+        w.field_u64("byteLength", m.parts[i].byte_length)
+        w.field_str("digest", m.parts[i].digest)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("requiredBlocks")
+    w.begin_array()
+    for i in 0..m.required_blocks.len() {
+        w.str(m.required_blocks[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.finish_bytes()
+}
+
+pub fn encode_checkpoint_manifest(m: CheckpointManifestData) -> std.bytes.Bytes {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("scope", m.scope)
+    w.field_u64("formatEpoch", m.format_epoch)
+    w.field_u64("policyEpoch", m.policy_epoch)
+    w.field_str("checkpointId", m.checkpoint_id)
+    w.key("cut")
+    write_counter_map(mut w, m.cut)
+    w.key("parts")
+    w.begin_array()
+    for i in 0..m.parts.len() {
+        w.begin_object()
+        w.field_str("partId", m.parts[i].part_id)
+        w.field_u64("byteLength", m.parts[i].byte_length)
+        w.field_str("digest", m.parts[i].digest)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("requiredBlocks")
+    w.begin_array()
+    for i in 0..m.required_blocks.len() {
+        w.str(m.required_blocks[i])
+    }
+    w.end_array()
+    w.field_str("signer", m.signer)
+    w.field_str("proof", m.proof)
+    w.end_object()
+    w.finish_bytes()
+}
+
+pub fn parse_checkpoint_manifest(
+    bytes: [u8],
+    sip_key: std.crypto.SipKey,
+) -> CheckpointManifestData fails { ReduceError } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch {
+        std.json.Bad { .. } => fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "malformed checkpoint manifest JSON" }
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "checkpoint manifest must be object" }
+    }
+    let scope = parse_req_str(root, "scope", "checkpoint")?
+    let .Some(fe_n) = root.get("formatEpoch") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing checkpoint.formatEpoch" }
+    }
+    let format_epoch = parse_u64_counter(fe_n, "checkpoint.formatEpoch")?
+    let .Some(pe_n) = root.get("policyEpoch") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing checkpoint.policyEpoch" }
+    }
+    let policy_epoch = parse_u64_counter(pe_n, "checkpoint.policyEpoch")?
+    let checkpoint_id = parse_req_str(root, "checkpointId", "checkpoint")?
+    let .Some(cut_n) = root.get("cut") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing checkpoint.cut" }
+    }
+    let cut = parse_counter_map(cut_n, sip_key, "checkpoint.cut")?
+    let .Some(parts_n) = root.get("parts") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing checkpoint.parts" }
+    }
+    if !parts_n.is_array() || parts_n.len() == 0 {
+        fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "checkpoint.parts must be non-empty array" }
+    }
+    let parts: Vec<CheckpointPartMeta> = Vec.with_capacity(parts_n.len())
+    let it = parts_n.elems()
+    while it.next(parts_n) is .Some(pn) {
+        if !pn.is_object() {
+            fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "checkpoint part must be object" }
+        }
+        let pid = parse_req_str(pn, "partId", "checkpoint.part")?
+        let .Some(bl_n) = pn.get("byteLength") else {
+            fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "missing part.byteLength" }
+        }
+        let bl = parse_u64_counter(bl_n, "checkpoint.part.byteLength")?
+        let dig = parse_req_str(pn, "digest", "checkpoint.part")?
+        if dig.len() != 64 || !std.enc.is_lower_hex(dig) {
+            fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "invalid part digest" }
+        }
+        parts.push(CheckpointPartMeta { part_id: move pid, byte_length: bl, digest: move dig })
+    }
+    let required_blocks: Vec<str> = []
+    if root.get("requiredBlocks") is .Some(rb) {
+        if rb.is_array() {
+            let rbit = rb.elems()
+            while rbit.next(rb) is .Some(el) {
+                let .Some(s) = el.as_str() else {
+                    fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "requiredBlocks must contain strings" }
+                }
+                required_blocks.push(move s)
+            }
+        }
+    }
+    let signer: str = if root.get("signer") is .Some(sn) {
+        if sn.as_str() is .Some(s) { s } else { "" }
+    } else {
+        ""
+    }
+    let proof: str = if root.get("proof") is .Some(pn) {
+        if pn.as_str() is .Some(s) { s } else { "" }
+    } else {
+        ""
+    }
+    CheckpointManifestData {
+        scope: move scope
+        format_epoch: format_epoch
+        policy_epoch: policy_epoch
+        checkpoint_id: move checkpoint_id
+        cut: move cut
+        parts: move parts
+        required_blocks: move required_blocks
+        signer: move signer
+        proof: move proof
+    }
+}
+
+pub fn build_checkpoint_export(
+    committed: State,
+    default_format_epoch: u64,
+    opts_json: [u8],
+) -> CheckpointExportStream fails { ReduceError } {
+    let format_epoch: u64 = default_format_epoch
+    let policy_epoch: u64 = 1
+    let chunk_bytes: u64 = DEFAULT_CHECKPOINT_CHUNK_BYTES
+    let required_blocks: Vec<str> = []
+    let signer_in: str = ""
+    let priv_key: str = ""
+
+    if opts_json.len() > 0 {
+        let doc = std.json.Doc.parse_bytes(opts_json) catch {
+            std.json.Bad { .. } => fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "malformed export options JSON" }
+        }
+        let root = doc.root()
+        if !root.is_object() {
+            fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "export options must be object" }
+        }
+        if root.get("formatEpoch") is .Some(v) {
+            if !v.is_null() { format_epoch = parse_u64_counter(v, "formatEpoch")? }
+        }
+        if root.get("policyEpoch") is .Some(v) {
+            if !v.is_null() { policy_epoch = parse_u64_counter(v, "policyEpoch")? }
+        }
+        if root.get("chunkBytes") is .Some(v) {
+            if !v.is_null() {
+                let c = parse_u64_counter(v, "chunkBytes")?
+                if c == 0 {
+                    fail ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "chunkBytes must be > 0" }
+                }
+                chunk_bytes = c
+            }
+        }
+        if root.get("requiredBlocks") is .Some(rb) {
+            if rb.is_array() {
+                let it = rb.elems()
+                while it.next(rb) is .Some(el) {
+                    let .Some(s) = el.as_str() else {
+                        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "requiredBlocks must be strings" }
+                    }
+                    required_blocks.push(move s)
+                }
+            }
+        }
+        if root.get("signer") is .Some(sn) {
+            if sn.as_str() is .Some(s) { signer_in = move s }
+        }
+        if root.get("privateKey") is .Some(pk) {
+            if pk.as_str() is .Some(s) { priv_key = move s }
+        }
+    }
+
+    // Freeze consistent state snapshot bytes (subsequent tail writes on replica will not affect this)
+    let payload = encode_state_only(committed)
+    if payload.len() > MAX_CHECKPOINT_BYTES {
+        fail ReduceError { code: FOLIO_ERR_INVALID_STATE, msg: "checkpoint payload exceeds limit" }
+    }
+
+    let parts_meta: Vec<CheckpointPartMeta> = []
+    let parts_data: Vec<std.bytes.Bytes> = []
+    let pos: u64 = 0
+    let idx: u64 = 0
+    while pos < payload.len() {
+        let rem = payload.len() - pos
+        let len = if rem > chunk_bytes { chunk_bytes } else { rem }
+        let slice = payload.view_range(pos, pos + len)
+        let dig = sha256_hex(slice)
+        let chunk_buf = std.bytes.Bytes.with_capacity(len)
+        chunk_buf.push_bytes(slice)
+        parts_meta.push(CheckpointPartMeta {
+            part_id: "part-$idx-${dig[0..12]}"
+            byte_length: len
+            digest: move dig
+        })
+        parts_data.push(move chunk_buf)
+        pos += len
+        idx += 1
+    }
+
+    let payload_digest = sha256_hex(payload.view_of())
+    let id_in = std.bytes.Bytes.with_capacity(128)
+    id_in.push_str("${committed.scope}:$format_epoch:$policy_epoch:$payload_digest")
+    let checkpoint_id = sha256_hex(id_in.view_of())
+
+    let manifest = CheckpointManifestData {
+        scope: committed.scope.clone()
+        format_epoch: format_epoch
+        policy_epoch: policy_epoch
+        checkpoint_id: move checkpoint_id
+        cut: committed.vector.clone()
+        parts: move parts_meta
+        required_blocks: move required_blocks
+        signer: move signer_in
+        proof: ""
+    }
+
+    if !priv_key.is_empty() {
+        let msg = checkpoint_signing_input(manifest)
+        let .Some((pub_hex, proof_hex)) = ed25519_sign_hex(priv_key, msg.view_of()) else {
+            fail ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "invalid checkpoint signing privateKey" }
+        }
+        if !manifest.signer.is_empty() && std.text.ascii_lower_str(manifest.signer) != pub_hex {
+            fail ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "checkpoint signer does not match privateKey" }
+        }
+        manifest.signer = move pub_hex
+        manifest.proof = move proof_hex
+    }
+
+    let manifest_json = encode_checkpoint_manifest(manifest)
+    CheckpointExportStream {
+        manifest_json: move manifest_json
+        parts: move parts_data
+    }
+}
+
+pub fn begin_checkpoint_import(
+    manifest_json: [u8],
+    opts_json: [u8],
+    sip_key: std.crypto.SipKey,
+) -> CheckpointImportStream fails { ReduceError } {
+    let manifest = parse_checkpoint_manifest(manifest_json, sip_key)?
+
+    let expected_scope: str = ""
+    let has_format_epoch = false
+    let expected_format_epoch: u64 = 1
+    let has_policy_epoch = false
+    let expected_policy_epoch: u64 = 1
+    let max_bytes: u64 = MAX_CHECKPOINT_BYTES
+    let trusted_signers: Vec<str> = []
+    let has_trusted_signers = false
+    let current_vector: Option<std.SecureMap<str, u64>> = .None
+    let allow_incomparable = false
+
+    if opts_json.len() > 0 {
+        let doc = std.json.Doc.parse_bytes(opts_json) catch {
+            std.json.Bad { .. } => fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "malformed import options JSON" }
+        }
+        let root = doc.root()
+        if !root.is_object() {
+            fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "import options must be object" }
+        }
+        if root.get("scope") is .Some(v) {
+            if v.as_str() is .Some(s) { expected_scope = move s }
+        }
+        if root.get("formatEpoch") is .Some(v) {
+            if !v.is_null() {
+                expected_format_epoch = parse_u64_counter(v, "formatEpoch")?
+                has_format_epoch = true
+            }
+        }
+        if root.get("policyEpoch") is .Some(v) {
+            if !v.is_null() {
+                expected_policy_epoch = parse_u64_counter(v, "policyEpoch")?
+                has_policy_epoch = true
+            }
+        }
+        if root.get("maxBytes") is .Some(v) {
+            if !v.is_null() {
+                max_bytes = parse_u64_counter(v, "maxBytes")?
+            }
+        }
+        if root.get("trustedSigners") is .Some(ts) {
+            if ts.is_array() {
+                has_trusted_signers = true
+                let it = ts.elems()
+                while it.next(ts) is .Some(el) {
+                    let .Some(s) = el.as_str() else {
+                        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "trustedSigners must be strings" }
+                    }
+                    trusted_signers.push(std.text.ascii_lower_str(s))
+                }
+            }
+        }
+        if root.get("currentVector") is .Some(cv) {
+            if !cv.is_null() {
+                let parsed_cv = parse_counter_map(cv, sip_key, "currentVector")?
+                current_vector = .Some(move parsed_cv)
+            }
+        }
+        if root.get("allowIncomparable") is .Some(ai) {
+            if ai.as_bool() is .Some(b) {
+                allow_incomparable = b
+            }
+        }
+    }
+
+    if !expected_scope.is_empty() && manifest.scope != expected_scope {
+        fail ReduceError { code: FOLIO_ERR_SCOPE_MISMATCH, msg: "checkpoint scope mismatch" }
+    }
+    if has_format_epoch && manifest.format_epoch != expected_format_epoch {
+        fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "checkpoint formatEpoch mismatch" }
+    }
+    if has_policy_epoch && manifest.policy_epoch != expected_policy_epoch {
+        fail ReduceError { code: FOLIO_ERR_UNAUTHORIZED, msg: "checkpoint policyEpoch mismatch" }
+    }
+
+    // Verify total size against quota before receiving any bytes
+    let total_bytes: u64 = 0
+    for i in 0..manifest.parts.len() {
+        let bl = manifest.parts[i].byte_length
+        if bl == 0 || bl > max_bytes || total_bytes + bl > max_bytes {
+            fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "checkpoint exceeds maxBytes quota" }
+        }
+        total_bytes += bl
+    }
+
+    // Verify Ed25519 signature if trustedSigners specified or proof is present
+    if has_trusted_signers {
+        if manifest.signer.is_empty() || manifest.proof.is_empty() {
+            fail ReduceError { code: FOLIO_ERR_UNAUTHORIZED, msg: "unsigned checkpoint rejected when trustedSigners required" }
+        }
+        let signer_lower = std.text.ascii_lower_str(manifest.signer)
+        let trusted = for i in 0..trusted_signers.len() {
+            if trusted_signers[i] == signer_lower { break true }
+        } else { false }
+        if !trusted {
+            fail ReduceError { code: FOLIO_ERR_UNAUTHORIZED, msg: "checkpoint signer is not trusted" }
+        }
+        let msg = checkpoint_signing_input(manifest)
+        if !ed25519_verify_hex(signer_lower, msg.view_of(), manifest.proof) {
+            fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "checkpoint signature verification failed" }
+        }
+    } else if !manifest.proof.is_empty() {
+        let signer_lower = std.text.ascii_lower_str(manifest.signer)
+        let msg = checkpoint_signing_input(manifest)
+        if !ed25519_verify_hex(signer_lower, msg.view_of(), manifest.proof) {
+            fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "checkpoint signature verification failed" }
+        }
+    }
+
+    // Check cut coverage against current local applied vector (protect offline/ahead branches!)
+    if !allow_incomparable {
+        if current_vector is .Some(cv) {
+            let (ok, _, _, _) = covers_check(
+                manifest.scope,
+                manifest.format_epoch,
+                manifest.cut,
+                manifest.scope,
+                manifest.format_epoch,
+                cv,
+            )
+            if !ok {
+                fail ReduceError { code: FOLIO_ERR_INCOMPARABLE, msg: "checkpoint cut does not cover local applied vector" }
+            }
+        }
+    }
+
+    let received_parts: Vec<Option<std.bytes.Bytes>> = Vec.with_capacity(manifest.parts.len())
+    for _ in 0..manifest.parts.len() {
+        received_parts.push(.None)
+    }
+
+    CheckpointImportStream {
+        sip_key: sip_key
+        manifest: move manifest
+        total_expected_bytes: total_bytes
+        received_parts: move received_parts
+        received_count: 0
+    }
+}
+
+pub fn add_checkpoint_import_part(
+    mut stream: CheckpointImportStream,
+    part_index: u64,
+    part_id: str,
+    data: [u8],
+) -> i32 {
+    if part_index >= stream.manifest.parts.len() {
+        return FOLIO_ERR_INVALID_ARG
+    }
+    let meta = stream.manifest.parts[part_index]
+    if meta.part_id != part_id {
+        return FOLIO_ERR_CORRUPT_CHECKPOINT
+    }
+    if data.len() != meta.byte_length {
+        return FOLIO_ERR_CORRUPT_CHECKPOINT
+    }
+    let actual_dig = sha256_hex(data)
+    if actual_dig != meta.digest {
+        return FOLIO_ERR_CORRUPT_CHECKPOINT
+    }
+    // Idempotent if same valid part re-delivered (e.g., multi-source resume)
+    if stream.received_parts[part_index].is_none() {
+        let copy = std.bytes.Bytes.with_capacity(data.len())
+        copy.push_bytes(data)
+        stream.received_parts[part_index] = .Some(move copy)
+        stream.received_count += 1
+    }
+    FOLIO_OK
+}
+
+pub fn finish_checkpoint_import(stream: CheckpointImportStream) -> State fails { ReduceError } {
+    if stream.received_count != stream.manifest.parts.len() {
+        fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "incomplete checkpoint: missing parts" }
+    }
+    let assembled = std.bytes.Bytes.with_capacity(stream.total_expected_bytes)
+    for i in 0..stream.received_parts.len() {
+        if stream.received_parts[i] is .Some(part) {
+            assembled.push_bytes(part.view_of())
+        } else {
+            fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "missing checkpoint part" }
+        }
+    }
+    // Verify checkpointId matches reassembled payload + binding
+    let payload_digest = sha256_hex(assembled.view_of())
+    let id_in = std.bytes.Bytes.with_capacity(128)
+    id_in.push_str("${stream.manifest.scope}:${stream.manifest.format_epoch}:${stream.manifest.policy_epoch}:$payload_digest")
+    let expected_id = sha256_hex(id_in.view_of())
+    if expected_id != stream.manifest.checkpoint_id {
+        fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "checkpointId digest mismatch" }
+    }
+    let parsed = parse_state_json(assembled.view_of(), stream.sip_key)?
+    let valid_st = normalize_and_validate_state(move parsed, stream.sip_key)?
+    if valid_st.scope != stream.manifest.scope {
+        fail ReduceError { code: FOLIO_ERR_SCOPE_MISMATCH, msg: "checkpoint state scope mismatch" }
+    }
+    if !deps_equivalent(valid_st.vector, stream.manifest.cut) {
+        fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "checkpoint state vector does not match manifest cut" }
+    }
+    valid_st
+}

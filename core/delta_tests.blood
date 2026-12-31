@@ -1,0 +1,242 @@
+namespace folio
+
+priv fn read_result_all(handle: u64, chunk_size: u64) -> str {
+    let acc = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    let step: u64 = if chunk_size == 0 { 64 } else { chunk_size }
+    let buf: Vec<u8> = Vec.with_capacity(step)
+    for _ in 0..step { buf.push(0u8) }
+    loop (iter: u64 = 0) {
+        let written: u64 = 0
+        let total: u64 = 0
+        let rc = read_result_impl(handle, offset, mut buf, mut written, mut total)
+        assert rc == FOLIO_OK || rc == FOLIO_ERR_BUFFER_TOO_SMALL
+        if written > 0 {
+            acc.push_bytes(buf.view_of()[0..written])
+            offset += written
+        }
+        if rc == FOLIO_OK {
+            break
+        }
+        assert iter < 10000
+        continue(iter + 1)
+    }
+    acc.to_str() ?? ""
+}
+
+priv fn read_state_all(handle: u64) -> str {
+    let acc = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    let buf: [u8; 256] = [0; 256]
+    loop (iter: u64 = 0) {
+        let written: u64 = 0
+        let total: u64 = 0
+        let rc = read_state_impl(handle, offset, mut buf, mut written, mut total)
+        assert rc == FOLIO_OK || rc == FOLIO_ERR_BUFFER_TOO_SMALL
+        if written > 0 {
+            acc.push_bytes(buf[0..written])
+            offset += written
+        }
+        if rc == FOLIO_OK {
+            break
+        }
+        assert iter < 10000
+        continue(iter + 1)
+    }
+    acc.to_str() ?? ""
+}
+
+priv fn read_progress_all(handle: u64) -> str {
+    let acc = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    let buf: [u8; 256] = [0; 256]
+    loop (iter: u64 = 0) {
+        let written: u64 = 0
+        let total: u64 = 0
+        let rc = read_progress_impl(handle, offset, mut buf, mut written, mut total)
+        assert rc == FOLIO_OK || rc == FOLIO_ERR_BUFFER_TOO_SMALL
+        if written > 0 {
+            acc.push_bytes(buf[0..written])
+            offset += written
+        }
+        if rc == FOLIO_OK {
+            break
+        }
+        assert iter < 10000
+        continue(iter + 1)
+    }
+    acc.to_str() ?? ""
+}
+
+test "F1 delta capability bits and abi minor version" {
+    assert folio_abi_major() == 1
+    assert folio_abi_minor() >= 1
+    assert (folio_capabilities() & FOLIO_CAP_DELTA_TX) == FOLIO_CAP_DELTA_TX
+}
+
+test "F1 delta returns only changed keys, matches full batch parity, and preserves abort/commit" {
+    let h_delta: u64 = 0
+    let h_full: u64 = 0
+    assert folio_open("s-fr01", mut h_delta) == FOLIO_OK
+    assert folio_open("s-fr01", mut h_full) == FOLIO_OK
+
+    // Seed two keys
+    let seed_ops = """
+    [
+      {"scope":"s-fr01","actor":"a","seq":1,"deps":{},"key":"k1","kind":"put","value":"v1"},
+      {"scope":"s-fr01","actor":"a","seq":2,"deps":{"a":1},"key":"k2","kind":"put","value":"v2"}
+    ]
+    """
+    let seed_req = "{\"batchId\":\"b1\",\"expectedVector\":{},\"ops\":$seed_ops}"
+    let tot: u64 = 0
+    assert folio_submit_delta(h_delta, seed_req, mut tot) == FOLIO_OK
+    let cand1 = read_result_all(h_delta, 32)
+    assert cand1 == read_result_all(h_delta, 1024)
+    assert cand1.contains("\"batchId\":\"b1\"")
+    assert cand1.contains("\"k1\"")
+    assert cand1.contains("\"k2\"")
+    assert folio_commit(h_delta) == FOLIO_OK
+
+    assert folio_submit_batch(h_full, seed_ops, mut tot) == FOLIO_OK
+    assert folio_commit(h_full) == FOLIO_OK
+
+    // Stage an update to k2 only + concurrent delete on k2 + duplicate a:1 -> k1 MUST NOT appear in changed!
+    let step2_ops = """
+    [
+      {"scope":"s-fr01","actor":"a","seq":1,"deps":{},"key":"k1","kind":"put","value":"v1"},
+      {"scope":"s-fr01","actor":"b","seq":1,"deps":{"a":2},"key":"k2","kind":"delete","value":""},
+      {"scope":"s-fr01","actor":"c","seq":1,"deps":{"a":2},"key":"k2","kind":"put","value":"c-edit"}
+    ]
+    """
+    let step2_req = "{\"batchId\":\"b2\",\"expectedVector\":{\"a\":2},\"ops\":$step2_ops}"
+    assert folio_submit_delta(h_delta, step2_req, mut tot) == FOLIO_OK
+    let cand2 = read_result_all(h_delta, 48)
+    assert !cand2.contains("\"k1\"")
+    assert cand2.contains("\"k2\"")
+    assert cand2.contains("\"duplicates\":[{\"actor\":\"a\",\"seq\":1}]")
+    assert cand2.contains("\"nextVector\":{\"a\":2,\"b\":1,\"c\":1}")
+
+    // Abort must drop overlay and keep committed state at {a:2}
+    assert folio_abort(h_delta) == FOLIO_OK
+    let prog_after_abort = read_progress_all(h_delta)
+    assert prog_after_abort.contains("\"vector\":{\"a\":2}")
+    assert prog_after_abort.contains("\"conflictKeys\":0")
+    assert prog_after_abort.contains("\"lastCommittedBatch\":\"b1\"")
+
+    // Re-submit and commit
+    assert folio_submit_delta(h_delta, step2_req, mut tot) == FOLIO_OK
+    assert folio_commit(h_delta) == FOLIO_OK
+
+    assert folio_submit_batch(h_full, step2_ops, mut tot) == FOLIO_OK
+    assert folio_commit(h_full) == FOLIO_OK
+
+    // Normalized full states must be byte-identical!
+    assert read_state_all(h_delta) == read_state_all(h_full)
+    let prog2 = read_progress_all(h_delta)
+    assert prog2.contains("\"conflictKeys\":1")
+    assert prog2.contains("\"lastCommittedBatch\":\"b2\"")
+
+    // Single-key O(1) read
+    let key_buf: [u8; 1024] = [0; 1024]
+    let written: u64 = 0
+    let ktot: u64 = 0
+    assert folio_read_key(h_delta, "k2", 0, mut key_buf, mut written, mut ktot) == FOLIO_OK
+    let key_str = std.text.from_utf8_slice(key_buf[0..written]) ?? ""
+    assert key_str.contains("\"found\":true")
+    assert key_str.contains("\"c-edit\"")
+    assert !key_str.contains("\"k1\"")
+
+    assert folio_close(h_delta) == FOLIO_OK
+    assert folio_close(h_full) == FOLIO_OK
+}
+
+test "F1 stale_base, structured missing_deps, duplicate-only, conflicting_duplicate, and pruned_history" {
+    let h: u64 = 0
+    let restore_req = """
+    {
+      "scope": "s-err",
+      "prunedFloor": {"p": 5},
+      "state": {
+        "scope": "s-err",
+        "vector": {"p": 5, "a": 1},
+        "heads": {
+          "k": [{"scope":"s-err","actor":"a","seq":1,"deps":{},"key":"k","kind":"put","value":"v1"}]
+        }
+      },
+      "tail": [
+        {"scope":"s-err","actor":"a","seq":2,"deps":{"a":1},"key":"k","kind":"put","value":"v2"}
+      ]
+    }
+    """
+    assert folio_restore_delta(restore_req, mut h) == FOLIO_OK
+    assert h != 0
+
+    let tot: u64 = 0
+
+    // 1. Stale base rejected
+    let stale_req = "{\"batchId\":\"b-stale\",\"expectedVector\":{\"a\":1,\"p\":5},\"ops\":[]}"
+    assert folio_submit_delta(h, stale_req, mut tot) == FOLIO_ERR_STALE_BASE
+    assert read_result_all(h, 64).contains("\"stale_base\"")
+
+    // 2. Missing deps rejected atomically with structured missing range
+    let gap_req = """
+    {
+      "batchId": "b-gap",
+      "expectedVector": {"a": 2, "p": 5},
+      "ops": [
+        {"scope":"s-err","actor":"a","seq":3,"deps":{"a":2},"key":"k","kind":"put","value":"v3"},
+        {"scope":"s-err","actor":"b","seq":3,"deps":{"b":2,"c":4},"key":"k2","kind":"put","value":"bad"}
+      ]
+    }
+    """
+    assert folio_submit_delta(h, gap_req, mut tot) == FOLIO_ERR_MISSING_DEPS
+    let gap_err = read_result_all(h, 64)
+    assert gap_err.contains("\"missing_deps\"")
+    assert gap_err.contains("\"actor\":\"b\"")
+    assert gap_err.contains("\"from\":1")
+    // Committed vector must remain unchanged at a:2
+    assert read_progress_all(h).contains("\"vector\":{\"a\":2,\"p\":5}")
+
+    // 3. Duplicate-only batch returns empty changed and does not advance vector
+    let dup_only = """
+    {
+      "batchId": "b-dup",
+      "expectedVector": {"a": 2, "p": 5},
+      "ops": [
+        {"scope":"s-err","actor":"a","seq":2,"deps":{"a":1},"key":"k","kind":"put","value":"v2"}
+      ]
+    }
+    """
+    assert folio_submit_delta(h, dup_only, mut tot) == FOLIO_OK
+    let dup_cand = read_result_all(h, 64)
+    assert dup_cand.contains("\"changed\":[]")
+    assert dup_cand.contains("\"accepted\":[]")
+    assert dup_cand.contains("\"duplicates\":[{\"actor\":\"a\",\"seq\":2}]")
+    assert folio_commit(h) == FOLIO_OK
+
+    // 4. Conflicting duplicate on overwritten op (a:1 was in restored state, overwritten by a:2 in tail; live head a:2 also checked)
+    let bad_dup = """
+    {
+      "batchId": "b-bad-dup",
+      "ops": [
+        {"scope":"s-err","actor":"a","seq":2,"deps":{"a":1},"key":"k","kind":"put","value":"tampered"}
+      ]
+    }
+    """
+    assert folio_submit_delta(h, bad_dup, mut tot) == FOLIO_ERR_CONFLICT_DUP
+    assert read_result_all(h, 64).contains("\"conflicting_duplicate\"")
+
+    // 5. Pruned history seq (p:3 <= prunedFloor 5, not a live head) must reject with FOLIO_ERR_PRUNED_HISTORY
+    let pruned_req = """
+    {
+      "batchId": "b-pruned",
+      "ops": [
+        {"scope":"s-err","actor":"p","seq":3,"deps":{"p":2},"key":"old","kind":"put","value":"ghost"}
+      ]
+    }
+    """
+    assert folio_submit_delta(h, pruned_req, mut tot) == FOLIO_ERR_PRUNED_HISTORY
+    assert read_result_all(h, 64).contains("\"pruned_history\"")
+
+    assert folio_close(h) == FOLIO_OK
+}

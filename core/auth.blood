@@ -1,0 +1,683 @@
+namespace folio
+
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn push_len_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_be(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn push_len_bytes(mut out: std.bytes.Bytes, b: [u8]) {
+    out.push_u32_be(b.len().to_u32())
+    out.push_bytes(b)
+}
+
+pub fn normalize_hex32_core(s: str) -> Option<str> {
+    if s.len() != 64 {
+        return .None
+    }
+    for i in 0..64 {
+        if std.enc.hex_nibble(s.byte(i)).is_none() {
+            return .None
+        }
+    }
+    .Some(std.text.ascii_lower_str(s))
+}
+
+pub fn parse_hex32_core(s: str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return .None
+    }
+    let out: [u8; 32] = std.crypto.Wipe.wipe_blank()
+    let n = std.enc.hex_decode(s, mut out) catch {
+        std.Malformed { .. } => return .None
+    }
+    if n != 32 {
+        std.crypto.Wipe.wipe_in_place(mut out)
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn parse_hex64_core(s: str) -> Option<[u8; 64]> {
+    if s.len() != 128 {
+        return .None
+    }
+    let out: [u8; 64] = std.crypto.Wipe.wipe_blank()
+    let n = std.enc.hex_decode(s, mut out) catch {
+        std.Malformed { .. } => return .None
+    }
+    if n != 64 {
+        std.crypto.Wipe.wipe_in_place(mut out)
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn ed25519_sign_hex(private_key_hex: str, msg: [u8]) -> Option<(str, str)> {
+    let .Some(seed) = parse_hex32_core(private_key_hex) else { return .None }
+    defer std.crypto.Wipe.wipe_in_place(mut seed)
+    let pub_bytes = std.crypto.ed25519_public(seed)
+    let pub_hex = std.enc.hex_32(pub_bytes)
+    let sig = std.crypto.ed25519_sign_bytes(seed, msg)
+    .Some((move pub_hex, std.enc.hex_str(sig)))
+}
+
+pub fn ed25519_verify_hex(public_key_hex: str, msg: [u8], proof_hex: str) -> bool {
+    let .Some(pub_bytes) = parse_hex32_core(public_key_hex) else { return false }
+    let .Some(sig_bytes) = parse_hex64_core(proof_hex) else { return false }
+    match std.crypto.ed25519_verify_bytes(pub_bytes, msg, sig_bytes) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+priv fn parse_str_array(node: std.json.DocNode, what: str) -> Vec<str> fails { ReduceError } {
+    if !node.is_array() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "expected array for $what" }
+    }
+    let out: Vec<str> = Vec.with_capacity(node.len())
+    let it = node.elems()
+    while it.next(node) is .Some(el) {
+        let .Some(s) = el.as_str() else {
+            fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "expected string in $what" }
+        }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sorted_clone_strs(xs: Vec<str>) -> Vec<str> {
+    let out = xs.clone()
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+pub fn covers_check(
+    have_scope: str,
+    have_epoch: u64,
+    have_vec: std.SecureMap<str, u64>,
+    need_scope: str,
+    need_epoch: u64,
+    need_vec: std.SecureMap<str, u64>,
+) -> (bool, bool, Vec<MissingDep>, str) {
+    if have_scope != need_scope || have_epoch != need_epoch {
+        return (false, false, [], "binding_mismatch")
+    }
+    let missing: Vec<MissingDep> = []
+    let keys = need_vec.keys_view()
+    let vals = need_vec.values_view()
+    for i in 0..keys.len() {
+        let n = vals[i]
+        let h = map_u64_get(have_vec, keys[i])
+        if n > h {
+            missing.push(MissingDep { actor: keys[i].clone(), from: h + 1, through: n })
+        }
+    }
+    missing.sort_by { a, b => std.text.cmp(a.actor, b.actor) }
+    let ok = missing.is_empty()
+    (ok, true, move missing, "")
+}
+
+pub fn covers_json_bytes(input: [u8], sip_key: std.crypto.SipKey) -> (i32, std.bytes.Bytes) {
+    let res: Result<std.bytes.Bytes, ReduceError> = try {
+        let doc = std.json.Doc.parse_bytes(input) catch {
+            std.json.Bad { .. } => fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "malformed JSON for covers" }
+        }
+        let root = doc.root()
+        if !root.is_object() {
+            fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "covers input must be object" }
+        }
+        let .Some(have_n) = root.get("have") else {
+            fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing 'have'" }
+        }
+        let .Some(need_n) = root.get("need") else {
+            fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing 'need'" }
+        }
+        let h_scope = parse_req_str(have_n, "scope", "have")?
+        let n_scope = parse_req_str(need_n, "scope", "need")?
+        let h_ep: u64 = if have_n.get("formatEpoch") is .Some(e) { parse_u64_counter(e, "have.formatEpoch")? } else { 1 }
+        let n_ep: u64 = if need_n.get("formatEpoch") is .Some(e) { parse_u64_counter(e, "need.formatEpoch")? } else { 1 }
+        let .Some(hv_n) = have_n.get("vector") else {
+            fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing 'have.vector'" }
+        }
+        let .Some(nv_n) = need_n.get("vector") else {
+            fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing 'need.vector'" }
+        }
+        let h_vec = parse_counter_map(hv_n, sip_key, "have.vector")?
+        let n_vec = parse_counter_map(nv_n, sip_key, "need.vector")?
+        let (ok, comp, missing, reason) = covers_check(h_scope, h_ep, h_vec, n_scope, n_ep, n_vec)
+        let w = std.json.Writer.with_capacity(128)
+        w.begin_object()
+        w.field_bool("covers", ok)
+        w.field_bool("comparable", comp)
+        w.key("missing")
+        w.begin_array()
+        for i in 0..missing.len() {
+            w.begin_object()
+            w.field_str("actor", missing[i].actor)
+            w.field_u64("from", missing[i].from)
+            w.field_u64("through", missing[i].through)
+            w.end_object()
+        }
+        w.end_array()
+        if !reason.is_empty() {
+            w.field_str("reason", reason)
+        }
+        w.end_object()
+        w.finish_bytes()
+    }
+    match move res {
+        .Ok(b) => (FOLIO_OK, move b)
+        .Err(e) => (e.code, encode_error_result(e.msg))
+    }
+}
+
+pub struct GrantRecord {
+    pub grant_id: str
+    pub issuer: str
+    pub tenant: str
+    pub app: str
+    pub space: str
+    pub scopes: Vec<str>
+    pub actor: str
+    pub public_key: str
+    pub device_id: str
+    pub operations: Vec<str>
+    pub policy_epoch: u64
+    pub expires_at: u64
+    pub signer: str
+    pub proof: str
+}
+
+pub fn parse_grant_node(node: std.json.DocNode, require_proof: bool) -> GrantRecord fails { ReduceError } {
+    if !node.is_object() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "grant must be a JSON object" }
+    }
+    let grant_id: str = if node.get("grantId") is .Some(gn) {
+        if gn.as_str() is .Some(s) { s } else { fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "grantId must be string" } }
+    } else {
+        ""
+    }
+    let issuer = parse_req_str(node, "issuer", "grant")?
+    let tenant = parse_req_str(node, "tenant", "grant")?
+    let app = parse_req_str(node, "app", "grant")?
+    let space = parse_req_str(node, "space", "grant")?
+    let .Some(sc_n) = node.get("scopes") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing grant.scopes" }
+    }
+    let scopes = parse_str_array(sc_n, "grant.scopes")?
+    let actor = parse_req_str(node, "actor", "grant")?
+    let public_key = parse_req_str(node, "publicKey", "grant")?
+    let device_id: str = if node.get("deviceId") is .Some(dn) {
+        if dn.as_str() is .Some(s) { s } else { "" }
+    } else {
+        ""
+    }
+    let .Some(ops_n) = node.get("operations") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing grant.operations" }
+    }
+    let operations = parse_str_array(ops_n, "grant.operations")?
+    let .Some(ep_n) = node.get("policyEpoch") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing grant.policyEpoch" }
+    }
+    let policy_epoch = parse_u64_counter(ep_n, "grant.policyEpoch")?
+    let .Some(ex_n) = node.get("expiresAt") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing grant.expiresAt" }
+    }
+    let expires_at = parse_u64_counter(ex_n, "grant.expiresAt")?
+    let signer: str = if node.get("signer") is .Some(sn) {
+        if sn.as_str() is .Some(s) { s } else { "" }
+    } else {
+        ""
+    }
+    let proof: str = if node.get("proof") is .Some(pn) {
+        if pn.as_str() is .Some(s) { s } else { "" }
+    } else {
+        ""
+    }
+    if require_proof && (signer.is_empty() || proof.is_empty()) {
+        fail ReduceError { code: FOLIO_ERR_UNAUTHORIZED, msg: "grant missing signer or proof" }
+    }
+    GrantRecord {
+        grant_id: move grant_id
+        issuer: move issuer
+        tenant: move tenant
+        app: move app
+        space: move space
+        scopes: move scopes
+        actor: move actor
+        public_key: move public_key
+        device_id: move device_id
+        operations: move operations
+        policy_epoch: policy_epoch
+        expires_at: expires_at
+        signer: move signer
+        proof: move proof
+    }
+}
+
+pub fn grant_signing_input(g: GrantRecord) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_len_str(mut out, "folio:replication:grant:v1")
+    push_len_str(mut out, g.grant_id)
+    push_len_str(mut out, g.issuer)
+    push_len_str(mut out, g.tenant)
+    push_len_str(mut out, g.app)
+    push_len_str(mut out, g.space)
+    let sc = sorted_clone_strs(g.scopes)
+    out.push_u32_be(sc.len().to_u32())
+    for i in 0..sc.len() { push_len_str(mut out, sc[i]) }
+    push_len_str(mut out, g.actor)
+    push_len_str(mut out, std.text.ascii_lower_str(g.public_key))
+    push_len_str(mut out, g.device_id)
+    let ops = sorted_clone_strs(g.operations)
+    out.push_u32_be(ops.len().to_u32())
+    for i in 0..ops.len() { push_len_str(mut out, ops[i]) }
+    push_len_str(mut out, "${g.policy_epoch}")
+    push_len_str(mut out, "${g.expires_at}")
+    out
+}
+
+pub fn write_grant(mut w: std.json.Writer, g: GrantRecord) {
+    w.begin_object()
+    w.field_str("grantId", g.grant_id)
+    w.field_str("issuer", g.issuer)
+    w.field_str("tenant", g.tenant)
+    w.field_str("app", g.app)
+    w.field_str("space", g.space)
+    w.key("scopes")
+    w.begin_array()
+    for i in 0..g.scopes.len() { w.str(g.scopes[i]) }
+    w.end_array()
+    w.field_str("actor", g.actor)
+    w.field_str("publicKey", g.public_key)
+    if !g.device_id.is_empty() {
+        w.field_str("deviceId", g.device_id)
+    }
+    w.key("operations")
+    w.begin_array()
+    for i in 0..g.operations.len() { w.str(g.operations[i]) }
+    w.end_array()
+    w.field_u64("policyEpoch", g.policy_epoch)
+    w.field_u64("expiresAt", g.expires_at)
+    w.field_str("signer", g.signer)
+    w.field_str("proof", g.proof)
+    w.end_object()
+}
+
+pub fn envelope_signing_input(
+    scope: str,
+    format_epoch: u64,
+    policy_epoch: u64,
+    grant_id: str,
+    actor: str,
+    op: Op,
+) -> std.bytes.Bytes {
+    let w = std.json.Writer.with_capacity(128)
+    write_op(mut w, op)
+    let op_bytes = w.finish_bytes()
+    let out = std.bytes.Bytes.with_capacity(160 + op_bytes.len())
+    push_len_str(mut out, "folio:replication:envelope:v1")
+    push_len_str(mut out, scope)
+    push_len_str(mut out, "$format_epoch")
+    push_len_str(mut out, "$policy_epoch")
+    push_len_str(mut out, grant_id)
+    push_len_str(mut out, actor)
+    push_len_bytes(mut out, op_bytes.view_of())
+    out
+}
+
+pub struct AuthPolicy {
+    pub issuer: str
+    pub tenant: str
+    pub app: str
+    pub space: str
+    pub scope: str
+    pub policy_epoch: u64
+    pub now_ms: u64
+    pub has_now: bool
+    pub trusted_issuers: Vec<str>
+    pub revoked_actors: Vec<str>
+    pub revoked_grant_ids: Vec<str>
+    pub required_operation: str
+}
+
+pub fn parse_auth_policy(node: std.json.DocNode) -> AuthPolicy fails { ReduceError } {
+    if !node.is_object() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "policy must be a JSON object" }
+    }
+    let issuer = parse_req_str(node, "issuer", "policy")?
+    let tenant = parse_req_str(node, "tenant", "policy")?
+    let app = parse_req_str(node, "app", "policy")?
+    let space = parse_req_str(node, "space", "policy")?
+    let scope = parse_req_str(node, "scope", "policy")?
+    let .Some(ep_n) = node.get("policyEpoch") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing policy.policyEpoch" }
+    }
+    let policy_epoch = parse_u64_counter(ep_n, "policy.policyEpoch")?
+    let has_now = false
+    let now_ms: u64 = 0
+    if node.get("nowMs") is .Some(nn) {
+        if !nn.is_null() {
+            now_ms = parse_u64_counter(nn, "policy.nowMs")?
+            has_now = true
+        }
+    }
+    let .Some(ti_n) = node.get("trustedIssuers") else {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing policy.trustedIssuers" }
+    }
+    let raw_trusted = parse_str_array(ti_n, "policy.trustedIssuers")?
+    let trusted_issuers: Vec<str> = Vec.with_capacity(raw_trusted.len())
+    for i in 0..raw_trusted.len() {
+        trusted_issuers.push(std.text.ascii_lower_str(raw_trusted[i]))
+    }
+    let revoked_actors: Vec<str> = if node.get("revokedActors") is .Some(ra) {
+        if ra.is_null() { [] } else { parse_str_array(ra, "policy.revokedActors")? }
+    } else {
+        []
+    }
+    let revoked_grant_ids: Vec<str> = if node.get("revokedGrantIds") is .Some(rg) {
+        if rg.is_null() { [] } else { parse_str_array(rg, "policy.revokedGrantIds")? }
+    } else {
+        []
+    }
+    let required_operation: str = if node.get("requiredOperation") is .Some(ro) {
+        if ro.as_str() is .Some(s) { s } else { "" }
+    } else {
+        ""
+    }
+    AuthPolicy {
+        issuer: move issuer
+        tenant: move tenant
+        app: move app
+        space: move space
+        scope: move scope
+        policy_epoch: policy_epoch
+        now_ms: now_ms
+        has_now: has_now
+        trusted_issuers: move trusted_issuers
+        revoked_actors: move revoked_actors
+        revoked_grant_ids: move revoked_grant_ids
+        required_operation: move required_operation
+    }
+}
+
+pub fn verify_grant_against_policy(g: GrantRecord, p: AuthPolicy) -> (bool, str, str) {
+    if g.issuer != p.issuer || g.tenant != p.tenant || g.app != p.app || g.space != p.space {
+        return (false, "binding_mismatch", "grant issuer/tenant/app/space does not match policy")
+    }
+    if !vec_contains_str(g.scopes, p.scope) {
+        return (false, "scope_unauthorized", "grant does not authorize scope")
+    }
+    if !p.required_operation.is_empty() && !vec_contains_str(g.operations, p.required_operation) {
+        return (false, "operation_unauthorized", "grant does not authorize operation")
+    }
+    if g.policy_epoch != p.policy_epoch {
+        return (false, "policy_epoch_mismatch", "grant policyEpoch does not match current policyEpoch")
+    }
+    if p.has_now && p.now_ms >= g.expires_at {
+        return (false, "expired", "grant has expired")
+    }
+    if vec_contains_str(p.revoked_actors, g.actor) || (!g.grant_id.is_empty() && vec_contains_str(p.revoked_grant_ids, g.grant_id)) {
+        return (false, "revoked", "grant or actor has been revoked")
+    }
+    let signer_lower = std.text.ascii_lower_str(g.signer)
+    if !vec_contains_str(p.trusted_issuers, signer_lower) {
+        return (false, "untrusted_issuer", "grant signer is not in trustedIssuers")
+    }
+    let msg = grant_signing_input(g)
+    if !ed25519_verify_hex(signer_lower, msg.view_of(), g.proof) {
+        return (false, "invalid_signature", "grant Ed25519 signature verification failed")
+    }
+    (true, "", "")
+}
+
+pub fn verify_envelope_node(
+    env_node: std.json.DocNode,
+    p: AuthPolicy,
+    sip_key: std.crypto.SipKey,
+) -> (bool, str, str) {
+    if !env_node.is_object() {
+        return (false, "malformed_envelope", "envelope must be object")
+    }
+    let scope = match try parse_req_str(env_node, "scope", "envelope") {
+        .Ok(s) => s
+        .Err(_) => return (false, "malformed_envelope", "missing envelope.scope")
+    }
+    if scope != p.scope {
+        return (false, "scope_mismatch", "envelope scope does not match policy")
+    }
+    let format_epoch: u64 = if env_node.get("formatEpoch") is .Some(fe) {
+        match try parse_u64_counter(fe, "envelope.formatEpoch") {
+            .Ok(v) => v
+            .Err(_) => return (false, "malformed_envelope", "invalid formatEpoch")
+        }
+    } else {
+        1
+    }
+    let policy_epoch: u64 = match env_node.get("policyEpoch") {
+        .Some(pe) => match try parse_u64_counter(pe, "envelope.policyEpoch") {
+            .Ok(v) => v
+            .Err(_) => return (false, "malformed_envelope", "invalid policyEpoch")
+        }
+        .None => return (false, "malformed_envelope", "missing envelope.policyEpoch")
+    }
+    if policy_epoch != p.policy_epoch {
+        return (false, "policy_epoch_mismatch", "envelope policyEpoch does not match current policyEpoch")
+    }
+    let .Some(grant_n) = env_node.get("grant") else {
+        return (false, "missing_grant", "envelope missing grant")
+    }
+    let grant = match try parse_grant_node(grant_n, true) {
+        .Ok(g) => g
+        .Err(e) => return (false, "invalid_grant", e.msg)
+    }
+    let (g_ok, g_code, g_reason) = verify_grant_against_policy(grant, p)
+    if !g_ok {
+        return (false, g_code, g_reason)
+    }
+    let .Some(op_n) = env_node.get("op") else {
+        return (false, "malformed_envelope", "envelope missing op")
+    }
+    let raw_op = match try parse_op_node(op_n, sip_key) {
+        .Ok(o) => o
+        .Err(e) => return (false, "malformed_op", e.msg)
+    }
+    let op = match try validate_and_normalize_op(move raw_op, p.scope, sip_key) {
+        .Ok(o) => o
+        .Err(e) => return (false, "invalid_op", e.msg)
+    }
+    let env_actor = match try parse_req_str(env_node, "actor", "envelope") {
+        .Ok(s) => s
+        .Err(_) => return (false, "malformed_envelope", "missing envelope.actor")
+    }
+    let env_signer = match try parse_req_str(env_node, "signer", "envelope") {
+        .Ok(s) => std.text.ascii_lower_str(s)
+        .Err(_) => return (false, "malformed_envelope", "missing envelope.signer")
+    }
+    let env_proof = match try parse_req_str(env_node, "proof", "envelope") {
+        .Ok(s) => s
+        .Err(_) => return (false, "malformed_envelope", "missing envelope.proof")
+    }
+    let grant_pub_lower = std.text.ascii_lower_str(grant.public_key)
+    if env_actor != grant.actor || op.actor != grant.actor || env_signer != grant_pub_lower {
+        return (false, "actor_mismatch", "envelope actor/signer does not match grant")
+    }
+    let msg = envelope_signing_input(scope, format_epoch, policy_epoch, grant.grant_id, env_actor, op)
+    if !ed25519_verify_hex(grant_pub_lower, msg.view_of(), env_proof) {
+        return (false, "invalid_signature", "envelope Ed25519 signature verification failed")
+    }
+    (true, "", "")
+}
+
+priv fn make_random_hex32() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => return ""
+    }
+    if raw.len() != 32 {
+        std.crypto.Wipe.wipe_in_place(mut raw)
+        return ""
+    }
+    let hex = std.enc.hex_str(raw.view_of())
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    hex
+}
+
+pub fn auth_sign_json_bytes(input: [u8], sip_key: std.crypto.SipKey) -> (i32, std.bytes.Bytes) needs { std.sys.Random } {
+    let res: Result<std.bytes.Bytes, ReduceError> = try {
+        let doc = std.json.Doc.parse_bytes(input) catch {
+            std.json.Bad { .. } => fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "malformed JSON for auth_sign" }
+        }
+        let root = doc.root()
+        if !root.is_object() {
+            fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "auth_sign input must be object" }
+        }
+        let kind = parse_req_str(root, "kind", "auth_sign")?
+        if kind == "keygen" {
+            let priv_hex = make_random_hex32()
+            if priv_hex.len() != 64 {
+                fail ReduceError { code: FOLIO_ERR_INTERNAL, msg: "random key generation failed" }
+            }
+            let .Some(seed) = parse_hex32_core(priv_hex) else {
+                fail ReduceError { code: FOLIO_ERR_INTERNAL, msg: "invalid generated seed" }
+            }
+            defer std.crypto.Wipe.wipe_in_place(mut seed)
+            let pub_hex = std.enc.hex_32(std.crypto.ed25519_public(seed))
+            let actor = sha256_hex(std.bytes.of_str(pub_hex).view_of())
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_str("privateKey", priv_hex)
+            w.field_str("publicKey", pub_hex)
+            w.field_str("actor", actor)
+            w.end_object()
+            w.finish_bytes()
+        } else if kind == "grant" {
+            let priv_hex = parse_req_str(root, "privateKey", "auth_sign")?
+            let .Some(gn) = root.get("grant") else {
+                fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing 'grant'" }
+            }
+            let g = parse_grant_node(gn, false)?
+            let .Some(pub_lower) = normalize_hex32_core(g.public_key) else {
+                fail ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "grant.publicKey must be 64-char hex" }
+            }
+            g.public_key = move pub_lower
+            if g.grant_id.is_empty() {
+                let raw_id = sha256_hex(grant_signing_input(g).view_of())
+                g.grant_id = "grant-${raw_id[0..16]}"
+            }
+            let msg = grant_signing_input(g)
+            let .Some((signer_hex, proof_hex)) = ed25519_sign_hex(priv_hex, msg.view_of()) else {
+                fail ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "invalid privateKey" }
+            }
+            g.signer = move signer_hex
+            g.proof = move proof_hex
+            let w = std.json.Writer.with_capacity(512)
+            write_grant(mut w, g)
+            w.finish_bytes()
+        } else if kind == "envelope" {
+            let priv_hex = parse_req_str(root, "privateKey", "auth_sign")?
+            let .Some(en) = root.get("envelope") else {
+                fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing 'envelope'" }
+            }
+            let scope = parse_req_str(en, "scope", "envelope")?
+            let format_epoch: u64 = if en.get("formatEpoch") is .Some(fe) { parse_u64_counter(fe, "formatEpoch")? } else { 1 }
+            let .Some(pe_n) = en.get("policyEpoch") else {
+                fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing envelope.policyEpoch" }
+            }
+            let policy_epoch = parse_u64_counter(pe_n, "envelope.policyEpoch")?
+            let .Some(gn) = en.get("grant") else {
+                fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing envelope.grant" }
+            }
+            let grant = parse_grant_node(gn, true)?
+            let .Some(on) = en.get("op") else {
+                fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing envelope.op" }
+            }
+            let raw_op = parse_op_node(on, sip_key)?
+            let op = validate_and_normalize_op(move raw_op, scope, sip_key)?
+            let msg = envelope_signing_input(scope, format_epoch, policy_epoch, grant.grant_id, op.actor, op)
+            let .Some((signer_hex, proof_hex)) = ed25519_sign_hex(priv_hex, msg.view_of()) else {
+                fail ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "invalid privateKey" }
+            }
+            let w = std.json.Writer.with_capacity(512)
+            w.begin_object()
+            w.field_str("scope", scope)
+            w.field_u64("formatEpoch", format_epoch)
+            w.field_u64("policyEpoch", policy_epoch)
+            w.field_str("actor", op.actor)
+            w.field_str("signer", signer_hex)
+            w.key("grant")
+            write_grant(mut w, grant)
+            w.key("op")
+            write_op(mut w, op)
+            w.field_str("proof", proof_hex)
+            w.end_object()
+            w.finish_bytes()
+        } else {
+            fail ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "unsupported auth_sign kind '$kind'" }
+        }
+    }
+    match move res {
+        .Ok(b) => (FOLIO_OK, move b)
+        .Err(e) => (e.code, encode_error_result(e.msg))
+    }
+}
+
+pub fn auth_verify_json_bytes(input: [u8], sip_key: std.crypto.SipKey) -> (i32, std.bytes.Bytes) {
+    let res: Result<(bool, str, str), ReduceError> = try {
+        let doc = std.json.Doc.parse_bytes(input) catch {
+            std.json.Bad { .. } => fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "malformed JSON for auth_verify" }
+        }
+        let root = doc.root()
+        if !root.is_object() {
+            fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "auth_verify input must be object" }
+        }
+        let kind = parse_req_str(root, "kind", "auth_verify")?
+        let .Some(pn) = root.get("policy") else {
+            fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing 'policy'" }
+        }
+        let policy = parse_auth_policy(pn)?
+        if kind == "grant" {
+            let .Some(gn) = root.get("grant") else {
+                fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing 'grant'" }
+            }
+            let grant = parse_grant_node(gn, true)?
+            verify_grant_against_policy(grant, policy)
+        } else if kind == "envelope" {
+            let .Some(en) = root.get("envelope") else {
+                fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing 'envelope'" }
+            }
+            verify_envelope_node(en, policy, sip_key)
+        } else {
+            fail ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "unsupported auth_verify kind '$kind'" }
+        }
+    }
+    match move res {
+        .Ok((valid, code_s, reason)) => {
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_bool("valid", valid)
+            if !code_s.is_empty() {
+                w.field_str("code", code_s)
+            }
+            if !reason.is_empty() {
+                w.field_str("reason", reason)
+            }
+            w.end_object()
+            let rc = if valid { FOLIO_OK } else { FOLIO_ERR_UNAUTHORIZED }
+            (rc, w.finish_bytes())
+        }
+        .Err(e) => (e.code, encode_error_result(e.msg))
+    }
+}

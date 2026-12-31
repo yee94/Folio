@@ -27,27 +27,38 @@ extern "C" {
 
 /* ABI versioning */
 #define FOLIO_ABI_MAJOR 1u
-#define FOLIO_ABI_MINOR 0u
+#define FOLIO_ABI_MINOR 1u
 
 /* Capability bitmask returned by folio_capabilities() */
-#define FOLIO_CAP_JSON_REDUCE   (1ULL << 0)
-#define FOLIO_CAP_INSTANCE_TX   (1ULL << 1)
-#define FOLIO_CAP_CHUNKED_READ  (1ULL << 2)
+#define FOLIO_CAP_JSON_REDUCE       (1ULL << 0)
+#define FOLIO_CAP_INSTANCE_TX       (1ULL << 1)
+#define FOLIO_CAP_CHUNKED_READ      (1ULL << 2)
+#define FOLIO_CAP_DELTA_TX          (1ULL << 3)
+#define FOLIO_CAP_CHECKPOINT_STREAM (1ULL << 4)
+#define FOLIO_CAP_REPLICATION       (1ULL << 5)
 
 /* Fixed-width status codes (int32_t) */
-#define FOLIO_OK                     0
-#define FOLIO_ERR_INVALID_ARG       -1
-#define FOLIO_ERR_BUFFER_TOO_SMALL  -2
-#define FOLIO_ERR_INVALID_HANDLE    -3
-#define FOLIO_ERR_BUSY              -4
-#define FOLIO_ERR_MALFORMED_JSON    -5
-#define FOLIO_ERR_SCOPE_MISMATCH    -6
-#define FOLIO_ERR_MISSING_DEPS      -7
-#define FOLIO_ERR_INVALID_STATE     -8
-#define FOLIO_ERR_NO_PENDING        -9
-#define FOLIO_ERR_PENDING_EXISTS   -10
-#define FOLIO_ERR_CONFLICT_DUP     -11
-#define FOLIO_ERR_INTERNAL         -12
+#define FOLIO_OK                      0
+#define FOLIO_ERR_INVALID_ARG        -1
+#define FOLIO_ERR_BUFFER_TOO_SMALL   -2
+#define FOLIO_ERR_INVALID_HANDLE     -3
+#define FOLIO_ERR_BUSY               -4
+#define FOLIO_ERR_MALFORMED_JSON     -5
+#define FOLIO_ERR_SCOPE_MISMATCH     -6
+#define FOLIO_ERR_MISSING_DEPS       -7
+#define FOLIO_ERR_INVALID_STATE      -8
+#define FOLIO_ERR_NO_PENDING         -9
+#define FOLIO_ERR_PENDING_EXISTS    -10
+#define FOLIO_ERR_CONFLICT_DUP      -11
+#define FOLIO_ERR_INTERNAL          -12
+#define FOLIO_ERR_UNSUPPORTED       -13
+#define FOLIO_ERR_STALE_BASE        -14
+#define FOLIO_ERR_PRUNED_HISTORY    -15
+#define FOLIO_ERR_UNAUTHORIZED      -16
+#define FOLIO_ERR_CORRUPT_CHECKPOINT -17
+#define FOLIO_ERR_INCOMPARABLE      -18
+#define FOLIO_ERR_CANCELLED         -19
+#define FOLIO_ERR_FRAME_TOO_LARGE   -20
 
 /* Opaque instance handle (0 is always invalid) */
 typedef uint64_t folio_handle_t;
@@ -198,6 +209,171 @@ extern int32_t folio_read_progress(
 /* Close and release the instance handle. Any subsequent call with this handle
  * returns FOLIO_ERR_INVALID_HANDLE. */
 extern int32_t folio_close(folio_handle_t handle);
+
+/* --------------------------------------------------------------------------
+ * Spec 006 F1: Incremental delta transactions (FOLIO_CAP_DELTA_TX)
+ *
+ * Hosts MUST verify (folio_capabilities() & FOLIO_CAP_DELTA_TX) != 0 before
+ * resolving or calling these symbols.
+ * -------------------------------------------------------------------------- */
+
+/* Restore a replica from optional checkpoint state, prunedFloor, and contiguous
+ * op tail JSON `{scope, formatEpoch?, state?, prunedFloor?, tail?}`. */
+extern int32_t folio_restore_delta(
+    const uint8_t *req_json_ptr,
+    size_t req_json_len,
+    folio_handle_t *out_handle
+);
+
+/* Submit an incremental delta batch JSON `{batchId?, expectedVector?, ops}`.
+ * Stages an O(|changed|) overlay without cloning untouched keys or encoding
+ * full state. Reuses folio_read_result / folio_commit / folio_abort / folio_close. */
+extern int32_t folio_submit_delta(
+    folio_handle_t handle,
+    const uint8_t *req_json_ptr,
+    size_t req_json_len,
+    uint64_t *out_total_len
+);
+
+/* Read a single key's committed heads in O(1) without full-state serialization. */
+extern int32_t folio_read_key(
+    folio_handle_t handle,
+    const uint8_t *key_ptr,
+    size_t key_len,
+    uint64_t offset,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    uint64_t *out_written,
+    uint64_t *out_total_len
+);
+
+/* --------------------------------------------------------------------------
+ * Spec 006 F3/F4: Coverage, Host Auth & Sans-I/O Partition Exchange
+ * (FOLIO_CAP_REPLICATION)
+ * -------------------------------------------------------------------------- */
+
+extern int32_t folio_covers(
+    const uint8_t *req_json_ptr,
+    size_t req_json_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    uint64_t *out_needed
+);
+
+extern int32_t folio_auth_sign(
+    const uint8_t *req_json_ptr,
+    size_t req_json_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    uint64_t *out_needed
+);
+
+extern int32_t folio_auth_verify(
+    const uint8_t *req_json_ptr,
+    size_t req_json_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    uint64_t *out_needed
+);
+
+extern int32_t folio_exchange_open(
+    const uint8_t *cfg_json_ptr,
+    size_t cfg_json_len,
+    folio_handle_t *out_handle
+);
+
+extern int32_t folio_exchange_receive(
+    folio_handle_t handle,
+    const uint8_t *bytes_ptr,
+    size_t bytes_len
+);
+
+extern int32_t folio_exchange_next(
+    folio_handle_t handle,
+    uint64_t max_bytes,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    uint64_t *out_written,
+    uint64_t *out_total_len
+);
+
+extern int32_t folio_exchange_provide(
+    folio_handle_t handle,
+    const uint8_t *input_json_ptr,
+    size_t input_json_len
+);
+
+extern int32_t folio_exchange_cancel(
+    folio_handle_t handle,
+    const uint8_t *reason_ptr,
+    size_t reason_len
+);
+
+extern int32_t folio_exchange_progress(
+    folio_handle_t handle,
+    uint64_t offset,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    uint64_t *out_written,
+    uint64_t *out_total_len
+);
+
+extern int32_t folio_exchange_close(folio_handle_t handle);
+
+/* --------------------------------------------------------------------------
+ * Spec 006 F5: Streaming Checkpoints (FOLIO_CAP_CHECKPOINT_STREAM)
+ * -------------------------------------------------------------------------- */
+
+extern int32_t folio_checkpoint_export_begin(
+    folio_handle_t replica_handle,
+    const uint8_t *opts_json_ptr,
+    size_t opts_json_len,
+    folio_handle_t *out_stream_handle,
+    uint64_t *out_manifest_len
+);
+
+extern int32_t folio_checkpoint_export_manifest(
+    folio_handle_t stream_handle,
+    uint64_t offset,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    uint64_t *out_written,
+    uint64_t *out_total_len
+);
+
+extern int32_t folio_checkpoint_export_part(
+    folio_handle_t stream_handle,
+    uint64_t part_index,
+    uint64_t offset,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    uint64_t *out_written,
+    uint64_t *out_total_len
+);
+
+extern int32_t folio_checkpoint_import_begin(
+    const uint8_t *manifest_json_ptr,
+    size_t manifest_json_len,
+    const uint8_t *opts_json_ptr,
+    size_t opts_json_len,
+    folio_handle_t *out_stream_handle
+);
+
+extern int32_t folio_checkpoint_import_part(
+    folio_handle_t stream_handle,
+    uint64_t part_index,
+    const uint8_t *part_id_ptr,
+    size_t part_id_len,
+    const uint8_t *data_ptr,
+    size_t data_len
+);
+
+extern int32_t folio_checkpoint_import_finish(
+    folio_handle_t stream_handle,
+    folio_handle_t *out_replica_handle
+);
+
+extern int32_t folio_checkpoint_close(folio_handle_t stream_handle);
 
 /* --------------------------------------------------------------------------
  * Blood embedding runtime hooks (exported by libfolio cdylib / staticlib)

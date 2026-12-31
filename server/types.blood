@@ -11,6 +11,7 @@ pub struct Config {
     pub fingerprint: str
     pub instance_id: str
     pub started: u64
+    pub cursor_ttl_ms: u64 = 300000
 }
 pub struct Request {
     pub method: str
@@ -19,6 +20,8 @@ pub struct Request {
     pub token: str
     pub kind: str
     pub policy: str
+    pub policy_epoch: str = ""
+    pub range: str = ""
     pub protocol: str
     pub idem: str
     pub request_id: str
@@ -26,7 +29,13 @@ pub struct Request {
     pub sync: bool
     pub body: std.bytes.Bytes
 }
-pub struct Reply { pub status: u64, pub body: std.bytes.Bytes, pub kind: str }
+pub struct Reply {
+    pub status: u64
+    pub body: std.bytes.Bytes
+    pub kind: str
+    pub content_range: str = ""
+    pub accept_ranges: bool = false
+}
 pub fn issue(status: u64, code: str) -> Err { Err { status: status, code: code.clone() } }
 pub fn json(status: u64, body: str) -> Reply {
     let out = std.bytes.Bytes.new()

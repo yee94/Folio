@@ -1,0 +1,89 @@
+namespace fsrv
+
+test "v2_parse_byte_range handles closed, open, suffix, clamped, unsatisfiable, and invalid ranges" {
+    let r1 = v2_parse_byte_range("bytes=0-9", 64) catch { _ => { assert false; return } }
+    assert r1 is .Slice { start: 0, end: 9 }
+
+    let r2 = v2_parse_byte_range("BYTES=50-", 64) catch { _ => { assert false; return } }
+    assert r2 is .Slice { start: 50, end: 63 }
+
+    let r3 = v2_parse_byte_range("bytes=-10", 64) catch { _ => { assert false; return } }
+    assert r3 is .Slice { start: 54, end: 63 }
+
+    let r4 = v2_parse_byte_range("bytes=-500", 64) catch { _ => { assert false; return } }
+    assert r4 is .Slice { start: 0, end: 63 }
+
+    let r5 = v2_parse_byte_range("bytes=60-9999", 64) catch { _ => { assert false; return } }
+    assert r5 is .Slice { start: 60, end: 63 }
+
+    let r6 = v2_parse_byte_range("bytes=64-70", 64) catch { _ => { assert false; return } }
+    assert r6 is .Unsatisfiable
+
+    let r7 = v2_parse_byte_range("bytes=0-0", 0) catch { _ => { assert false; return } }
+    assert r7 is .Unsatisfiable
+
+    let r8 = v2_parse_byte_range("bytes=-0", 64) catch { _ => { assert false; return } }
+    assert r8 is .Unsatisfiable
+
+    let e1: Result<V2ByteRange, Err> = try { .Ok(v2_parse_byte_range("items=0-5", 64)?) } catch { e => .Err(e) }
+    assert e1 is .Err(Err { status: 400, code: "invalid_range" })
+
+    let e2: Result<V2ByteRange, Err> = try { .Ok(v2_parse_byte_range("bytes=10-5", 64)?) } catch { e => .Err(e) }
+    assert e2 is .Err(Err { status: 400, code: "invalid_range" })
+
+    let e3: Result<V2ByteRange, Err> = try { .Ok(v2_parse_byte_range("bytes=0-1,2-3", 64)?) } catch { e => .Err(e) }
+    assert e3 is .Err(Err { status: 400, code: "invalid_range" })
+}
+
+test "v2 scope matching and identifier validation enforce boundaries" {
+    assert v2_valid_ident("mac-studio_01:main.v2")
+    assert !v2_valid_ident("")
+    assert !v2_valid_ident("bad/slash")
+    assert !v2_valid_ident("bad space")
+
+    assert v2_valid_scope_pattern("*")
+    assert v2_valid_scope_pattern("notes/*")
+    assert v2_valid_scope_pattern("notes/main")
+    assert !v2_valid_scope_pattern("notes/*/sub")
+    assert !v2_valid_scope_pattern("notes/../*")
+    assert !v2_valid_scope_pattern("notes*")
+
+    assert v2_scope_pattern_matches("*", "notes/main")
+    assert v2_scope_pattern_matches("notes/*", "notes/main")
+    assert v2_scope_pattern_matches("notes/*", "notes/a/b")
+    assert !v2_scope_pattern_matches("notes/*", "notes")
+    assert !v2_scope_pattern_matches("notes/*", "secret/main")
+    assert v2_scope_pattern_matches("notes/main", "notes/main")
+    assert !v2_scope_pattern_matches("notes/main", "notes/other")
+    assert !v2_scope_pattern_matches("notes/main", "*")
+}
+
+test "http codec parses v2 policy epoch, range header, and formats 206 partial replies" {
+    let raw = "GET /v2/spaces/s1/blocks/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nAuthorization: Bearer dev_tok\r\nX-Folio-Policy-Epoch: 7\r\nRange: bytes=0-15"
+    let parsed = http_parse_head(raw) catch { _ => { assert false; return } }
+    assert parsed.policy_epoch == "7"
+    assert parsed.range == "bytes=0-15"
+
+    let seg = std.bytes.Bytes.new()
+    seg.push_str("abcd")
+    let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let (head, body) = http_build_reply_parts(
+        Reply {
+            status: 206,
+            body: move seg,
+            kind: "snapshot",
+            content_range: "bytes 0-3/16",
+            accept_ranges: true,
+        },
+        "rid-v2",
+        "/v2/spaces/s1/blocks/$id",
+        false,
+    )
+    let hs = head.to_str() ?? ""
+    assert hs.starts_with("HTTP/1.1 206 Partial Content\r\n")
+    assert hs.contains("accept-ranges: bytes\r\n")
+    assert hs.contains("content-range: bytes 0-3/16\r\n")
+    assert hs.contains("x-folio-block-id: $id\r\n")
+    assert hs.contains("etag: \"$id\"\r\n")
+    assert body.len() == 4
+}

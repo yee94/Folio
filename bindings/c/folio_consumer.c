@@ -45,6 +45,14 @@ const char *folio_status_name(int32_t status) {
         case FOLIO_ERR_PENDING_EXISTS: return "FOLIO_ERR_PENDING_EXISTS";
         case FOLIO_ERR_CONFLICT_DUP: return "FOLIO_ERR_CONFLICT_DUP";
         case FOLIO_ERR_INTERNAL: return "FOLIO_ERR_INTERNAL";
+        case FOLIO_ERR_UNSUPPORTED: return "FOLIO_ERR_UNSUPPORTED";
+        case FOLIO_ERR_STALE_BASE: return "FOLIO_ERR_STALE_BASE";
+        case FOLIO_ERR_PRUNED_HISTORY: return "FOLIO_ERR_PRUNED_HISTORY";
+        case FOLIO_ERR_UNAUTHORIZED: return "FOLIO_ERR_UNAUTHORIZED";
+        case FOLIO_ERR_CORRUPT_CHECKPOINT: return "FOLIO_ERR_CORRUPT_CHECKPOINT";
+        case FOLIO_ERR_INCOMPARABLE: return "FOLIO_ERR_INCOMPARABLE";
+        case FOLIO_ERR_CANCELLED: return "FOLIO_ERR_CANCELLED";
+        case FOLIO_ERR_FRAME_TOO_LARGE: return "FOLIO_ERR_FRAME_TOO_LARGE";
         default: return "FOLIO_ERR_UNKNOWN";
     }
 }
@@ -445,4 +453,127 @@ int32_t folio_c_close(folio_client_t *client, folio_call_error_t *err) {
         set_error(err, rc, 0, NULL);
     }
     return rc;
+}
+
+int32_t folio_c_restore_delta(
+    const uint8_t *req_json,
+    size_t req_json_len,
+    folio_client_t *out_client,
+    folio_call_error_t *err
+) {
+    set_error(err, FOLIO_OK, 0, NULL);
+    if (out_client == NULL || (req_json == NULL && req_json_len > 0)) {
+        set_error(err, FOLIO_ERR_INVALID_ARG, 0, NULL);
+        return FOLIO_ERR_INVALID_ARG;
+    }
+    out_client->handle = 0;
+    out_client->closed = true;
+    int32_t abi_rc = folio_c_verify_abi(FOLIO_CAP_DELTA_TX, err);
+    if (abi_rc != FOLIO_OK) {
+        set_error(err, FOLIO_ERR_UNSUPPORTED, 0, "missing FOLIO_CAP_DELTA_TX");
+        return FOLIO_ERR_UNSUPPORTED;
+    }
+    folio_handle_t h = 0;
+    int32_t rc = folio_restore_delta(req_json, req_json_len, &h);
+    if (check_trap(err)) {
+        return FOLIO_ERR_INTERNAL;
+    }
+    if (rc != FOLIO_OK) {
+        set_error(err, rc, 0, NULL);
+        return rc;
+    }
+    out_client->handle = h;
+    out_client->closed = false;
+    return FOLIO_OK;
+}
+
+int32_t folio_c_submit_delta(
+    folio_client_t *client,
+    const uint8_t *req_json,
+    size_t req_json_len,
+    uint64_t *out_total_len,
+    folio_call_error_t *err
+) {
+    set_error(err, FOLIO_OK, 0, NULL);
+    if (client == NULL || (req_json == NULL && req_json_len > 0)) {
+        set_error(err, FOLIO_ERR_INVALID_ARG, 0, NULL);
+        return FOLIO_ERR_INVALID_ARG;
+    }
+    if (client->closed || client->handle == 0) {
+        set_error(err, FOLIO_ERR_INVALID_HANDLE, 0, NULL);
+        return FOLIO_ERR_INVALID_HANDLE;
+    }
+    if (folio_c_verify_abi(FOLIO_CAP_DELTA_TX, err) != FOLIO_OK) {
+        set_error(err, FOLIO_ERR_UNSUPPORTED, 0, "missing FOLIO_CAP_DELTA_TX");
+        return FOLIO_ERR_UNSUPPORTED;
+    }
+    uint64_t total_len = 0;
+    int32_t rc = folio_submit_delta(client->handle, req_json, req_json_len, &total_len);
+    if (check_trap(err)) {
+        return FOLIO_ERR_INTERNAL;
+    }
+    if (out_total_len != NULL) {
+        *out_total_len = total_len;
+    }
+    if (rc != FOLIO_OK) {
+        set_error(err, rc, 0, NULL);
+    }
+    return rc;
+}
+
+int32_t folio_c_covers(
+    const uint8_t *req_json,
+    size_t req_json_len,
+    folio_buf_t *out_buf,
+    folio_call_error_t *err
+) {
+    set_error(err, FOLIO_OK, 0, NULL);
+    if (out_buf == NULL || (req_json == NULL && req_json_len > 0)) {
+        set_error(err, FOLIO_ERR_INVALID_ARG, 0, NULL);
+        return FOLIO_ERR_INVALID_ARG;
+    }
+    out_buf->data = NULL;
+    out_buf->len = 0;
+    if (folio_c_verify_abi(FOLIO_CAP_REPLICATION, err) != FOLIO_OK) {
+        set_error(err, FOLIO_ERR_UNSUPPORTED, 0, "missing FOLIO_CAP_REPLICATION");
+        return FOLIO_ERR_UNSUPPORTED;
+    }
+    size_t cap = 512u;
+    uint8_t *buf = (uint8_t *)malloc(cap + 1u);
+    if (buf == NULL) {
+        set_error(err, FOLIO_ERR_INTERNAL, 0, "out of memory");
+        return FOLIO_ERR_INTERNAL;
+    }
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        uint64_t needed = 0;
+        int32_t rc = folio_covers(req_json, req_json_len, buf, cap, &needed);
+        if (check_trap(err)) {
+            free(buf);
+            return FOLIO_ERR_INTERNAL;
+        }
+        if (rc == FOLIO_OK) {
+            buf[needed] = '\0';
+            out_buf->data = buf;
+            out_buf->len = (size_t)needed;
+            return FOLIO_OK;
+        }
+        if (rc == FOLIO_ERR_BUFFER_TOO_SMALL) {
+            size_t next_cap = (size_t)(needed > 0 ? needed : 1);
+            uint8_t *grown = (uint8_t *)realloc(buf, next_cap + 1u);
+            if (grown == NULL) {
+                free(buf);
+                set_error(err, FOLIO_ERR_INTERNAL, 0, "out of memory");
+                return FOLIO_ERR_INTERNAL;
+            }
+            buf = grown;
+            cap = next_cap;
+            continue;
+        }
+        free(buf);
+        set_error(err, rc, 0, NULL);
+        return rc;
+    }
+    free(buf);
+    set_error(err, FOLIO_ERR_BUFFER_TOO_SMALL, 0, "output buffer did not converge");
+    return FOLIO_ERR_BUFFER_TOO_SMALL;
 }

@@ -109,6 +109,29 @@ int32_t folio_c_read_progress(
 /* Close the instance handle. Subsequent operations fail with FOLIO_ERR_INVALID_HANDLE. */
 int32_t folio_c_close(folio_client_t *client, folio_call_error_t *err);
 
+/* Spec 006 v1.1 helpers (guarded by capability checks). */
+int32_t folio_c_restore_delta(
+    const uint8_t *req_json,
+    size_t req_json_len,
+    folio_client_t *out_client,
+    folio_call_error_t *err
+);
+
+int32_t folio_c_submit_delta(
+    folio_client_t *client,
+    const uint8_t *req_json,
+    size_t req_json_len,
+    uint64_t *out_total_len,
+    folio_call_error_t *err
+);
+
+int32_t folio_c_covers(
+    const uint8_t *req_json,
+    size_t req_json_len,
+    folio_buf_t *out_buf,
+    folio_call_error_t *err
+);
+
 #ifdef __cplusplus
 }
 #endif

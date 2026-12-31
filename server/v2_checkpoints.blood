@@ -1,0 +1,594 @@
+namespace fsrv
+
+priv const V2_MAX_CHECKPOINT_JSON_BYTES: u64 = 262144
+priv const V2_MAX_CHECKPOINT_PARTS: u64 = 2048
+
+priv struct V2BlockExpect {
+    id: str
+    expected_len: Option<u64>
+}
+
+pub struct V2CheckpointSummary {
+    pub checkpoint_id: str
+    pub revision: u64
+    pub scope: str
+    pub format_epoch: u64
+    pub policy_epoch: u64
+    pub created_at: u64
+    pub complete: bool
+    pub missing_blocks: Vec<str>
+}
+
+pub fn v2_verify_blocks_live(
+    c: Config,
+    db: u64,
+    sp: BlkSpace,
+    required_blocks_json: str,
+) -> (u64, u64, Vec<str>) needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let doc = std.json.Doc.parse(required_blocks_json) ?? fail issue(500, "invalid_metadata")
+    let root = doc.root()
+    if !root.is_array() { fail issue(500, "invalid_metadata") }
+    let ts = now()
+    let total = root.len()
+    let present: u64 = 0
+    let missing: Vec<str> = []
+    for i in 0..total {
+        let .Some(node) = root.at(i) else { continue }
+        let .Some(bid) = node.as_str() else { continue }
+        if !valid_id(bid) {
+            missing.push(bid)
+            continue
+        }
+        let rows_b = rows(
+            db,
+            "SELECT size FROM blocks WHERE space=? AND id=? AND (expires_at IS NULL OR expires_at>CAST(? AS INTEGER))",
+            [sp.space.clone(), bid.clone(), "$ts"],
+        )?
+        if rows_b.is_empty() {
+            missing.push(bid)
+            continue
+        }
+        let db_size = number(rows_b[0][0])
+        let fpath = blob_file_path(c.dir, sp.internal_id, bid)?
+        let ok_disk = try {
+            let st = std.sys.Fs.lstat(fpath)?
+            st.kind == .File && st.len == db_size
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok_disk {
+            present += 1
+        } else {
+            missing.push(bid)
+        }
+    }
+    (present, total, missing)
+}
+
+pub fn v2_status_checkpoints(
+    c: Config,
+    db: u64,
+    sp: BlkSpace,
+) -> (Option<V2CheckpointSummary>, Option<V2CheckpointSummary>) needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let list = rows(
+        db,
+        "SELECT checkpoint_id,revision,scope,format_epoch,policy_epoch,required_blocks_json,created_at FROM space_checkpoints WHERE space=? ORDER BY revision DESC",
+        [sp.space.clone()],
+    )?
+    let latest: Option<V2CheckpointSummary> = .None
+    let last_complete: Option<V2CheckpointSummary> = .None
+    for i in 0..list.len() {
+        let row = list[i]
+        let (_, _, missing) = v2_verify_blocks_live(c, db, sp, row[5])?
+        let is_complete = sp.mode == "hosted" && missing.is_empty()
+        let summary = V2CheckpointSummary {
+            checkpoint_id: row[0].clone(),
+            revision: number(row[1]),
+            scope: row[2].clone(),
+            format_epoch: number(row[3]),
+            policy_epoch: number(row[4]),
+            created_at: number(row[6]),
+            complete: is_complete,
+            missing_blocks: missing,
+        }
+        if i == 0 {
+            latest = .Some(V2CheckpointSummary {
+                checkpoint_id: summary.checkpoint_id.clone(),
+                revision: summary.revision,
+                scope: summary.scope.clone(),
+                format_epoch: summary.format_epoch,
+                policy_epoch: summary.policy_epoch,
+                created_at: summary.created_at,
+                complete: summary.complete,
+                missing_blocks: summary.missing_blocks.clone(),
+            })
+        }
+        if is_complete && last_complete.is_none() {
+            last_complete = .Some(move summary)
+        }
+        if latest.is_some() && (sp.mode != "hosted" || last_complete.is_some()) {
+            break
+        }
+    }
+    (latest, last_complete)
+}
+
+priv fn v2_has_str(list: Vec<str>, needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle { return true }
+    }
+    false
+}
+
+priv fn v2_encode_id_list(ids: Vec<str>) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.value(ids)
+    w.finish()
+}
+
+priv fn v2_checkpoint_conflict_reply(
+    request_id: str,
+    current_rev: u64,
+    latest_cp_id: str,
+) -> Reply {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("error", "revision_conflict")
+    w.field_str("message", "Checkpoint expectedRevision does not match current revision")
+    w.field_str("requestId", request_id)
+    w.field_u64("currentRevision", current_rev)
+    if latest_cp_id.is_empty() {
+        w.field_null("latestCheckpointId")
+    } else {
+        w.field_str("latestCheckpointId", latest_cp_id)
+    }
+    w.end_object()
+    json(409, w.finish())
+}
+
+priv fn v2_missing_blocks_reply(request_id: str, missing: Vec<str>) -> Reply {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("error", "missing_blocks")
+    w.field_str("message", "One or more checkpoint-referenced blocks are missing from storage")
+    w.field_str("requestId", request_id)
+    w.field("missingBlocks", missing)
+    w.end_object()
+    json(409, w.finish())
+}
+
+pub fn v2_handle_checkpoint_post(
+    c: Config,
+    db: u64,
+    r: Request,
+    space: str,
+) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let (sp_auth, meta_auth, grant) = v2_auth_grant(db, space, r.token, "checkpoint")?
+    if sp_auth.mode == "peer" {
+        fail issue(403, "mode_disallows_storage")
+    }
+    if sp_auth.mode != "hosted" {
+        fail issue(403, "mode_disallows_checkpoints")
+    }
+    if meta_auth.remote_writes_frozen {
+        fail issue(409, "writes_frozen")
+    }
+    if v2_optional_policy_epoch(r)? is .Some(hdr_ep) {
+        if hdr_ep != sp_auth.policy_version {
+            fail issue(409, "stale_policy_epoch")
+        }
+    }
+    if r.body.len() > V2_MAX_CHECKPOINT_JSON_BYTES {
+        fail issue(413, "payload_too_large")
+    }
+    let doc = std.json.Doc.parse_bytes(r.body) ?? fail issue(400, "invalid_json")
+    let root = doc.root()
+    if !root.is_object() { fail issue(400, "invalid_json") }
+
+    let cp_id = if root.get("checkpointId") is .Some(n) {
+        let .Some(s) = n.as_str() else { fail issue(400, "invalid_checkpoint_id") }
+        s
+    } else { fail issue(400, "invalid_checkpoint_id") }
+    if !v2_valid_ident(cp_id) || cp_id == "latest" {
+        fail issue(400, "invalid_checkpoint_id")
+    }
+
+    let scope = if root.get("scope") is .Some(n) {
+        let .Some(s) = n.as_str() else { fail issue(400, "invalid_scope") }
+        s
+    } else { fail issue(400, "invalid_scope") }
+    if !v2_valid_scope_value(scope) || scope == "*" {
+        fail issue(400, "invalid_scope")
+    }
+    if !v2_scope_allowed(grant.scopes_json, scope) {
+        fail issue(403, "grant_scope_denied")
+    }
+
+    let format_epoch = if root.get("formatEpoch") is .Some(n) {
+        let .Some(v) = adm_as_pos_int(n) else { fail issue(400, "invalid_format_epoch") }
+        v
+    } else { fail issue(400, "invalid_format_epoch") }
+
+    let policy_epoch = if root.get("policyEpoch") is .Some(n) {
+        let .Some(v) = adm_as_pos_int(n) else { fail issue(400, "invalid_policy_epoch") }
+        v
+    } else { fail issue(400, "missing_policy_epoch") }
+    if policy_epoch != sp_auth.policy_version {
+        fail issue(409, "stale_policy_epoch")
+    }
+
+    let expected_rev = if root.get("expectedRevision") is .Some(n) {
+        let .Some(v) = adm_as_nonneg_int(n) else { fail issue(400, "missing_expected_revision") }
+        v
+    } else { fail issue(400, "missing_expected_revision") }
+
+    let body_req_id = if root.get("requestId") is .Some(n) {
+        if n.is_null() { "" } else {
+            let .Some(s) = n.as_str() else { fail issue(400, "invalid_request_id") }
+            s
+        }
+    } else { "" }
+    let eff_req_id = if !r.idem.is_empty() && !body_req_id.is_empty() {
+        if r.idem != body_req_id { fail issue(400, "request_id_mismatch") }
+        r.idem.clone()
+    } else if !r.idem.is_empty() {
+        r.idem.clone()
+    } else if !body_req_id.is_empty() {
+        body_req_id.clone()
+    } else {
+        fail issue(400, "missing_request_id")
+    }
+    if eff_req_id.len() > 256 {
+        fail issue(400, "invalid_request_id")
+    }
+
+    let signer = if root.get("signer") is .Some(n) {
+        let .Some(s) = n.as_str() else { fail issue(400, "invalid_signer") }
+        s
+    } else { fail issue(400, "invalid_signer") }
+    if !v2_valid_ident(signer) { fail issue(400, "invalid_signer") }
+
+    let proof = if root.get("proof") is .Some(n) {
+        let .Some(s) = n.as_str() else { fail issue(400, "invalid_proof") }
+        if s.is_empty() || s.len() > 4096 { fail issue(400, "invalid_proof") }
+        s
+    } else { fail issue(400, "invalid_proof") }
+
+    let cut_raw = if root.get("cut") is .Some(n) {
+        n.encode()
+    } else { fail issue(400, "invalid_cut") }
+
+    let .Some(parts_node) = root.get("parts") else {
+        fail issue(400, "invalid_parts")
+    }
+    if !parts_node.is_array() || parts_node.len() > V2_MAX_CHECKPOINT_PARTS {
+        fail issue(400, "invalid_parts")
+    }
+
+    let expects: Vec<V2BlockExpect> = []
+    let unique_ids: Vec<str> = []
+
+    let parts_w = std.json.Writer.with_capacity(256)
+    parts_w.begin_array()
+    for i in 0..parts_node.len() {
+        let .Some(p) = parts_node.at(i) else { fail issue(400, "invalid_parts") }
+        if !p.is_object() { fail issue(400, "invalid_parts") }
+        let part_id = if p.get("partId") is .Some(n) {
+            let .Some(s) = n.as_str() else { fail issue(400, "invalid_parts") }
+            if !valid_id(s) { fail issue(400, "invalid_parts") }
+            s
+        } else { fail issue(400, "invalid_parts") }
+        let byte_len = if p.get("byteLength") is .Some(n) {
+            let .Some(v) = adm_as_nonneg_int(n) else { fail issue(400, "invalid_parts") }
+            v
+        } else { fail issue(400, "invalid_parts") }
+        let digest = if p.get("digest") is .Some(n) {
+            let .Some(s) = n.as_str() else { fail issue(400, "invalid_parts") }
+            if !valid_id(s) { fail issue(400, "invalid_parts") }
+            s
+        } else { fail issue(400, "invalid_parts") }
+
+        parts_w.begin_object()
+        parts_w.field_str("partId", part_id)
+        parts_w.field_u64("byteLength", byte_len)
+        parts_w.field_str("digest", digest)
+        parts_w.end_object()
+
+        expects.push(V2BlockExpect { id: part_id.clone(), expected_len: .Some(byte_len) })
+        if !v2_has_str(unique_ids, part_id) {
+            unique_ids.push(part_id)
+        }
+    }
+    parts_w.end_array()
+    let parts_json = parts_w.finish()
+
+    let req_block_ids: Vec<str> = []
+    if root.get("requiredBlocks") is .Some(rb_node) {
+        if !rb_node.is_array() || rb_node.len() > V2_MAX_CHECKPOINT_PARTS {
+            fail issue(400, "invalid_required_blocks")
+        }
+        for i in 0..rb_node.len() {
+            let .Some(el) = rb_node.at(i) else { fail issue(400, "invalid_required_blocks") }
+            let .Some(bid) = el.as_str() else { fail issue(400, "invalid_required_blocks") }
+            if !valid_id(bid) { fail issue(400, "invalid_required_blocks") }
+            req_block_ids.push(bid.clone())
+            if !v2_has_str(unique_ids, bid) {
+                expects.push(V2BlockExpect { id: bid.clone(), expected_len: .None })
+                unique_ids.push(bid)
+            }
+        }
+    }
+
+    let req_blocks_manifest_json = v2_encode_id_list(req_block_ids)
+    let all_required_json = v2_encode_id_list(unique_ids.clone())
+
+    let mw = std.json.Writer.with_capacity(512)
+    mw.begin_object()
+    mw.field_str("scope", scope)
+    mw.field_u64("formatEpoch", format_epoch)
+    mw.field_u64("policyEpoch", policy_epoch)
+    mw.field_str("checkpointId", cp_id)
+    mw.field_raw("cut", cut_raw) ?? fail issue(400, "invalid_cut")
+    mw.field_raw("parts", parts_json) ?? fail issue(500, "internal_error")
+    mw.field_raw("requiredBlocks", req_blocks_manifest_json) ?? fail issue(500, "internal_error")
+    mw.field_str("signer", signer)
+    mw.field_str("proof", proof)
+    mw.end_object()
+    let manifest_json = mw.finish()
+
+    let req_hash = sha("cp:${space}:${expected_rev}:${manifest_json}")
+
+    exec(db, "BEGIN IMMEDIATE", [])?
+    let committed = false
+    defer {
+        if !committed {
+            blk_rollback_quiet(db)
+        }
+    }
+
+    let .Some(sp) = blk_load_space(db, space)? else {
+        fail issue(404, "space_not_found")
+    }
+    if sp.status == "suspended" { fail issue(403, "space_suspended") }
+    if sp.mode == "peer" { fail issue(403, "mode_disallows_storage") }
+    if sp.mode != "hosted" { fail issue(403, "mode_disallows_checkpoints") }
+    let meta = v2_load_meta(db, space)?
+    if meta.remote_writes_frozen { fail issue(409, "writes_frozen") }
+    if policy_epoch != sp.policy_version { fail issue(409, "stale_policy_epoch") }
+
+    // Idempotency check on (space, request_id)
+    let idem_hit = rows(
+        db,
+        "SELECT request_hash,status_code,response_json FROM checkpoint_requests WHERE space=? AND request_id=?",
+        [space.clone(), eff_req_id.clone()],
+    )?
+    if !idem_hit.is_empty() {
+        if !equal(req_hash, idem_hit[0][0]) {
+            fail issue(409, "idempotency_conflict")
+        }
+        exec(db, "COMMIT", [])?
+        committed = true
+        return json(number(idem_hit[0][1]), idem_hit[0][2])
+    }
+
+    // Optimistic revision check
+    if expected_rev != meta.checkpoint_revision {
+        blk_rollback_quiet(db)
+        committed = true
+        return v2_checkpoint_conflict_reply(r.request_id, meta.checkpoint_revision, meta.latest_checkpoint_id)
+    }
+
+    // Unique checkpointId check
+    if !scalar(db, "SELECT 1 FROM space_checkpoints WHERE space=? AND checkpoint_id=?", [space.clone(), cp_id.clone()])?.is_empty() {
+        fail issue(409, "checkpoint_exists")
+    }
+
+    // Verify ALL referenced blocks exist in DB and on disk with matching byteLength
+    let ts = now()
+    let missing: Vec<str> = []
+    for i in 0..expects.len() {
+        let ex = expects[i]
+        let rows_b = rows(
+            db,
+            "SELECT size FROM blocks WHERE space=? AND id=? AND (expires_at IS NULL OR expires_at>CAST(? AS INTEGER))",
+            [space.clone(), ex.id.clone(), "$ts"],
+        )?
+        if rows_b.is_empty() {
+            if !v2_has_str(missing, ex.id) { missing.push(ex.id.clone()) }
+            continue
+        }
+        let db_size = number(rows_b[0][0])
+        if ex.expected_len is .Some(want_len) {
+            if db_size != want_len {
+                if !v2_has_str(missing, ex.id) { missing.push(ex.id.clone()) }
+                continue
+            }
+        }
+        let fpath = blob_file_path(c.dir, sp.internal_id, ex.id)?
+        let ok_disk = try {
+            let st = std.sys.Fs.lstat(fpath)?
+            st.kind == .File && st.len == db_size
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !ok_disk {
+            if !v2_has_str(missing, ex.id) { missing.push(ex.id.clone()) }
+        }
+    }
+    if !missing.is_empty() {
+        blk_rollback_quiet(db)
+        committed = true
+        return v2_missing_blocks_reply(r.request_id, missing)
+    }
+
+    let next_rev = meta.checkpoint_revision + 1
+    exec(
+        db,
+        "INSERT INTO space_checkpoints(space,checkpoint_id,revision,scope,format_epoch,policy_epoch,request_id,manifest_json,required_blocks_json,signer,published_by_grant,published_by_actor,created_at) VALUES(?,?,CAST(? AS INTEGER),?,CAST(? AS INTEGER),CAST(? AS INTEGER),?,?,?,?,?,?,CAST(? AS INTEGER))",
+        [
+            space.clone(),
+            cp_id.clone(),
+            "$next_rev",
+            scope.clone(),
+            "$format_epoch",
+            "$policy_epoch",
+            eff_req_id.clone(),
+            manifest_json.clone(),
+            all_required_json,
+            signer.clone(),
+            grant.grant_id.clone(),
+            grant.actor.clone(),
+            "$ts",
+        ],
+    )?
+    exec(
+        db,
+        "UPDATE space_v2_meta SET checkpoint_revision=CAST(? AS INTEGER),latest_checkpoint_id=? WHERE space=?",
+        ["$next_rev", cp_id.clone(), space.clone()],
+    )?
+
+    let rw = std.json.Writer.with_capacity(640)
+    rw.begin_object()
+    rw.field_str("checkpointId", cp_id)
+    rw.field_str("space", space)
+    rw.field_u64("revision", next_rev)
+    rw.field_str("scope", scope)
+    rw.field_u64("formatEpoch", format_epoch)
+    rw.field_u64("policyEpoch", policy_epoch)
+    rw.field_str("requestId", eff_req_id)
+    rw.field_bool("complete", true)
+    let empty_missing: Vec<str> = []
+    rw.field("missingBlocks", empty_missing)
+    rw.field_u64("requiredBlockCount", unique_ids.len())
+    rw.field_u64("createdAt", ts)
+    rw.field_raw("manifest", manifest_json) ?? fail issue(500, "internal_error")
+    rw.end_object()
+    let resp_json = rw.finish()
+
+    exec(
+        db,
+        "INSERT INTO checkpoint_requests(space,request_id,request_hash,status_code,response_json,created_at) VALUES(?,?,?,201,?,CAST(? AS INTEGER))",
+        [space.clone(), eff_req_id, req_hash, resp_json.clone(), "$ts"],
+    )?
+    exec(db, "COMMIT", [])?
+    committed = true
+    json(201, resp_json)
+}
+
+pub fn v2_handle_checkpoint_get(
+    c: Config,
+    db: u64,
+    r: Request,
+    space: str,
+    raw_cp_id: str,
+) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let (sp_auth, meta, grant) = v2_auth_grant(db, space, r.token, "read")?
+    if sp_auth.mode == "peer" {
+        fail issue(403, "mode_disallows_storage")
+    }
+    let _ = blk_sweep_space(c, db, space, true)?
+    let .Some(sp) = blk_load_space(db, space)? else {
+        fail issue(404, "space_not_found")
+    }
+    let cp_id = if raw_cp_id == "latest" {
+        if meta.latest_checkpoint_id.is_empty() {
+            fail issue(404, "checkpoint_not_found")
+        }
+        meta.latest_checkpoint_id.clone()
+    } else {
+        if !v2_valid_ident(raw_cp_id) { fail issue(404, "checkpoint_not_found") }
+        raw_cp_id.clone()
+    }
+    let data = rows(
+        db,
+        "SELECT checkpoint_id,revision,scope,format_epoch,policy_epoch,manifest_json,required_blocks_json,signer,published_by_actor,created_at FROM space_checkpoints WHERE space=? AND checkpoint_id=?",
+        [space.clone(), cp_id],
+    )?
+    if data.is_empty() {
+        fail issue(404, "checkpoint_not_found")
+    }
+    let row = data[0]
+    if !v2_scope_allowed(grant.scopes_json, row[2]) {
+        fail issue(403, "grant_scope_denied")
+    }
+    let (present, total, missing) = v2_verify_blocks_live(c, db, sp, row[6])?
+    let complete = sp.mode == "hosted" && missing.is_empty()
+
+    let w = std.json.Writer.with_capacity(640)
+    w.begin_object()
+    w.field_str("checkpointId", row[0])
+    w.field_str("space", space)
+    w.field_u64("revision", number(row[1]))
+    w.field_str("scope", row[2])
+    w.field_u64("formatEpoch", number(row[3]))
+    w.field_u64("policyEpoch", number(row[4]))
+    w.field_str("signer", row[7])
+    w.field_str("publishedByActor", row[8])
+    w.field_u64("createdAt", number(row[9]))
+    w.field_raw("manifest", row[5]) ?? fail issue(500, "invalid_metadata")
+    w.key("integrity")
+    w.begin_object()
+    w.field_bool("complete", complete)
+    w.field_u64("blocksPresent", present)
+    w.field_u64("blocksTotal", total)
+    w.field("missingBlocks", missing)
+    w.field_str("serverGuarantee", "ciphertext_blocks_present")
+    w.field_bool("clientVerificationRequired", true)
+    w.end_object()
+    w.end_object()
+    json(200, w.finish())
+}
+
+pub fn v2_handle_checkpoints_list(
+    c: Config,
+    db: u64,
+    r: Request,
+    space: str,
+) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let (sp_auth, meta, grant) = v2_auth_grant(db, space, r.token, "read")?
+    if sp_auth.mode == "peer" {
+        fail issue(403, "mode_disallows_storage")
+    }
+    let _ = blk_sweep_space(c, db, space, true)?
+    let .Some(sp) = blk_load_space(db, space)? else {
+        fail issue(404, "space_not_found")
+    }
+    let list = rows(
+        db,
+        "SELECT checkpoint_id,revision,scope,format_epoch,policy_epoch,required_blocks_json,signer,created_at FROM space_checkpoints WHERE space=? ORDER BY revision DESC",
+        [space.clone()],
+    )?
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("space", space)
+    w.field_u64("revision", meta.checkpoint_revision)
+    if meta.latest_checkpoint_id.is_empty() {
+        w.field_null("latestCheckpointId")
+    } else {
+        w.field_str("latestCheckpointId", meta.latest_checkpoint_id)
+    }
+    w.key("checkpoints")
+    w.begin_array()
+    for i in 0..list.len() {
+        let row = list[i]
+        if !v2_scope_allowed(grant.scopes_json, row[2]) {
+            continue
+        }
+        let (_, _, missing) = v2_verify_blocks_live(c, db, sp, row[5])?
+        let complete = sp.mode == "hosted" && missing.is_empty()
+        w.begin_object()
+        w.field_str("checkpointId", row[0])
+        w.field_u64("revision", number(row[1]))
+        w.field_str("scope", row[2])
+        w.field_u64("formatEpoch", number(row[3]))
+        w.field_u64("policyEpoch", number(row[4]))
+        w.field_str("signer", row[6])
+        w.field_u64("createdAt", number(row[7]))
+        w.field_bool("complete", complete)
+        w.field("missingBlocks", missing)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    json(200, w.finish())
+}

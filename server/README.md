@@ -23,6 +23,7 @@ FOLIO_ADMIN_PORT=8081 folio-server
 - `FOLIO_ADMIN_PORT` (optional): Dedicated port for Admin API (recommended in Docker/production so reverse proxies only expose `FOLIO_PORT`).
 - `FOLIO_ADMIN_HOST` (default `127.0.0.1`): Dedicated admin bind host.
 - `FOLIO_REQUIRE_EXISTING_IDENTITY` (`1` to enable): Refuse to start against an empty volume.
+- `FOLIO_CURSOR_TTL_MS` (optional, default `300000`, range `50..3600000`): Pagination cursor TTL in milliseconds for v2 block listings.
 
 Startup emits one JSON line on `stdout` (`event`, `url`, optional `adminUrl`, `adminEnabled`, `instanceFingerprint`) and never logs secrets.
 
@@ -45,8 +46,9 @@ Every response includes `x-request-id`, `x-content-type-options: nosniff`, and `
 ### Public / Health Endpoints
 
 - `GET /healthz` -> `200 { ok: true, status: "alive" }`
-- `GET /readyz` -> `200 { ok: true, ready: true, instanceFingerprint, protocolVersion, supportedProtocols, modes }` (never exposes space names, keys, or host paths)
+- `GET /readyz` -> `200 { ok: true, ready: true, instanceFingerprint, protocolVersion, supportedProtocols, replicationContract, modes }` (never exposes space names, keys, or host paths)
 - `GET /v1/info` -> `200 { instanceFingerprint, version, protocolVersion, supportedProtocols, modes }`
+- `GET /v2/info` -> `200 { instanceFingerprint, version, protocolVersion: 2, supportedProtocols: [1, 2], replicationContract: "folio.replication/1", modes, features }`
 
 ### Sync Endpoints (Space Bearer Auth)
 
@@ -135,10 +137,28 @@ folio-admin audit --url http://127.0.0.1:8081 --admin-token-file /run/secrets/fo
 folio-admin gc --url http://127.0.0.1:8081 --admin-token-file /run/secrets/folio-admin-token
 ```
 
+### v2 Replication & Hosted Endpoints (`folio.replication/1`)
+
+Spaces created via `POST /v2/spaces` or upgraded via `PATCH /v2/spaces/{space}` (`{ "v2Enabled": true }`) use independent per-device grants and permanently disable legacy `/v1/spaces/{space}/*` shared-token paths (`403 legacy_auth_disabled`) and v2->v1 downgrades (`409 v2_downgrade_forbidden`).
+
+- Admin endpoints:
+  - `POST /v2/spaces`, `GET /v2/spaces`, `GET /v2/spaces/{space}`, `PATCH /v2/spaces/{space}`, `DELETE /v2/spaces/{space}`, `POST /v2/spaces/{space}/purge`
+  - `POST /v2/spaces/{space}/grants`, `GET /v2/spaces/{space}/grants`, `DELETE /v2/spaces/{space}/grants/{grantId}`
+  - Mode downgrades (`hosted -> journal|peer`, `journal -> peer`) on v2 spaces require at least one verified entry in `recoverySources`, bump `policyEpoch` to freeze old-epoch uploads, and report `remoteWritesStopped`, `cleanup`, and `backup` expiration separately.
+- Sync endpoints (Device Grant Bearer Auth):
+  - `GET /v2/spaces/{space}/blocks?cursor=&limit=&scope=&kind=` — freezes upper bound `cut.seq` on first page, binds cursor to tenant/space/scope/grant/policyEpoch/cut, and rejects stale/expired/gapped cursors explicitly (`409`/`410`).
+  - `PUT /v2/spaces/{space}/blocks/{id}` — requires `x-folio-kind` and `x-folio-policy-epoch`, rejects `peer` / disallowed kinds / frozen writes / stale epoch before reading body; idempotent re-PUT does not double-count quota or extend journal TTL.
+  - `GET /v2/spaces/{space}/blocks/{id}` — supports HTTP `Range: bytes=...` (`206 Partial Content` / `416 Range Not Satisfiable`) with `accept-ranges: bytes`.
+  - `DELETE /v2/spaces/{space}/blocks/{id}` — protects blocks referenced by the active checkpoint unless `?force=true`.
+  - `POST /v2/spaces/{space}/checkpoints` — `hosted` only; validates grant, `requestId` idempotency, `policyEpoch`, `expectedRevision`, and on-disk persistence of all referenced blocks before atomic publish.
+  - `GET /v2/spaces/{space}/checkpoints/{id}` (and `latest`) — returns manifest and live ciphertext completeness (`integrity.complete`, `missingBlocks`).
+  - `GET /v2/spaces/{space}/status` — returns mode, `policyEpoch`, capacity, `latestCheckpoint`, `lastCompleteCheckpoint`, `independentlyRecoverable`, `journalRange`, `eviction`, and `transition` state.
+
 ## Verification
 
-Run the server test suite:
+Run the server test suites:
 
 ```bash
 python3 scripts/test_server.py
+python3 scripts/test_server_v2.py
 ```

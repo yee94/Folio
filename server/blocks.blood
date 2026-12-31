@@ -4,27 +4,29 @@ priv const BLK_DUMMY_HASH: str = "0000000000000000000000000000000000000000000000
 priv const BLK_MAX_SAFE_INT: u64 = 9007199254740991
 priv const BLK_MAX_SQLITE_INT: u64 = 9223372036854775807
 
-priv struct BlkSpace {
-    space: str
-    internal_id: str
-    token_hash: str
-    mode: str
-    max_bytes: u64
-    max_batch_bytes: u64
-    retention_ms: Option<u64>
-    policy_version: u64
-    status: str
-    used_bytes: u64
-    block_count: u64
-    evicted_through_seq: u64
+pub struct BlkSpace {
+    pub space: str
+    pub internal_id: str
+    pub tenant: str
+    pub token_hash: str
+    pub mode: str
+    pub max_bytes: u64
+    pub max_batch_bytes: u64
+    pub retention_ms: Option<u64>
+    pub policy_version: u64
+    pub status: str
+    pub used_bytes: u64
+    pub block_count: u64
+    pub evicted_through_seq: u64
 }
 
-priv struct BlkExisting {
-    id: str
-    kind: str
-    size: u64
-    created_at: u64
-    expires_at: Option<u64>
+pub struct BlkExisting {
+    pub seq: u64
+    pub id: str
+    pub kind: str
+    pub size: u64
+    pub created_at: u64
+    pub expires_at: Option<u64>
 }
 
 priv enum BlkRoute {
@@ -33,11 +35,11 @@ priv enum BlkRoute {
     Block { id: str }
 }
 
-priv fn blk_valid_kind(kind: str) -> bool {
+pub fn blk_valid_kind(kind: str) -> bool {
     kind == "journal" || kind == "snapshot" || kind == "blob"
 }
 
-priv fn blk_mode_allows_kind(mode: str, kind: str) -> bool {
+pub fn blk_mode_allows_kind(mode: str, kind: str) -> bool {
     if mode == "hosted" {
         blk_valid_kind(kind)
     } else if mode == "journal" {
@@ -70,7 +72,7 @@ priv fn blk_parse_route(path: str, space: str) -> BlkRoute fails { Err } {
     fail issue(404, "not_found")
 }
 
-priv fn blk_parse_policy(raw: str) -> Option<u64> fails { Err } {
+pub fn blk_parse_policy(raw: str) -> Option<u64> fails { Err } {
     if raw.is_empty() {
         return .None
     }
@@ -114,14 +116,14 @@ priv fn blk_parse_filter(query: str) -> str fails { Err } {
     filter
 }
 
-priv fn blk_rollback_quiet(db: u64) needs { folio_sql.Sqlite } {
+pub fn blk_rollback_quiet(db: u64) needs { folio_sql.Sqlite } {
     let _ = folio_sql.Sqlite.exec(db, "ROLLBACK")
 }
 
-priv fn blk_load_space(db: u64, space: str) -> Option<BlkSpace> needs { folio_sql.Sqlite } fails { Err } {
+pub fn blk_load_space(db: u64, space: str) -> Option<BlkSpace> needs { folio_sql.Sqlite } fails { Err } {
     let data = rows(
         db,
-        "SELECT space,internal_id,token_hash,mode,max_bytes,max_batch_bytes,retention_ms,policy_version,status,used_bytes,block_count,evicted_through_seq FROM spaces WHERE space=?",
+        "SELECT space,internal_id,tenant,token_hash,mode,max_bytes,max_batch_bytes,retention_ms,policy_version,status,used_bytes,block_count,evicted_through_seq FROM spaces WHERE space=?",
         [space.clone()],
     )?
     if data.is_empty() {
@@ -131,20 +133,21 @@ priv fn blk_load_space(db: u64, space: str) -> Option<BlkSpace> needs { folio_sq
     if !blob_valid_internal(a[1]) {
         fail issue(500, "invalid_metadata")
     }
-    let retention: Option<u64> = if a[6].is_empty() { .None } else { .Some(number(a[6])) }
+    let retention: Option<u64> = if a[7].is_empty() { .None } else { .Some(number(a[7])) }
     .Some(BlkSpace {
         space: a[0].clone(),
         internal_id: a[1].clone(),
-        token_hash: a[2].clone(),
-        mode: a[3].clone(),
-        max_bytes: number(a[4]),
-        max_batch_bytes: number(a[5]),
+        tenant: a[2].clone(),
+        token_hash: a[3].clone(),
+        mode: a[4].clone(),
+        max_bytes: number(a[5]),
+        max_batch_bytes: number(a[6]),
         retention_ms: retention,
-        policy_version: number(a[7]),
-        status: a[8].clone(),
-        used_bytes: number(a[9]),
-        block_count: number(a[10]),
-        evicted_through_seq: number(a[11]),
+        policy_version: number(a[8]),
+        status: a[9].clone(),
+        used_bytes: number(a[10]),
+        block_count: number(a[11]),
+        evicted_through_seq: number(a[12]),
     })
 }
 
@@ -161,6 +164,9 @@ priv fn blk_auth_space(db: u64, space: str, token: str) -> BlkSpace needs { foli
         let _ = equal(token_hash, BLK_DUMMY_HASH)
         fail issue(401, "unauthorized")
     }
+    if v2_is_enabled(db, space)? {
+        v2_check_v1_disabled(db, sp, token_hash)?
+    }
     let ok = valid_id(sp.token_hash) && equal(token_hash, sp.token_hash)
     if !ok {
         fail issue(401, "unauthorized")
@@ -171,27 +177,28 @@ priv fn blk_auth_space(db: u64, space: str, token: str) -> BlkSpace needs { foli
     sp
 }
 
-priv fn blk_load_block(db: u64, space: str, block_id: str) -> Option<BlkExisting> needs { folio_sql.Sqlite } fails { Err } {
+pub fn blk_load_block(db: u64, space: str, block_id: str) -> Option<BlkExisting> needs { folio_sql.Sqlite } fails { Err } {
     let data = rows(
         db,
-        "SELECT id,kind,size,created_at,expires_at FROM blocks WHERE space=? AND id=?",
+        "SELECT seq,id,kind,size,created_at,expires_at FROM blocks WHERE space=? AND id=?",
         [space.clone(), block_id.clone()],
     )?
     if data.is_empty() {
         return .None
     }
     let a = data[0]
-    let exp: Option<u64> = if a[4].is_empty() { .None } else { .Some(number(a[4])) }
+    let exp: Option<u64> = if a[5].is_empty() { .None } else { .Some(number(a[5])) }
     .Some(BlkExisting {
-        id: a[0].clone(),
-        kind: a[1].clone(),
-        size: number(a[2]),
-        created_at: number(a[3]),
+        seq: number(a[0]),
+        id: a[1].clone(),
+        kind: a[2].clone(),
+        size: number(a[3]),
+        created_at: number(a[4]),
         expires_at: exp,
     })
 }
 
-priv fn blk_recompute_stats_tx(db: u64, space: str) needs { folio_sql.Sqlite } fails { Err } {
+pub fn blk_recompute_stats_tx(db: u64, space: str) needs { folio_sql.Sqlite } fails { Err } {
     exec(
         db,
         "UPDATE spaces SET (used_bytes,block_count)=(SELECT COALESCE(SUM(size),0),COUNT(*) FROM blocks WHERE space=?) WHERE space=?",
@@ -199,7 +206,7 @@ priv fn blk_recompute_stats_tx(db: u64, space: str) needs { folio_sql.Sqlite } f
     )?
 }
 
-priv fn blk_prune_expired_tx(c: Config, db: u64, sp: BlkSpace, ts: u64, mut files: Vec<str>) -> (u64, u64) needs { folio_sql.Sqlite } fails { Err } {
+pub fn blk_prune_expired_tx(c: Config, db: u64, sp: BlkSpace, ts: u64, mut files: Vec<str>) -> (u64, u64) needs { folio_sql.Sqlite } fails { Err } {
     let expired = rows(
         db,
         "SELECT seq,id,size FROM blocks WHERE space=? AND expires_at IS NOT NULL AND expires_at<=CAST(? AS INTEGER) ORDER BY seq ASC",
@@ -233,7 +240,7 @@ priv fn blk_prune_expired_tx(c: Config, db: u64, sp: BlkSpace, ts: u64, mut file
     (count, evicted_bytes)
 }
 
-priv fn blk_sweep_space(c: Config, db: u64, space: str, require_exists: bool) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+pub fn blk_sweep_space(c: Config, db: u64, space: str, require_exists: bool) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
     let files: Vec<str> = []
     exec(db, "BEGIN IMMEDIATE", [])?
     let committed = false
@@ -259,7 +266,7 @@ priv fn blk_sweep_space(c: Config, db: u64, space: str, require_exists: bool) ->
     res
 }
 
-priv fn blk_put_reply(
+pub fn blk_put_reply(
     status: u64,
     id: str,
     kind: str,
@@ -270,8 +277,10 @@ priv fn blk_put_reply(
     expires_at: Option<u64>,
     policy_version: u64,
     evicted_blocks: u64,
+    seq: Option<u64>,
+    is_v2: bool,
 ) -> Reply {
-    let w = std.json.Writer.with_capacity(256)
+    let w = std.json.Writer.with_capacity(288)
     w.begin_object()
     w.field_str("id", id)
     w.field_str("kind", kind)
@@ -285,18 +294,26 @@ priv fn blk_put_reply(
         w.field_null("expiresAt")
     }
     w.field_u64("policyVersion", policy_version)
+    if is_v2 {
+        w.field_u64("policyEpoch", policy_version)
+        if seq is .Some(s) {
+            w.field_u64("seq", s)
+        }
+    }
     w.field_u64("evictedBlocks", evicted_blocks)
     w.end_object()
     json(status, w.finish())
 }
 
-priv fn blk_commit_existing_fast(
+pub fn blk_commit_existing_fast(
     c: Config,
     db: u64,
     space: str,
     block_id: str,
     kind: str,
     expected_policy: Option<u64>,
+    stale_code: str,
+    is_v2: bool,
 ) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
     let files: Vec<str> = []
     exec(db, "BEGIN IMMEDIATE", [])?
@@ -313,9 +330,15 @@ priv fn blk_commit_existing_fast(
     if tx_sp.status == "suspended" {
         fail issue(403, "space_suspended")
     }
+    if is_v2 {
+        let meta = v2_load_meta(db, space)?
+        if meta.remote_writes_frozen {
+            fail issue(409, "writes_frozen")
+        }
+    }
     if expected_policy is .Some(pv) {
         if pv != tx_sp.policy_version {
-            fail issue(409, "stale_policy_version")
+            fail issue(409, stale_code)
         }
     }
     if !blk_mode_allows_kind(tx_sp.mode, kind) {
@@ -352,6 +375,8 @@ priv fn blk_commit_existing_fast(
         ex.expires_at,
         fresh.policy_version,
         evicted_now,
+        .Some(ex.seq),
+        is_v2,
     ))
 }
 
@@ -477,18 +502,26 @@ priv fn blk_handle_delete(c: Config, db: u64, r: Request, space: str, block_id: 
     json(200, w.finish())
 }
 
-priv fn blk_handle_put(c: Config, db: u64, r: Request, space: str, block_id: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
-    let sp = blk_auth_space(db, space, r.token)?
+pub fn blk_put_core(
+    c: Config,
+    db: u64,
+    r: Request,
+    space: str,
+    sp: BlkSpace,
+    block_id: str,
+    expected_policy: Option<u64>,
+    stale_code: str,
+    is_v2: bool,
+) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
     if !valid_id(block_id) {
         fail issue(400, "invalid_block_id")
     }
     if !blk_valid_kind(r.kind) {
         fail issue(400, "invalid_kind")
     }
-    let expected_policy = blk_parse_policy(r.policy)?
     if expected_policy is .Some(pv) {
         if pv != sp.policy_version {
-            fail issue(409, "stale_policy_version")
+            fail issue(409, stale_code)
         }
     }
     if !blk_mode_allows_kind(sp.mode, r.kind) {
@@ -517,7 +550,7 @@ priv fn blk_handle_put(c: Config, db: u64, r: Request, space: str, block_id: str
         if live_existing[0][1] != r.kind {
             fail issue(409, "kind_conflict")
         }
-        if blk_commit_existing_fast(c, db, space, block_id, r.kind, expected_policy)? is .Some(reply) {
+        if blk_commit_existing_fast(c, db, space, block_id, r.kind, expected_policy, stale_code, is_v2)? is .Some(reply) {
             return reply
         }
     }
@@ -562,9 +595,15 @@ priv fn blk_handle_put(c: Config, db: u64, r: Request, space: str, block_id: str
     if tx_sp.status == "suspended" {
         fail issue(403, "space_suspended")
     }
+    if is_v2 {
+        let meta = v2_load_meta(db, space)?
+        if meta.remote_writes_frozen {
+            fail issue(409, "writes_frozen")
+        }
+    }
     if expected_policy is .Some(pv) {
         if pv != tx_sp.policy_version {
-            fail issue(409, "stale_policy_version")
+            fail issue(409, stale_code)
         }
     }
     if !blk_mode_allows_kind(tx_sp.mode, r.kind) {
@@ -599,6 +638,8 @@ priv fn blk_handle_put(c: Config, db: u64, r: Request, space: str, block_id: str
             ex.expires_at,
             fresh.policy_version,
             evicted_count_now,
+            .Some(ex.seq),
+            is_v2,
         )
     }
 
@@ -684,6 +725,7 @@ priv fn blk_handle_put(c: Config, db: u64, r: Request, space: str, block_id: str
         "INSERT INTO blocks(space,id,kind,size,created_at,expires_at) VALUES(?,?,?,CAST(? AS INTEGER),CAST(? AS INTEGER),CAST(NULLIF(?,'') AS INTEGER))",
         [space.clone(), block_id.clone(), r.kind.clone(), "$size", "$ts", expires_arg],
     )?
+    let inserted_seq = number(scalar(db, "SELECT seq FROM blocks WHERE space=? AND id=?", [space.clone(), block_id.clone()])?)
     blk_recompute_stats_tx(db, space)?
     exec(db, "UPDATE spaces SET updated_at=CAST(? AS INTEGER) WHERE space=?", ["$ts", space.clone()])?
     exec(db, "COMMIT", [])?
@@ -701,7 +743,15 @@ priv fn blk_handle_put(c: Config, db: u64, r: Request, space: str, block_id: str
         expires_at,
         fresh.policy_version,
         evicted_count_now,
+        .Some(inserted_seq),
+        is_v2,
     )
+}
+
+priv fn blk_handle_put(c: Config, db: u64, r: Request, space: str, block_id: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
+    let sp = blk_auth_space(db, space, r.token)?
+    let expected_policy = blk_parse_policy(r.policy)?
+    blk_put_core(c, db, r, space, sp, block_id, expected_policy, "stale_policy_version", false)?
 }
 
 pub fn sync_limit(c: Config, db: u64, r: Request, space: str) -> u64 needs { std.sys.Clock, folio_sql.Sqlite } fails { Err } {
@@ -867,6 +917,11 @@ pub fn purge(c: Config, db: u64, space: str, filter: str) -> (u64, u64) needs { 
             purged_bytes += sz
         }
     }
+    if filter == "all" || (filter == "disallowed" && sp.mode != "hosted") {
+        exec(db, "DELETE FROM space_checkpoints WHERE space=?", [space.clone()])?
+        exec(db, "DELETE FROM checkpoint_requests WHERE space=?", [space.clone()])?
+        exec(db, "UPDATE space_v2_meta SET latest_checkpoint_id=NULL WHERE space=?", [space.clone()])?
+    }
     blk_recompute_stats_tx(db, space)?
     let ts = now()
     exec(
@@ -890,6 +945,7 @@ pub fn sweep(c: Config, db: u64) needs { std.sys.Fs, std.sys.Clock, folio_sql.Sq
         }
     }
     let ts = now()
+    exec(db, "DELETE FROM list_cursors WHERE expires_at<=CAST(? AS INTEGER)", ["$ts"])?
     let expired_spaces = rows(
         db,
         "SELECT DISTINCT space FROM blocks WHERE expires_at IS NOT NULL AND expires_at<=CAST(? AS INTEGER)",

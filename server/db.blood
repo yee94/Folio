@@ -1,6 +1,6 @@
 namespace fsrv
 
-pub const VERSION: str = "0.1.0-rc.8"
+pub const VERSION: str = "0.1.0"
 
 pub fn number(s: str) -> u64 { std.text.parse_u64(s) ?? 0 }
 pub fn now() -> u64 needs { std.sys.Clock } {

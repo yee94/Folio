@@ -1,6 +1,6 @@
 # Folio Cross-Language Bindings & Packaging (`bindings/`)
 
-All five host platforms (macOS, Linux, Windows, iOS, Android) embed the same Blood `folio_core` library through the versioned C ABI declared in [`core/folio.h`](../core/folio.h) (ABI v1.0). No sidecar process, local RPC server, or duplicate merge engine is used.
+All five host platforms (macOS, Linux, Windows, iOS, Android) embed the same Blood `folio_core` library through the versioned C ABI declared in [`core/folio.h`](../core/folio.h) (ABI v1.1, backward compatible with v1.0). No sidecar process, local RPC server, or duplicate merge engine is used. Hosts negotiate optional capability bits (`FOLIO_CAP_DELTA_TX`, `FOLIO_CAP_CHECKPOINT_STREAM`, `FOLIO_CAP_REPLICATION`) before resolving v1.1 symbols and return `FOLIO_ERR_UNSUPPORTED` when absent.
 
 ## Directory Layout
 

@@ -1,0 +1,573 @@
+namespace folio
+
+pub struct OpId {
+    pub actor: str
+    pub seq: u64
+}
+
+pub struct MissingDep {
+    pub actor: str
+    pub from: u64
+    pub through: u64
+}
+
+pub struct PendingDelta {
+    pub tx_id: str
+    pub batch_id: str
+    pub base_vector: std.SecureMap<str, u64>
+    pub next_vector: std.SecureMap<str, u64>
+    pub overlay_heads: std.SecureMap<str, Vec<Op>>
+    pub new_op_digests: Vec<(str, str)>
+    pub accepted: Vec<OpId>
+    pub duplicates: Vec<OpId>
+}
+
+pub struct DeltaError {
+    pub code: i32
+    pub kind: str
+    pub msg: str
+    pub missing: Vec<MissingDep>
+    pub current_vector: Option<std.SecureMap<str, u64>>
+    pub pruned_actor: str
+    pub pruned_seq: u64
+    pub pruned_through: u64
+}
+
+priv fn simple_delta_err(code: i32, kind: str, msg: str) -> DeltaError {
+    DeltaError {
+        code: code
+        kind: kind.clone()
+        msg: msg.clone()
+        missing: []
+        current_vector: .None
+        pruned_actor: ""
+        pruned_seq: 0
+        pruned_through: 0
+    }
+}
+
+priv fn err_kind_for_code(code: i32) -> str {
+    if code == FOLIO_ERR_MALFORMED_JSON { "malformed_json" }
+    else if code == FOLIO_ERR_SCOPE_MISMATCH { "scope_mismatch" }
+    else if code == FOLIO_ERR_MISSING_DEPS { "missing_deps" }
+    else if code == FOLIO_ERR_CONFLICT_DUP { "conflicting_duplicate" }
+    else if code == FOLIO_ERR_STALE_BASE { "stale_base" }
+    else if code == FOLIO_ERR_PRUNED_HISTORY { "pruned_history" }
+    else if code == FOLIO_ERR_INVALID_STATE { "invalid_state" }
+    else { "error" }
+}
+
+pub fn op_digest(op: Op) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    write_op(mut w, op)
+    let raw = w.finish_bytes()
+    std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+}
+
+pub fn build_head_indices(
+    st: State,
+    sip_key: std.crypto.SipKey,
+) -> (std.SecureMap<str, str>, std.SecureMap<str, str>, u64) {
+    let head_op_ids = std.SecureMap.with_key<str, str>(sip_key)
+    let op_digests = std.SecureMap.with_key<str, str>(sip_key)
+    let conflicts: u64 = 0
+    let keys = st.heads.keys_view()
+    let vals = st.heads.values_view()
+    for i in 0..keys.len() {
+        let tips = vals[i]
+        if tips.len() > 1 {
+            conflicts += 1
+        }
+        for j in 0..tips.len() {
+            let id_k = op_id_key(tips[j].actor, tips[j].seq)
+            head_op_ids.insert(id_k.clone(), keys[i].clone())
+            op_digests.insert(move id_k, op_digest(tips[j]))
+        }
+    }
+    (move head_op_ids, move op_digests, conflicts)
+}
+
+pub struct DeltaRequest {
+    pub batch_id: str
+    pub expected_vector: Option<std.SecureMap<str, u64>>
+    pub ops: Vec<Op>
+}
+
+pub fn parse_delta_request(
+    bytes: [u8],
+    sip_key: std.crypto.SipKey,
+) -> DeltaRequest fails { DeltaError } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch {
+        std.json.Bad { .. } => fail simple_delta_err(FOLIO_ERR_MALFORMED_JSON, "malformed_json", "malformed JSON delta request")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail simple_delta_err(FOLIO_ERR_MALFORMED_JSON, "malformed_json", "delta request must be a JSON object")
+    }
+    let batch_id: str = if root.get("batchId") is .Some(bn) {
+        if bn.as_str() is .Some(s) {
+            s
+        } else {
+            fail simple_delta_err(FOLIO_ERR_MALFORMED_JSON, "malformed_json", "batchId must be a string")
+        }
+    } else {
+        ""
+    }
+    let expected_vector: Option<std.SecureMap<str, u64>> = if root.get("expectedVector") is .Some(ev) {
+        if ev.is_null() {
+            .None
+        } else {
+            let parsed = parse_counter_map(ev, sip_key, "expectedVector") catch {
+                ReduceError { code, msg } => fail simple_delta_err(code, err_kind_for_code(code), msg)
+            }
+            .Some(move parsed)
+        }
+    } else {
+        .None
+    }
+    let .Some(ops_node) = root.get("ops") else {
+        fail simple_delta_err(FOLIO_ERR_MALFORMED_JSON, "malformed_json", "missing required field 'ops'")
+    }
+    let ops = parse_op_array(ops_node, sip_key, "ops") catch {
+        ReduceError { code, msg } => fail simple_delta_err(code, err_kind_for_code(code), msg)
+    }
+    DeltaRequest {
+        batch_id: move batch_id
+        expected_vector: move expected_vector
+        ops: move ops
+    }
+}
+
+pub struct RestoreDeltaRequest {
+    pub scope: str
+    pub format_epoch: u64
+    pub state: Option<State>
+    pub pruned_floor: std.SecureMap<str, u64>
+    pub tail: Vec<Op>
+}
+
+pub fn parse_restore_delta_request(
+    bytes: [u8],
+    sip_key: std.crypto.SipKey,
+) -> RestoreDeltaRequest fails { ReduceError } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch {
+        std.json.Bad { .. } => fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "malformed JSON restore request" }
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "restore request must be a JSON object" }
+    }
+    let scope = parse_req_str(root, "scope", "restore")?
+    if scope.is_empty() {
+        fail ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "restore scope must be nonempty" }
+    }
+    let format_epoch: u64 = if root.get("formatEpoch") is .Some(fe) {
+        parse_u64_counter(fe, "formatEpoch")?
+    } else {
+        1
+    }
+    let state: Option<State> = if root.get("state") is .Some(sn) {
+        if sn.is_null() {
+            .None
+        } else {
+            let st = parse_state_node(sn, sip_key)?
+            if st.scope != scope {
+                fail ReduceError { code: FOLIO_ERR_SCOPE_MISMATCH, msg: "restore state scope mismatch" }
+            }
+            .Some(move st)
+        }
+    } else {
+        .None
+    }
+    let pruned_floor: std.SecureMap<str, u64> = if root.get("prunedFloor") is .Some(pf) {
+        if pf.is_null() {
+            std.SecureMap.with_key<str, u64>(sip_key)
+        } else {
+            parse_counter_map(pf, sip_key, "prunedFloor")?
+        }
+    } else {
+        std.SecureMap.with_key<str, u64>(sip_key)
+    }
+    let tail: Vec<Op> = if root.get("tail") is .Some(tn) {
+        if tn.is_null() {
+            []
+        } else {
+            parse_op_array(tn, sip_key, "tail")?
+        }
+    } else {
+        []
+    }
+    RestoreDeltaRequest {
+        scope: move scope
+        format_epoch: format_epoch
+        state: move state
+        pruned_floor: move pruned_floor
+        tail: move tail
+    }
+}
+
+priv fn push_missing(mut missing: Vec<MissingDep>, actor: str, from: u64, through: u64) {
+    for i in 0..missing.len() {
+        if missing[i].actor == actor {
+            if from < missing[i].from {
+                missing[i].from = from
+            }
+            if through > missing[i].through {
+                missing[i].through = through
+            }
+            return
+        }
+    }
+    missing.push(MissingDep { actor: actor.clone(), from: from, through: through })
+}
+
+/// Stages an incremental delta batch against committed state WITHOUT cloning
+/// committed.heads or iterating untouched keys (O(|batch| + |changed keys|)).
+pub fn stage_delta(
+    committed: State,
+    head_op_ids: std.SecureMap<str, str>,
+    op_digests: std.SecureMap<str, str>,
+    pruned_floor: std.SecureMap<str, u64>,
+    move req: DeltaRequest,
+    tx_seq: u64,
+    sip_key: std.crypto.SipKey,
+) -> PendingDelta fails { DeltaError } {
+    if req.expected_vector is .Some(exp) {
+        if !deps_equivalent(exp, committed.vector) {
+            fail DeltaError {
+                code: FOLIO_ERR_STALE_BASE
+                kind: "stale_base"
+                msg: "expectedVector does not match current committed vector"
+                missing: []
+                current_vector: .Some(committed.vector.clone())
+                pruned_actor: ""
+                pruned_seq: 0
+                pruned_through: 0
+            }
+        }
+    }
+
+    let base_vector = committed.vector.clone()
+    let work_vector = committed.vector.clone()
+    let overlay_heads: std.SecureMap<str, Vec<Op>> = std.SecureMap.with_key<str, Vec<Op>>(sip_key)
+    let batch_digests: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(sip_key)
+    let new_op_digests: Vec<(str, str)> = []
+    let accepted: Vec<OpId> = []
+    let duplicates: Vec<OpId> = []
+
+    for raw_op in move req.ops {
+        let op = validate_and_normalize_op(move raw_op, committed.scope, sip_key) catch {
+            ReduceError { code, msg } => fail simple_delta_err(code, err_kind_for_code(code), msg)
+        }
+
+        // Check causal deps and actor sequence continuity
+        let missing: Vec<MissingDep> = []
+        let d_keys = op.deps.keys_view()
+        let d_vals = op.deps.values_view()
+        for i in 0..d_keys.len() {
+            let have = map_u64_get(work_vector, d_keys[i])
+            if d_vals[i] > have {
+                push_missing(mut missing, d_keys[i], have + 1, d_vals[i])
+            }
+        }
+        let cur = map_u64_get(work_vector, op.actor)
+        if op.seq > cur + 1 {
+            push_missing(mut missing, op.actor, cur + 1, op.seq - 1)
+        }
+        if !missing.is_empty() {
+            missing.sort_by { a, b => std.text.cmp(a.actor, b.actor) }
+            fail DeltaError {
+                code: FOLIO_ERR_MISSING_DEPS
+                kind: "missing_deps"
+                msg: "missing causal dependencies for actor '${op.actor}' seq ${op.seq}"
+                missing: move missing
+                current_vector: .None
+                pruned_actor: ""
+                pruned_seq: 0
+                pruned_through: 0
+            }
+        }
+
+        let id_k = op_id_key(op.actor, op.seq)
+
+        if op.seq <= cur {
+            // Duplicate delivery path (O(1) hash lookups, never scans committed.heads!)
+            let verified_live = false
+
+            // 1. Check overlay or committed head on op.key
+            if overlay_heads.get_view_str(op.key) is .Some(tips) {
+                for i in 0..tips.len() {
+                    if tips[i].actor == op.actor && tips[i].seq == op.seq {
+                        if !ops_equivalent(tips[i], op) {
+                            fail simple_delta_err(
+                                FOLIO_ERR_CONFLICT_DUP,
+                                "conflicting_duplicate",
+                                "conflicting duplicate op for actor '${op.actor}' seq ${op.seq}",
+                            )
+                        }
+                        verified_live = true
+                        break
+                    }
+                }
+            } else if committed.heads.get_view_str(op.key) is .Some(tips) {
+                for i in 0..tips.len() {
+                    if tips[i].actor == op.actor && tips[i].seq == op.seq {
+                        if !ops_equivalent(tips[i], op) {
+                            fail simple_delta_err(
+                                FOLIO_ERR_CONFLICT_DUP,
+                                "conflicting_duplicate",
+                                "conflicting duplicate op for actor '${op.actor}' seq ${op.seq}",
+                            )
+                        }
+                        verified_live = true
+                        break
+                    }
+                }
+            }
+
+            if !verified_live {
+                // 2. O(1) cross-key check via incremental head_op_ids
+                if head_op_ids.get_view_str(id_k) is .Some(existing_key) {
+                    if existing_key != op.key {
+                        fail simple_delta_err(
+                            FOLIO_ERR_CONFLICT_DUP,
+                            "conflicting_duplicate",
+                            "conflicting duplicate op on different key for actor '${op.actor}' seq ${op.seq}",
+                        )
+                    }
+                }
+
+                // 3. Check verified digests (this batch first, then committed op_digests)
+                let cand_digest = op_digest(op)
+                if batch_digests.get_view_str(id_k) is .Some(prev_d) {
+                    if prev_d != cand_digest {
+                        fail simple_delta_err(
+                            FOLIO_ERR_CONFLICT_DUP,
+                            "conflicting_duplicate",
+                            "conflicting duplicate op in batch for actor '${op.actor}' seq ${op.seq}",
+                        )
+                    }
+                } else if op_digests.get_view_str(id_k) is .Some(prev_d) {
+                    if prev_d != cand_digest {
+                        fail simple_delta_err(
+                            FOLIO_ERR_CONFLICT_DUP,
+                            "conflicting_duplicate",
+                            "conflicting duplicate op against historical record for actor '${op.actor}' seq ${op.seq}",
+                        )
+                    }
+                } else {
+                    // 4. Not in live heads or verifiable digests: if <= pruned_floor, reject as pruned_history!
+                    let floor = map_u64_get(pruned_floor, op.actor)
+                    if op.seq <= floor {
+                        fail DeltaError {
+                            code: FOLIO_ERR_PRUNED_HISTORY
+                            kind: "pruned_history"
+                            msg: "op for actor '${op.actor}' seq ${op.seq} falls within pruned history (<= $floor) and cannot be re-verified"
+                            missing: []
+                            current_vector: .None
+                            pruned_actor: op.actor.clone()
+                            pruned_seq: op.seq
+                            pruned_through: floor
+                        }
+                    }
+                }
+            }
+
+            duplicates.push(OpId { actor: op.actor.clone(), seq: op.seq })
+            continue
+        }
+
+        // Advance work vector
+        work_vector.insert(op.actor.clone(), op.seq)
+
+        // Update ONLY overlay_heads for op.key (reading from overlay first, then committed)
+        let next_tips: Vec<Op> = []
+        if overlay_heads.get_view_str(op.key) is .Some(existing) {
+            for i in 0..existing.len() {
+                let tip = existing[i]
+                let obs = map_u64_get(op.deps, tip.actor)
+                if tip.seq > obs {
+                    next_tips.push(tip.clone())
+                }
+            }
+        } else if committed.heads.get_view_str(op.key) is .Some(existing) {
+            for i in 0..existing.len() {
+                let tip = existing[i]
+                let obs = map_u64_get(op.deps, tip.actor)
+                if tip.seq > obs {
+                    next_tips.push(tip.clone())
+                }
+            }
+        }
+
+        let op_key = op.key.clone()
+        let dig = op_digest(op)
+        batch_digests.insert(id_k.clone(), dig.clone())
+        new_op_digests.push((move id_k, move dig))
+        accepted.push(OpId { actor: op.actor.clone(), seq: op.seq })
+
+        next_tips.push(move op)
+        next_tips.sort_by { a, b => compare_ops(a, b) }
+        overlay_heads.insert(move op_key, move next_tips)
+    }
+
+    PendingDelta {
+        tx_id: "tx-$tx_seq"
+        batch_id: move req.batch_id
+        base_vector: move base_vector
+        next_vector: move work_vector
+        overlay_heads: move overlay_heads
+        new_op_digests: move new_op_digests
+        accepted: move accepted
+        duplicates: move duplicates
+    }
+}
+
+/// Applies a committed PendingDelta in-place in O(|changed keys|).
+pub fn apply_pending_delta(
+    mut committed: State,
+    mut head_op_ids: std.SecureMap<str, str>,
+    mut op_digests: std.SecureMap<str, str>,
+    mut conflict_keys: u64,
+    move delta: PendingDelta,
+) {
+    let keys = delta.overlay_heads.keys_view()
+    let vals = delta.overlay_heads.values_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let new_tips = vals[i]
+        let was_conflict = false
+        if committed.heads.get_view_str(k) is .Some(old_tips) {
+            if old_tips.len() > 1 {
+                was_conflict = true
+            }
+            for j in 0..old_tips.len() {
+                let _ = head_op_ids.remove(op_id_key(old_tips[j].actor, old_tips[j].seq))
+            }
+        }
+        let is_conflict = new_tips.len() > 1
+        if was_conflict && !is_conflict {
+            if conflict_keys > 0 {
+                conflict_keys -= 1
+            }
+        } else if !was_conflict && is_conflict {
+            conflict_keys += 1
+        }
+        for j in 0..new_tips.len() {
+            head_op_ids.insert(op_id_key(new_tips[j].actor, new_tips[j].seq), k.clone())
+        }
+        committed.heads.insert(k.clone(), new_tips.clone())
+    }
+    committed.vector = move delta.next_vector
+    for pair in move delta.new_op_digests {
+        op_digests.insert(move pair.0, move pair.1)
+    }
+}
+
+pub fn encode_delta_candidate(scope: str, delta: PendingDelta) -> std.bytes.Bytes {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("txId", delta.tx_id)
+    w.field_str("batchId", delta.batch_id)
+    w.field_str("scope", scope)
+    w.key("baseVector")
+    write_counter_map(mut w, delta.base_vector)
+    w.key("nextVector")
+    write_counter_map(mut w, delta.next_vector)
+    w.key("changed")
+    w.begin_array()
+    let keys = delta.overlay_heads.keys_view()
+    let vals = delta.overlay_heads.values_view()
+    let order = sorted_heads_indices(delta.overlay_heads)
+    for i in 0..order.len() {
+        let idx = order[i]
+        w.begin_object()
+        w.field_str("key", keys[idx])
+        w.key("heads")
+        w.begin_array()
+        let tips = vals[idx]
+        for j in 0..tips.len() {
+            write_op(mut w, tips[j])
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.key("accepted")
+    w.begin_array()
+    for i in 0..delta.accepted.len() {
+        w.begin_object()
+        w.field_str("actor", delta.accepted[i].actor)
+        w.field_u64("seq", delta.accepted[i].seq)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("duplicates")
+    w.begin_array()
+    for i in 0..delta.duplicates.len() {
+        w.begin_object()
+        w.field_str("actor", delta.duplicates[i].actor)
+        w.field_u64("seq", delta.duplicates[i].seq)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish_bytes()
+}
+
+pub fn encode_delta_error(err: DeltaError) -> std.bytes.Bytes {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("error", err.msg)
+    w.field_str("code", err.kind)
+    if !err.missing.is_empty() {
+        w.key("missing")
+        w.begin_array()
+        for i in 0..err.missing.len() {
+            w.begin_object()
+            w.field_str("actor", err.missing[i].actor)
+            w.field_u64("from", err.missing[i].from)
+            w.field_u64("through", err.missing[i].through)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if err.current_vector is .Some(cv) {
+        w.key("currentVector")
+        write_counter_map(mut w, cv)
+    }
+    if !err.pruned_actor.is_empty() {
+        w.field_str("actor", err.pruned_actor)
+        w.field_u64("seq", err.pruned_seq)
+        w.field_u64("prunedThrough", err.pruned_through)
+    }
+    w.end_object()
+    w.finish_bytes()
+}
+
+pub fn encode_key_heads_found(key: str, tips: Vec<Op>) -> std.bytes.Bytes {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_bool("found", true)
+    w.field_str("key", key)
+    w.key("heads")
+    w.begin_array()
+    for i in 0..tips.len() {
+        write_op(mut w, tips[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.finish_bytes()
+}
+
+pub fn encode_key_heads_missing(key: str) -> std.bytes.Bytes {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_bool("found", false)
+    w.field_str("key", key)
+    w.key("heads")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.finish_bytes()
+}

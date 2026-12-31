@@ -241,7 +241,7 @@ test "duplicate idempotency and equivocation detection" {
 
 test "cabi instance lifecycle chunked read and stale handle rejection" {
     assert folio_abi_major() == 1
-    assert folio_abi_minor() == 0
+    assert folio_abi_minor() >= 1
     assert (folio_capabilities() & 7) == 7
 
     let handle: u64 = 0

@@ -175,7 +175,27 @@ if [ "$CHECK_HEADER" -eq 1 ]; then
     folio_abort \
     folio_read_state \
     folio_read_progress \
-    folio_close
+    folio_close \
+    folio_restore_delta \
+    folio_submit_delta \
+    folio_read_key \
+    folio_covers \
+    folio_auth_sign \
+    folio_auth_verify \
+    folio_checkpoint_export_begin \
+    folio_checkpoint_export_manifest \
+    folio_checkpoint_export_part \
+    folio_checkpoint_import_begin \
+    folio_checkpoint_import_part \
+    folio_checkpoint_import_finish \
+    folio_checkpoint_close \
+    folio_exchange_open \
+    folio_exchange_receive \
+    folio_exchange_next \
+    folio_exchange_provide \
+    folio_exchange_cancel \
+    folio_exchange_progress \
+    folio_exchange_close
   do
     if ! grep -q " ${sym}(" "$TMP_HEADER"; then
       echo "error: expected symbol '${sym}' missing from emitted header" >&2

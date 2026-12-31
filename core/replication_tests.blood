@@ -1,0 +1,309 @@
+namespace folio
+
+test "F4 covers, keygen, grant/envelope signing, forwarding, and revocation verification" {
+    assert (folio_capabilities() & FOLIO_CAP_CHECKPOINT_STREAM) == FOLIO_CAP_CHECKPOINT_STREAM
+    assert (folio_capabilities() & FOLIO_CAP_REPLICATION) == FOLIO_CAP_REPLICATION
+
+    // 1. covers() tests
+    let buf: [u8; 4096] = [0; 4096]
+    let needed: u64 = 0
+
+    let cov_ok = """
+    {"have":{"scope":"s1","formatEpoch":1,"vector":{"a":8,"b":6}},"need":{"scope":"s1","formatEpoch":1,"vector":{"a":8,"b":4}}}
+    """
+    assert folio_covers(cov_ok, mut buf, mut needed) == FOLIO_OK
+    let cov_ok_s = std.text.from_utf8_slice(buf[0..needed]) ?? ""
+    assert cov_ok_s.contains("\"covers\":true")
+    assert cov_ok_s.contains("\"comparable\":true")
+
+    let cov_miss = """
+    {"have":{"scope":"s1","formatEpoch":1,"vector":{"a":7,"b":6}},"need":{"scope":"s1","formatEpoch":1,"vector":{"a":8,"b":4}}}
+    """
+    assert folio_covers(cov_miss, mut buf, mut needed) == FOLIO_OK
+    let cov_miss_s = std.text.from_utf8_slice(buf[0..needed]) ?? ""
+    assert cov_miss_s.contains("\"covers\":false")
+    assert cov_miss_s.contains("\"comparable\":true")
+    assert cov_miss_s.contains("\"actor\":\"a\"")
+    assert cov_miss_s.contains("\"from\":8")
+    assert cov_miss_s.contains("\"through\":8")
+
+    let cov_incomp = """
+    {"have":{"scope":"s1","formatEpoch":2,"vector":{"a":10}},"need":{"scope":"s1","formatEpoch":1,"vector":{"a":1}}}
+    """
+    assert folio_covers(cov_incomp, mut buf, mut needed) == FOLIO_OK
+    let cov_incomp_s = std.text.from_utf8_slice(buf[0..needed]) ?? ""
+    assert cov_incomp_s.contains("\"covers\":false")
+    assert cov_incomp_s.contains("\"comparable\":false")
+    assert cov_incomp_s.contains("\"binding_mismatch\"")
+
+    // 2. Keygen for issuer & writer
+    assert folio_auth_sign("{\"kind\":\"keygen\"}", mut buf, mut needed) == FOLIO_OK
+    let issuer_json = std.text.from_utf8_slice(buf[0..needed]) ?? ""
+    let issuer_doc = std.json.Doc.parse(issuer_json)?
+    let .Some(issuer_priv_n) = issuer_doc.root().get("privateKey") else { assert false; return }
+    let issuer_priv = issuer_priv_n.as_str() ?? ""
+    let .Some(issuer_pub_n) = issuer_doc.root().get("publicKey") else { assert false; return }
+    let issuer_pub = issuer_pub_n.as_str() ?? ""
+
+    assert folio_auth_sign("{\"kind\":\"keygen\"}", mut buf, mut needed) == FOLIO_OK
+    let writer_json = std.text.from_utf8_slice(buf[0..needed]) ?? ""
+    let writer_doc = std.json.Doc.parse(writer_json)?
+    let .Some(writer_priv_n) = writer_doc.root().get("privateKey") else { assert false; return }
+    let writer_priv = writer_priv_n.as_str() ?? ""
+    let .Some(writer_pub_n) = writer_doc.root().get("publicKey") else { assert false; return }
+    let writer_pub = writer_pub_n.as_str() ?? ""
+    let .Some(writer_actor_n) = writer_doc.root().get("actor") else { assert false; return }
+    let writer_actor = writer_actor_n.as_str() ?? ""
+
+    // 3. Issue grant
+    let sign_grant_req = """
+    {
+      "kind": "grant",
+      "privateKey": "$issuer_priv",
+      "grant": {
+        "grantId": "g-1",
+        "issuer": "iss-1",
+        "tenant": "acct-1",
+        "app": "yuri",
+        "space": "net-1",
+        "scopes": ["scope-a"],
+        "actor": "$writer_actor",
+        "publicKey": "$writer_pub",
+        "deviceId": "dev-1",
+        "operations": ["read", "write", "forward", "checkpoint"],
+        "policyEpoch": 2,
+        "expiresAt": 2000000
+      }
+    }
+    """
+    assert folio_auth_sign(sign_grant_req, mut buf, mut needed) == FOLIO_OK
+    let signed_grant = std.text.from_utf8_slice(buf[0..needed]) ?? ""
+    assert signed_grant.contains("\"proof\":\"")
+
+    // 4. Sign op envelope
+    let sign_env_req = """
+    {
+      "kind": "envelope",
+      "privateKey": "$writer_priv",
+      "envelope": {
+        "scope": "scope-a",
+        "formatEpoch": 1,
+        "policyEpoch": 2,
+        "grant": $signed_grant,
+        "op": {"scope":"scope-a","actor":"$writer_actor","seq":1,"deps":{},"key":"k1","kind":"put","value":"hello"}
+      }
+    }
+    """
+    assert folio_auth_sign(sign_env_req, mut buf, mut needed) == FOLIO_OK
+    let signed_env = std.text.from_utf8_slice(buf[0..needed]) ?? ""
+
+    // 5. Verify valid envelope
+    let verify_ok_req = """
+    {
+      "kind": "envelope",
+      "envelope": $signed_env,
+      "policy": {
+        "issuer": "iss-1",
+        "tenant": "acct-1",
+        "app": "yuri",
+        "space": "net-1",
+        "scope": "scope-a",
+        "policyEpoch": 2,
+        "nowMs": 1000000,
+        "trustedIssuers": ["$issuer_pub"],
+        "revokedActors": [],
+        "revokedGrantIds": [],
+        "requiredOperation": "write"
+      }
+    }
+    """
+    assert folio_auth_verify(verify_ok_req, mut buf, mut needed) == FOLIO_OK
+    assert (std.text.from_utf8_slice(buf[0..needed]) ?? "").contains("\"valid\":true")
+
+    // 6. Reject stale epoch
+    let verify_epoch_req = """
+    {
+      "kind": "envelope",
+      "envelope": $signed_env,
+      "policy": {
+        "issuer": "iss-1",
+        "tenant": "acct-1",
+        "app": "yuri",
+        "space": "net-1",
+        "scope": "scope-a",
+        "policyEpoch": 3,
+        "nowMs": 1000000,
+        "trustedIssuers": ["$issuer_pub"],
+        "revokedActors": [],
+        "revokedGrantIds": [],
+        "requiredOperation": "write"
+      }
+    }
+    """
+    assert folio_auth_verify(verify_epoch_req, mut buf, mut needed) == FOLIO_ERR_UNAUTHORIZED
+    assert (std.text.from_utf8_slice(buf[0..needed]) ?? "").contains("\"policy_epoch_mismatch\"")
+
+    // 7. Reject revoked actor
+    let verify_revoked_req = """
+    {
+      "kind": "envelope",
+      "envelope": $signed_env,
+      "policy": {
+        "issuer": "iss-1",
+        "tenant": "acct-1",
+        "app": "yuri",
+        "space": "net-1",
+        "scope": "scope-a",
+        "policyEpoch": 2,
+        "nowMs": 1000000,
+        "trustedIssuers": ["$issuer_pub"],
+        "revokedActors": ["$writer_actor"],
+        "revokedGrantIds": [],
+        "requiredOperation": "write"
+      }
+    }
+    """
+    assert folio_auth_verify(verify_revoked_req, mut buf, mut needed) == FOLIO_ERR_UNAUTHORIZED
+    assert (std.text.from_utf8_slice(buf[0..needed]) ?? "").contains("\"revoked\"")
+
+    // 8. Reject expired grant
+    let verify_exp_req = """
+    {
+      "kind": "envelope",
+      "envelope": $signed_env,
+      "policy": {
+        "issuer": "iss-1",
+        "tenant": "acct-1",
+        "app": "yuri",
+        "space": "net-1",
+        "scope": "scope-a",
+        "policyEpoch": 2,
+        "nowMs": 2000001,
+        "trustedIssuers": ["$issuer_pub"],
+        "revokedActors": [],
+        "revokedGrantIds": [],
+        "requiredOperation": "write"
+      }
+    }
+    """
+    assert folio_auth_verify(verify_exp_req, mut buf, mut needed) == FOLIO_ERR_UNAUTHORIZED
+    assert (std.text.from_utf8_slice(buf[0..needed]) ?? "").contains("\"expired\"")
+}
+
+test "F5 streaming checkpoint export/import, frozen cut, tombstone barrier, corrupt & incomparable rejection" {
+    let buf: [u8; 8192] = [0; 8192]
+    let needed: u64 = 0
+    assert folio_auth_sign("{\"kind\":\"keygen\"}", mut buf, mut needed) == FOLIO_OK
+    let kp_json = std.text.from_utf8_slice(buf[0..needed]) ?? ""
+    let kp_doc = std.json.Doc.parse(kp_json)?
+    let .Some(signer_priv_n) = kp_doc.root().get("privateKey") else { assert false; return }
+    let signer_priv = signer_priv_n.as_str() ?? ""
+    let .Some(signer_pub_n) = kp_doc.root().get("publicKey") else { assert false; return }
+    let signer_pub = signer_pub_n.as_str() ?? ""
+
+    let h: u64 = 0
+    assert folio_open("s-cp", mut h) == FOLIO_OK
+    let tot: u64 = 0
+    let seed = """
+    {
+      "batchId": "b1",
+      "ops": [
+        {"scope":"s-cp","actor":"a","seq":1,"deps":{},"key":"doc1","kind":"put","value":"hello-world-checkpoint-payload-1"},
+        {"scope":"s-cp","actor":"a","seq":2,"deps":{"a":1},"key":"deleted-key","kind":"put","value":"secret-old"},
+        {"scope":"s-cp","actor":"a","seq":3,"deps":{"a":2},"key":"deleted-key","kind":"delete","value":""}
+      ]
+    }
+    """
+    assert folio_submit_delta(h, seed, mut tot) == FOLIO_OK
+    assert folio_commit(h) == FOLIO_OK
+
+    // Begin streaming export with tiny 96-byte chunks so multiple parts are emitted
+    let exp_opts = """
+    {"formatEpoch":1,"policyEpoch":4,"chunkBytes":96,"requiredBlocks":["blk-1"],"signer":"$signer_pub","privateKey":"$signer_priv"}
+    """
+    let exp_h: u64 = 0
+    let man_len: u64 = 0
+    assert folio_checkpoint_export_begin(h, exp_opts, mut exp_h, mut man_len) == FOLIO_OK
+    assert exp_h != 0
+    assert man_len > 0
+
+    // Write another delta on h AFTER export_begin -> must NOT affect frozen checkpoint!
+    let tail_op = """
+    {"batchId":"b2","ops":[{"scope":"s-cp","actor":"a","seq":4,"deps":{"a":3},"key":"tail-key","kind":"put","value":"after-cut"}]}
+    """
+    assert folio_submit_delta(h, tail_op, mut tot) == FOLIO_OK
+    assert folio_commit(h) == FOLIO_OK
+
+    // Read manifest
+    let written: u64 = 0
+    let out_tot: u64 = 0
+    assert folio_checkpoint_export_manifest(exp_h, 0, mut buf, mut written, mut out_tot) == FOLIO_OK
+    let manifest_str = std.text.from_utf8_slice(buf[0..written]) ?? ""
+    assert manifest_str.contains("\"cut\":{\"a\":3}")
+    assert manifest_str.contains("\"policyEpoch\":4")
+    assert manifest_str.contains("\"proof\":\"")
+
+    let mdoc = std.json.Doc.parse(manifest_str)?
+    let .Some(parts_node) = mdoc.root().get("parts") else { assert false; return }
+    let num_parts = parts_node.len()
+    assert num_parts >= 2
+
+    // Read all parts
+    let part_ids: Vec<str> = []
+    let part_bytes: Vec<std.bytes.Bytes> = []
+    let pit = parts_node.elems()
+    let pidx: u64 = 0
+    while pit.next(parts_node) is .Some(p_node) {
+        let .Some(pid_n) = p_node.get("partId") else { assert false; return }
+        part_ids.push(pid_n.as_str() ?? "")
+        let pbuf: [u8; 512] = [0; 512]
+        let pw: u64 = 0
+        let pt: u64 = 0
+        assert folio_checkpoint_export_part(exp_h, pidx, 0, mut pbuf, mut pw, mut pt) == FOLIO_OK
+        let pb = std.bytes.Bytes.with_capacity(pw)
+        pb.push_bytes(pbuf[0..pw])
+        part_bytes.push(move pb)
+        pidx += 1
+    }
+    assert folio_checkpoint_close(exp_h) == FOLIO_OK
+
+    // 1. Incomparable cut must be rejected (local vector {a:3, b:1} not covered by cut {a:3})
+    let imp_incomp: u64 = 0
+    let incomp_opts = """
+    {"scope":"s-cp","formatEpoch":1,"policyEpoch":4,"trustedSigners":["$signer_pub"],"currentVector":{"a":3,"b":1}}
+    """
+    assert folio_checkpoint_import_begin(manifest_str, incomp_opts, mut imp_incomp) == FOLIO_ERR_INCOMPARABLE
+
+    // 2. Import in REVERSE part order (multi-source resume) & reject corrupted part first
+    let imp_h: u64 = 0
+    let imp_opts = """
+    {"scope":"s-cp","formatEpoch":1,"policyEpoch":4,"trustedSigners":["$signer_pub"],"currentVector":{"a":1}}
+    """
+    assert folio_checkpoint_import_begin(manifest_str, imp_opts, mut imp_h) == FOLIO_OK
+    assert imp_h != 0
+
+    // Tampered bytes for part 0 must fail with FOLIO_ERR_CORRUPT_CHECKPOINT
+    assert folio_checkpoint_import_part(imp_h, 0, part_ids[0], b"corrupted") == FOLIO_ERR_CORRUPT_CHECKPOINT
+
+    // Feed valid parts in reverse order
+    for rev in 0..num_parts {
+        let idx = num_parts - 1 - rev
+        assert folio_checkpoint_import_part(imp_h, idx, part_ids[idx], part_bytes[idx].view_of()) == FOLIO_OK
+    }
+
+    let restored_h: u64 = 0
+    assert folio_checkpoint_import_finish(imp_h, mut restored_h) == FOLIO_OK
+    assert restored_h != 0
+    assert folio_checkpoint_close(imp_h) == FOLIO_OK
+
+    // Verify restored replica has cut {a:3}, preserves deletion tombstone on "deleted-key", and does NOT contain "tail-key"
+    let rprog = read_progress_all(restored_h)
+    assert rprog.contains("\"vector\":{\"a\":3}")
+    let rstate = read_state_all(restored_h)
+    assert rstate.contains("\"deleted-key\"")
+    assert rstate.contains("\"kind\":\"delete\"")
+    assert !rstate.contains("\"tail-key\"")
+
+    assert folio_close(restored_h) == FOLIO_OK
+    assert folio_close(h) == FOLIO_OK
+}

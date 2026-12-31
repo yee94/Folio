@@ -1,0 +1,170 @@
+namespace folio
+
+test "F3 sans-io exchange handshake, segmented framing, ops roundtrip, applied ack, and cancel" {
+    let init_cfg = """
+    {
+      "scope": "s-ex",
+      "formatEpoch": 1,
+      "transferId": "xfer-1",
+      "role": "initiator",
+      "maxFrameBytes": 4096,
+      "maxBatchBytes": 8192,
+      "policyEpoch": 1,
+      "grantRef": "grant-init",
+      "appliedVector": {},
+      "availableRanges": []
+    }
+    """
+    let resp_cfg = """
+    {
+      "scope": "s-ex",
+      "formatEpoch": 1,
+      "transferId": "xfer-1",
+      "role": "responder",
+      "maxFrameBytes": 2048,
+      "maxBatchBytes": 4096,
+      "policyEpoch": 1,
+      "grantRef": "grant-resp",
+      "appliedVector": {"a": 2},
+      "availableRanges": [{"actor": "a", "fromInclusive": 1, "throughInclusive": 2}]
+    }
+    """
+    let ex_a: u64 = 0
+    let ex_b: u64 = 0
+    assert folio_exchange_open(init_cfg, mut ex_a) == FOLIO_OK
+    assert folio_exchange_open(resp_cfg, mut ex_b) == FOLIO_OK
+
+    let buf: [u8; 8192] = [0; 8192]
+    let written: u64 = 0
+    let total: u64 = 0
+
+    // Initiator emits hello first
+    assert folio_exchange_next(ex_a, 4096, mut buf, mut written, mut total) == FOLIO_OK
+    let a1 = std.text.from_utf8_slice(buf[0..written]) ?? ""
+    assert a1.contains("\"action\":\"send\"")
+    assert a1.contains("\"envelopeType\":\"hello\"")
+    let d1 = std.json.Doc.parse(a1)?
+    let .Some(b64_n1) = d1.root().get("frameBase64") else { assert false; return }
+    let frame1 = std.enc.base64_decode_vec_with(b64_n1.as_str() ?? "", .Standard, .Strict)?
+
+    // Feed frame1 to responder in tiny 7-byte segments!
+    let pos: u64 = 0
+    while pos < frame1.len() {
+        let end = if pos + 7 < frame1.len() { pos + 7 } else { frame1.len() }
+        assert folio_exchange_receive(ex_b, frame1.view_of()[pos..end]) == FOLIO_OK
+        pos = end
+    }
+
+    // Responder emits hello + coverage; drive ping-pong until responder asks for need_local_ops
+    let got_need_local = false
+    let got_apply_batch = false
+    let got_applied_ack = false
+    for _ in 0..20 {
+        // Drain A -> B
+        assert folio_exchange_next(ex_a, 4096, mut buf, mut written, mut total) == FOLIO_OK
+        let act_a = std.text.from_utf8_slice(buf[0..written]) ?? ""
+        let da = std.json.Doc.parse(act_a)?
+        let .Some(ka_n) = da.root().get("action") else { assert false; return }
+        let ka = ka_n.as_str() ?? ""
+        if ka == "send" {
+            let .Some(fn_a) = da.root().get("frameBase64") else { assert false; return }
+            let raw = std.enc.base64_decode_vec_with(fn_a.as_str() ?? "", .Standard, .Strict)?
+            assert folio_exchange_receive(ex_b, raw.view_of()) == FOLIO_OK
+        } else if ka == "apply_batch" {
+            got_apply_batch = true
+            // Simulate F2 disk commit confirmation
+            assert folio_exchange_provide(ex_a, "{\"kind\":\"applied\",\"batchId\":\"b-1\",\"vector\":{\"a\":2}}") == FOLIO_OK
+        }
+
+        // Drain B -> A
+        assert folio_exchange_next(ex_b, 4096, mut buf, mut written, mut total) == FOLIO_OK
+        let act_b = std.text.from_utf8_slice(buf[0..written]) ?? ""
+        let db = std.json.Doc.parse(act_b)?
+        let .Some(kb_n) = db.root().get("action") else { assert false; return }
+        let kb = kb_n.as_str() ?? ""
+        if kb == "send" {
+            let .Some(fn_b) = db.root().get("frameBase64") else { assert false; return }
+            let raw = std.enc.base64_decode_vec_with(fn_b.as_str() ?? "", .Standard, .Strict)?
+            assert folio_exchange_receive(ex_a, raw.view_of()) == FOLIO_OK
+        } else if kb == "need_local_ops" {
+            got_need_local = true
+            let provide_ops = """
+            {
+              "kind": "local_ops",
+              "batchId": "b-1",
+              "ranges": [{"actor": "a", "fromInclusive": 1, "throughInclusive": 2}],
+              "more": false,
+              "envelopes": [
+                {"scope":"s-ex","actor":"a","seq":1,"deps":{},"key":"k1","kind":"put","value":"v1"},
+                {"scope":"s-ex","actor":"a","seq":2,"deps":{"a":1},"key":"k2","kind":"put","value":"v2"}
+              ]
+            }
+            """
+            assert folio_exchange_provide(ex_b, provide_ops) == FOLIO_OK
+        } else if kb == "idle" {
+            if act_b.contains("\"peerVector\":{\"a\":2}") {
+                got_applied_ack = true
+            }
+        }
+    }
+
+    assert got_need_local
+    assert got_apply_batch
+    assert got_applied_ack
+
+    // Verify progress fields
+    assert folio_exchange_progress(ex_a, 0, mut buf, mut written, mut total) == FOLIO_OK
+    let prog_a = std.text.from_utf8_slice(buf[0..written]) ?? ""
+    assert prog_a.contains("\"caughtUp\":true")
+    assert prog_a.contains("\"itemsApplied\":2")
+    assert prog_a.contains("\"bytesReceived\":")
+
+    // Cancel stops further operations cleanly
+    assert folio_exchange_cancel(ex_a, "user_cancelled") == FOLIO_OK
+    assert folio_exchange_next(ex_a, 4096, mut buf, mut written, mut total) == FOLIO_OK
+    let cancel_act = std.text.from_utf8_slice(buf[0..written]) ?? ""
+    assert cancel_act.contains("\"envelopeType\":\"cancel\"")
+
+    assert folio_exchange_close(ex_a) == FOLIO_OK
+    assert folio_exchange_close(ex_b) == FOLIO_OK
+}
+
+test "F3 exchange enforces maxFrameBytes pre-alloc, rejects wrong policyEpoch/version, and blocks partial applied" {
+    let cfg = """
+    {
+      "scope": "s-sec",
+      "formatEpoch": 1,
+      "transferId": "xfer-sec",
+      "role": "responder",
+      "maxFrameBytes": 256,
+      "maxBatchBytes": 512,
+      "policyEpoch": 5,
+      "grantRef": "g-sec",
+      "appliedVector": {},
+      "availableRanges": [],
+      "readOnlyPartial": true
+    }
+    """
+    let ex: u64 = 0
+    assert folio_exchange_open(cfg, mut ex) == FOLIO_OK
+
+    // 1. Pre-allocation frame size rejection: 4-byte BE header declaring 99999 bytes > 256!
+    let huge_hdr: [u8; 4] = [0x00u8, 0x01u8, 0x86u8, 0x9fu8]
+    assert folio_exchange_receive(ex, huge_hdr) == FOLIO_ERR_FRAME_TOO_LARGE
+
+    assert folio_exchange_close(ex) == FOLIO_OK
+
+    // 2. Wrong policyEpoch rejected without writing
+    let ex2: u64 = 0
+    assert folio_exchange_open(cfg, mut ex2) == FOLIO_OK
+    let bad_epoch_env = "{\"version\":1,\"type\":\"hello\",\"scope\":\"s-sec\",\"transferId\":\"xfer-sec\",\"policyEpoch\":4,\"payload\":{\"versions\":[1],\"features\":[],\"maxFrameBytes\":256,\"maxBatchBytes\":512,\"grantRef\":\"g\"}}"
+    let framed = std.bytes.Bytes.with_capacity(4 + bad_epoch_env.len())
+    framed.push_u32_be(bad_epoch_env.len().to_u32())
+    framed.push_str(bad_epoch_env)
+    assert folio_exchange_receive(ex2, framed.view_of()) == FOLIO_ERR_UNAUTHORIZED
+
+    // 3. readOnlyPartial MUST refuse emitting partition-level applied!
+    assert folio_exchange_provide(ex2, "{\"kind\":\"applied\",\"batchId\":\"b1\",\"vector\":{\"a\":1}}") == FOLIO_ERR_UNAUTHORIZED
+
+    assert folio_exchange_close(ex2) == FOLIO_OK
+}

@@ -1,6 +1,6 @@
 namespace folio
 
-priv fn parse_u64_counter(node: std.json.DocNode, what: str) -> u64 fails { ReduceError } {
+pub fn parse_u64_counter(node: std.json.DocNode, what: str) -> u64 fails { ReduceError } {
     let .Some(v) = node.as_u64() else {
         fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "expected non-negative integer for $what" }
     }
@@ -10,7 +10,7 @@ priv fn parse_u64_counter(node: std.json.DocNode, what: str) -> u64 fails { Redu
     v
 }
 
-priv fn parse_counter_map(
+pub fn parse_counter_map(
     node: std.json.DocNode,
     sip_key: std.crypto.SipKey,
     what: str,
@@ -35,7 +35,7 @@ priv fn parse_counter_map(
     out
 }
 
-priv fn parse_req_str(obj: std.json.DocNode, field: str, ctx: str) -> str fails { ReduceError } {
+pub fn parse_req_str(obj: std.json.DocNode, field: str, ctx: str) -> str fails { ReduceError } {
     let .Some(v) = obj.get(field) else {
         fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing required field '$field' in $ctx" }
     }
@@ -45,7 +45,7 @@ priv fn parse_req_str(obj: std.json.DocNode, field: str, ctx: str) -> str fails 
     s
 }
 
-priv fn parse_op_node(node: std.json.DocNode, sip_key: std.crypto.SipKey) -> Op fails { ReduceError } {
+pub fn parse_op_node(node: std.json.DocNode, sip_key: std.crypto.SipKey) -> Op fails { ReduceError } {
     if !node.is_object() {
         fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "op must be a JSON object" }
     }
@@ -76,7 +76,7 @@ priv fn parse_op_node(node: std.json.DocNode, sip_key: std.crypto.SipKey) -> Op 
     }
 }
 
-priv fn parse_op_array(node: std.json.DocNode, sip_key: std.crypto.SipKey, ctx: str) -> Vec<Op> fails { ReduceError } {
+pub fn parse_op_array(node: std.json.DocNode, sip_key: std.crypto.SipKey, ctx: str) -> Vec<Op> fails { ReduceError } {
     if !node.is_array() {
         fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "expected array for $ctx" }
     }
@@ -89,7 +89,7 @@ priv fn parse_op_array(node: std.json.DocNode, sip_key: std.crypto.SipKey, ctx: 
     out
 }
 
-priv fn parse_state_node(node: std.json.DocNode, sip_key: std.crypto.SipKey) -> State fails { ReduceError } {
+pub fn parse_state_node(node: std.json.DocNode, sip_key: std.crypto.SipKey) -> State fails { ReduceError } {
     if !node.is_object() {
         fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "state must be a JSON object" }
     }
@@ -151,7 +151,7 @@ pub fn parse_ops_json(bytes: [u8], sip_key: std.crypto.SipKey) -> Vec<Op> fails 
     parse_op_array(doc.root(), sip_key, "ops")?
 }
 
-priv fn sorted_u64_indices(m: std.SecureMap<str, u64>) -> Vec<u64> {
+pub fn sorted_u64_indices(m: std.SecureMap<str, u64>) -> Vec<u64> {
     let keys = m.keys_view()
     let idxs: Vec<u64> = Vec.with_capacity(keys.len())
     for i in 0..keys.len() {
@@ -161,7 +161,7 @@ priv fn sorted_u64_indices(m: std.SecureMap<str, u64>) -> Vec<u64> {
     idxs
 }
 
-priv fn sorted_heads_indices(m: std.SecureMap<str, Vec<Op>>) -> Vec<u64> {
+pub fn sorted_heads_indices(m: std.SecureMap<str, Vec<Op>>) -> Vec<u64> {
     let keys = m.keys_view()
     let idxs: Vec<u64> = Vec.with_capacity(keys.len())
     for i in 0..keys.len() {
@@ -171,7 +171,7 @@ priv fn sorted_heads_indices(m: std.SecureMap<str, Vec<Op>>) -> Vec<u64> {
     idxs
 }
 
-priv fn write_counter_map(mut w: std.json.Writer, m: std.SecureMap<str, u64>) {
+pub fn write_counter_map(mut w: std.json.Writer, m: std.SecureMap<str, u64>) {
     let keys = m.keys_view()
     let vals = m.values_view()
     let order = sorted_u64_indices(m)
@@ -183,7 +183,7 @@ priv fn write_counter_map(mut w: std.json.Writer, m: std.SecureMap<str, u64>) {
     w.end_object()
 }
 
-priv fn write_op(mut w: std.json.Writer, op: Op) {
+pub fn write_op(mut w: std.json.Writer, op: Op) {
     w.begin_object()
     w.field_str("scope", op.scope)
     w.field_str("actor", op.actor)
@@ -196,7 +196,7 @@ priv fn write_op(mut w: std.json.Writer, op: Op) {
     w.end_object()
 }
 
-priv fn write_state(mut w: std.json.Writer, st: State) {
+pub fn write_state(mut w: std.json.Writer, st: State) {
     w.begin_object()
     w.field_str("scope", st.scope)
     w.key("vector")
@@ -251,16 +251,23 @@ pub fn encode_error_result(msg: str) -> std.bytes.Bytes {
     w.finish_bytes()
 }
 
-pub fn encode_progress(st: State, pending: bool, committed_batches: u64) -> std.bytes.Bytes {
-    let w = std.json.Writer.with_capacity(128)
+pub fn encode_progress(
+    st: State,
+    conflict_keys: u64,
+    pending: bool,
+    committed_batches: u64,
+    last_committed_batch: str,
+) -> std.bytes.Bytes {
+    let w = std.json.Writer.with_capacity(160)
     w.begin_object()
     w.field_str("scope", st.scope)
     w.key("vector")
     write_counter_map(mut w, st.vector)
     w.field_u64("headKeys", st.heads.len())
-    w.field_u64("conflictKeys", count_conflict_keys(st))
+    w.field_u64("conflictKeys", conflict_keys)
     w.field_bool("pending", pending)
     w.field_u64("committedBatches", committed_batches)
+    w.field_str("lastCommittedBatch", last_committed_batch)
     w.end_object()
     w.finish_bytes()
 }

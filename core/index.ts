@@ -6,14 +6,23 @@ import type { Op, State } from "./types.ts";
 export type { Op, State };
 
 export const FOLIO_ABI_MAJOR = 1;
-export const FOLIO_ABI_MINOR = 0;
+export const FOLIO_ABI_MINOR = 1;
 
 export const FOLIO_CAP_JSON_REDUCE = 1n << 0n;
 export const FOLIO_CAP_INSTANCE_TX = 1n << 1n;
 export const FOLIO_CAP_CHUNKED_READ = 1n << 2n;
+export const FOLIO_CAP_DELTA_TX = 1n << 3n;
+export const FOLIO_CAP_CHECKPOINT_STREAM = 1n << 4n;
+export const FOLIO_CAP_REPLICATION = 1n << 5n;
 
 export const FOLIO_REQUIRED_CAPS =
   FOLIO_CAP_JSON_REDUCE | FOLIO_CAP_INSTANCE_TX | FOLIO_CAP_CHUNKED_READ;
+
+export const FOLIO_REPLICATION_CAPS =
+  FOLIO_REQUIRED_CAPS |
+  FOLIO_CAP_DELTA_TX |
+  FOLIO_CAP_CHECKPOINT_STREAM |
+  FOLIO_CAP_REPLICATION;
 
 export const FOLIO_STATUS = {
   OK: 0,
@@ -29,6 +38,14 @@ export const FOLIO_STATUS = {
   ERR_PENDING_EXISTS: -10,
   ERR_CONFLICT_DUP: -11,
   ERR_INTERNAL: -12,
+  ERR_UNSUPPORTED: -13,
+  ERR_STALE_BASE: -14,
+  ERR_PRUNED_HISTORY: -15,
+  ERR_UNAUTHORIZED: -16,
+  ERR_CORRUPT_CHECKPOINT: -17,
+  ERR_INCOMPARABLE: -18,
+  ERR_CANCELLED: -19,
+  ERR_FRAME_TOO_LARGE: -20,
 } as const;
 
 export type FolioStatusCode = (typeof FOLIO_STATUS)[keyof typeof FOLIO_STATUS];
@@ -40,15 +57,18 @@ export interface FolioProgress {
   conflictKeys: number;
   pending: boolean;
   committedBatches: number;
+  lastCommittedBatch?: string;
 }
 
 export class FolioError extends Error {
   readonly code: number;
+  readonly details?: Record<string, unknown>;
 
-  constructor(code: number, message: string) {
+  constructor(code: number, message: string, details?: Record<string, unknown>) {
     super(message);
     this.name = "FolioError";
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -141,7 +161,108 @@ const SYMBOLS = {
   blood_cdylib_last_trap: { args: [], returns: FFIType.i32 },
 } as const;
 
+const DELTA_SYMBOLS = {
+  folio_restore_delta: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  folio_submit_delta: {
+    args: [FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  folio_read_key: {
+    args: [
+      FFIType.u64,
+      FFIType.ptr,
+      FFIType.u64,
+      FFIType.u64,
+      FFIType.ptr,
+      FFIType.u64,
+      FFIType.ptr,
+      FFIType.ptr,
+    ],
+    returns: FFIType.i32,
+  },
+} as const;
+
+const CHECKPOINT_SYMBOLS = {
+  folio_checkpoint_export_begin: {
+    args: [FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  folio_checkpoint_export_manifest: {
+    args: [FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  folio_checkpoint_export_part: {
+    args: [FFIType.u64, FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  folio_checkpoint_import_begin: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  folio_checkpoint_import_part: {
+    args: [FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64],
+    returns: FFIType.i32,
+  },
+  folio_checkpoint_import_finish: {
+    args: [FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  folio_checkpoint_close: {
+    args: [FFIType.u64],
+    returns: FFIType.i32,
+  },
+} as const;
+
+const REPLICATION_SYMBOLS = {
+  folio_covers: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  folio_auth_sign: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  folio_auth_verify: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  folio_exchange_open: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  folio_exchange_receive: {
+    args: [FFIType.u64, FFIType.ptr, FFIType.u64],
+    returns: FFIType.i32,
+  },
+  folio_exchange_next: {
+    args: [FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  folio_exchange_provide: {
+    args: [FFIType.u64, FFIType.ptr, FFIType.u64],
+    returns: FFIType.i32,
+  },
+  folio_exchange_cancel: {
+    args: [FFIType.u64, FFIType.ptr, FFIType.u64],
+    returns: FFIType.i32,
+  },
+  folio_exchange_progress: {
+    args: [FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  folio_exchange_close: {
+    args: [FFIType.u64],
+    returns: FFIType.i32,
+  },
+} as const;
+
 type NativeLib = ReturnType<typeof dlopen<typeof SYMBOLS>>;
+type DeltaLib = ReturnType<typeof dlopen<typeof DELTA_SYMBOLS>>;
+type CheckpointLib = ReturnType<typeof dlopen<typeof CHECKPOINT_SYMBOLS>>;
+type ReplicationLib = ReturnType<typeof dlopen<typeof REPLICATION_SYMBOLS>>;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -184,6 +305,22 @@ function statusMessage(code: number, fallback: string): string {
       return `${fallback}: pending batch already exists`;
     case FOLIO_STATUS.ERR_CONFLICT_DUP:
       return `${fallback}: conflicting duplicate operation`;
+    case FOLIO_STATUS.ERR_UNSUPPORTED:
+      return `${fallback}: unsupported capability or version`;
+    case FOLIO_STATUS.ERR_STALE_BASE:
+      return `${fallback}: stale base vector`;
+    case FOLIO_STATUS.ERR_PRUNED_HISTORY:
+      return `${fallback}: pruned history cannot be re-verified`;
+    case FOLIO_STATUS.ERR_UNAUTHORIZED:
+      return `${fallback}: unauthorized`;
+    case FOLIO_STATUS.ERR_CORRUPT_CHECKPOINT:
+      return `${fallback}: corrupt checkpoint`;
+    case FOLIO_STATUS.ERR_INCOMPARABLE:
+      return `${fallback}: incomparable checkpoint cut or binding`;
+    case FOLIO_STATUS.ERR_CANCELLED:
+      return `${fallback}: cancelled`;
+    case FOLIO_STATUS.ERR_FRAME_TOO_LARGE:
+      return `${fallback}: frame exceeds maxFrameBytes`;
     default:
       return `${fallback}: error code ${code}`;
   }
@@ -245,6 +382,9 @@ export class FolioLibrary {
   readonly capabilities: bigint;
 
   private readonly lib: NativeLib;
+  private deltaLib: DeltaLib | null = null;
+  private checkpointLib: CheckpointLib | null = null;
+  private replicationLib: ReplicationLib | null = null;
   private closed = false;
 
   constructor(libPath?: string) {
@@ -286,6 +426,49 @@ export class FolioLibrary {
       }
       throw err;
     }
+  }
+
+  hasCapability(capBit: bigint): boolean {
+    return (this.capabilities & capBit) === capBit;
+  }
+
+  private requireDeltaLib(): DeltaLib {
+    this.ensureOpen();
+    if (!this.hasCapability(FOLIO_CAP_DELTA_TX)) {
+      throw new FolioError(FOLIO_STATUS.ERR_UNSUPPORTED, "unsupported: native library lacks FOLIO_CAP_DELTA_TX");
+    }
+    if (this.deltaLib === null) {
+      this.deltaLib = dlopen(this.path, DELTA_SYMBOLS);
+    }
+    return this.deltaLib;
+  }
+
+  private requireCheckpointLib(): CheckpointLib {
+    this.ensureOpen();
+    if (!this.hasCapability(FOLIO_CAP_CHECKPOINT_STREAM)) {
+      throw new FolioError(
+        FOLIO_STATUS.ERR_UNSUPPORTED,
+        "unsupported: native library lacks FOLIO_CAP_CHECKPOINT_STREAM"
+      );
+    }
+    if (this.checkpointLib === null) {
+      this.checkpointLib = dlopen(this.path, CHECKPOINT_SYMBOLS);
+    }
+    return this.checkpointLib;
+  }
+
+  private requireReplicationLib(): ReplicationLib {
+    this.ensureOpen();
+    if (!this.hasCapability(FOLIO_CAP_REPLICATION)) {
+      throw new FolioError(
+        FOLIO_STATUS.ERR_UNSUPPORTED,
+        "unsupported: native library lacks FOLIO_CAP_REPLICATION"
+      );
+    }
+    if (this.replicationLib === null) {
+      this.replicationLib = dlopen(this.path, REPLICATION_SYMBOLS);
+    }
+    return this.replicationLib;
   }
 
   get isClosed(): boolean {
@@ -492,11 +675,392 @@ export class FolioLibrary {
     return status;
   }
 
+  /** @internal */
+  rawRestoreDelta(reqJsonUtf8: Uint8Array): { status: number; handle: bigint } {
+    const dlib = this.requireDeltaLib();
+    const outHandle = new BigUint64Array(1);
+    const status = dlib.symbols.folio_restore_delta(
+      bufPtr(reqJsonUtf8),
+      reqJsonUtf8.byteLength,
+      ptr(outHandle)
+    );
+    this.checkTrap("folio_restore_delta");
+    return { status, handle: outHandle[0]! };
+  }
+
+  /** @internal */
+  rawSubmitDelta(handle: bigint, reqJsonUtf8: Uint8Array): { status: number; totalBytes: number } {
+    const dlib = this.requireDeltaLib();
+    const outTotal = new BigUint64Array(1);
+    const status = dlib.symbols.folio_submit_delta(
+      handle,
+      bufPtr(reqJsonUtf8),
+      reqJsonUtf8.byteLength,
+      ptr(outTotal)
+    );
+    this.checkTrap("folio_submit_delta");
+    return {
+      status,
+      totalBytes: u64ToSafeNumber(outTotal[0]!, "out_total_len"),
+    };
+  }
+
+  /** @internal */
+  rawReadKey(handle: bigint, keyUtf8: Uint8Array): { status: number; bytes: Uint8Array } {
+    const dlib = this.requireDeltaLib();
+    const outWritten = new BigUint64Array(1);
+    const outTotal = new BigUint64Array(1);
+    let buf = new Uint8Array(4096);
+    let status = dlib.symbols.folio_read_key(
+      handle,
+      bufPtr(keyUtf8),
+      keyUtf8.byteLength,
+      0n,
+      bufPtr(buf),
+      buf.byteLength,
+      ptr(outWritten),
+      ptr(outTotal)
+    );
+    this.checkTrap("folio_read_key");
+    if (status === FOLIO_STATUS.ERR_BUFFER_TOO_SMALL) {
+      const total = u64ToSafeNumber(outTotal[0]!, "out_total_len");
+      buf = new Uint8Array(total);
+      status = dlib.symbols.folio_read_key(
+        handle,
+        bufPtr(keyUtf8),
+        keyUtf8.byteLength,
+        0n,
+        bufPtr(buf),
+        buf.byteLength,
+        ptr(outWritten),
+        ptr(outTotal)
+      );
+      this.checkTrap("folio_read_key");
+    }
+    const written = u64ToSafeNumber(outWritten[0]!, "out_written");
+    return { status, bytes: buf.subarray(0, written) };
+  }
+
+  private rawOneshot(
+    fnName: "folio_covers" | "folio_auth_sign" | "folio_auth_verify",
+    inputUtf8: Uint8Array,
+    initialCap = 4096
+  ): { status: number; bytes: Uint8Array } {
+    const rlib = this.requireReplicationLib();
+    const fn = rlib.symbols[fnName];
+    const outNeeded = new BigUint64Array(1);
+    let buf = new Uint8Array(Math.max(256, initialCap));
+    let status = fn(
+      bufPtr(inputUtf8),
+      inputUtf8.byteLength,
+      bufPtr(buf),
+      buf.byteLength,
+      ptr(outNeeded)
+    );
+    this.checkTrap(fnName);
+    if (status === FOLIO_STATUS.ERR_BUFFER_TOO_SMALL) {
+      const needed = u64ToSafeNumber(outNeeded[0]!, "out_needed");
+      buf = new Uint8Array(needed);
+      status = fn(
+        bufPtr(inputUtf8),
+        inputUtf8.byteLength,
+        bufPtr(buf),
+        buf.byteLength,
+        ptr(outNeeded)
+      );
+      this.checkTrap(fnName);
+    }
+    const finalLen = u64ToSafeNumber(outNeeded[0]!, "out_needed");
+    return { status, bytes: buf.subarray(0, Math.min(finalLen, buf.byteLength)) };
+  }
+
+  /** @internal */
+  rawCovers(reqJsonUtf8: Uint8Array): { status: number; bytes: Uint8Array } {
+    return this.rawOneshot("folio_covers", reqJsonUtf8, 1024);
+  }
+
+  /** @internal */
+  rawAuthSign(reqJsonUtf8: Uint8Array): { status: number; bytes: Uint8Array } {
+    return this.rawOneshot("folio_auth_sign", reqJsonUtf8, 4096);
+  }
+
+  /** @internal */
+  rawAuthVerify(reqJsonUtf8: Uint8Array): { status: number; bytes: Uint8Array } {
+    return this.rawOneshot("folio_auth_verify", reqJsonUtf8, 1024);
+  }
+
+  /** @internal */
+  rawCheckpointExportBegin(
+    replicaHandle: bigint,
+    optsJsonUtf8: Uint8Array
+  ): { status: number; streamHandle: bigint; manifestLen: number } {
+    const clib = this.requireCheckpointLib();
+    const outStream = new BigUint64Array(1);
+    const outLen = new BigUint64Array(1);
+    const status = clib.symbols.folio_checkpoint_export_begin(
+      replicaHandle,
+      bufPtr(optsJsonUtf8),
+      optsJsonUtf8.byteLength,
+      ptr(outStream),
+      ptr(outLen)
+    );
+    this.checkTrap("folio_checkpoint_export_begin");
+    return {
+      status,
+      streamHandle: outStream[0]!,
+      manifestLen: u64ToSafeNumber(outLen[0]!, "out_manifest_len"),
+    };
+  }
+
+  /** @internal */
+  rawCheckpointExportManifest(streamHandle: bigint): { status: number; bytes: Uint8Array } {
+    const clib = this.requireCheckpointLib();
+    const outWritten = new BigUint64Array(1);
+    const outTotal = new BigUint64Array(1);
+    let buf = new Uint8Array(8192);
+    let status = clib.symbols.folio_checkpoint_export_manifest(
+      streamHandle,
+      0n,
+      bufPtr(buf),
+      buf.byteLength,
+      ptr(outWritten),
+      ptr(outTotal)
+    );
+    this.checkTrap("folio_checkpoint_export_manifest");
+    if (status === FOLIO_STATUS.ERR_BUFFER_TOO_SMALL) {
+      const total = u64ToSafeNumber(outTotal[0]!, "out_total_len");
+      buf = new Uint8Array(total);
+      status = clib.symbols.folio_checkpoint_export_manifest(
+        streamHandle,
+        0n,
+        bufPtr(buf),
+        buf.byteLength,
+        ptr(outWritten),
+        ptr(outTotal)
+      );
+      this.checkTrap("folio_checkpoint_export_manifest");
+    }
+    const written = u64ToSafeNumber(outWritten[0]!, "out_written");
+    return { status, bytes: buf.subarray(0, written) };
+  }
+
+  /** @internal */
+  rawCheckpointExportPart(streamHandle: bigint, partIndex: number): { status: number; bytes: Uint8Array } {
+    const clib = this.requireCheckpointLib();
+    const outWritten = new BigUint64Array(1);
+    const outTotal = new BigUint64Array(1);
+    let buf = new Uint8Array(65536);
+    let status = clib.symbols.folio_checkpoint_export_part(
+      streamHandle,
+      BigInt(partIndex),
+      0n,
+      bufPtr(buf),
+      buf.byteLength,
+      ptr(outWritten),
+      ptr(outTotal)
+    );
+    this.checkTrap("folio_checkpoint_export_part");
+    if (status === FOLIO_STATUS.ERR_BUFFER_TOO_SMALL) {
+      const total = u64ToSafeNumber(outTotal[0]!, "out_total_len");
+      buf = new Uint8Array(total);
+      status = clib.symbols.folio_checkpoint_export_part(
+        streamHandle,
+        BigInt(partIndex),
+        0n,
+        bufPtr(buf),
+        buf.byteLength,
+        ptr(outWritten),
+        ptr(outTotal)
+      );
+      this.checkTrap("folio_checkpoint_export_part");
+    }
+    const written = u64ToSafeNumber(outWritten[0]!, "out_written");
+    return { status, bytes: buf.subarray(0, written) };
+  }
+
+  /** @internal */
+  rawCheckpointImportBegin(
+    manifestJsonUtf8: Uint8Array,
+    optsJsonUtf8: Uint8Array
+  ): { status: number; streamHandle: bigint } {
+    const clib = this.requireCheckpointLib();
+    const outStream = new BigUint64Array(1);
+    const status = clib.symbols.folio_checkpoint_import_begin(
+      bufPtr(manifestJsonUtf8),
+      manifestJsonUtf8.byteLength,
+      bufPtr(optsJsonUtf8),
+      optsJsonUtf8.byteLength,
+      ptr(outStream)
+    );
+    this.checkTrap("folio_checkpoint_import_begin");
+    return { status, streamHandle: outStream[0]! };
+  }
+
+  /** @internal */
+  rawCheckpointImportPart(
+    streamHandle: bigint,
+    partIndex: number,
+    partIdUtf8: Uint8Array,
+    data: Uint8Array
+  ): number {
+    const clib = this.requireCheckpointLib();
+    const status = clib.symbols.folio_checkpoint_import_part(
+      streamHandle,
+      BigInt(partIndex),
+      bufPtr(partIdUtf8),
+      partIdUtf8.byteLength,
+      bufPtr(data),
+      data.byteLength
+    );
+    this.checkTrap("folio_checkpoint_import_part");
+    return status;
+  }
+
+  /** @internal */
+  rawCheckpointImportFinish(streamHandle: bigint): { status: number; replicaHandle: bigint } {
+    const clib = this.requireCheckpointLib();
+    const outReplica = new BigUint64Array(1);
+    const status = clib.symbols.folio_checkpoint_import_finish(streamHandle, ptr(outReplica));
+    this.checkTrap("folio_checkpoint_import_finish");
+    return { status, replicaHandle: outReplica[0]! };
+  }
+
+  /** @internal */
+  rawCheckpointClose(streamHandle: bigint): number {
+    const clib = this.requireCheckpointLib();
+    const status = clib.symbols.folio_checkpoint_close(streamHandle);
+    this.checkTrap("folio_checkpoint_close");
+    return status;
+  }
+
+  /** @internal */
+  rawExchangeOpen(cfgJsonUtf8: Uint8Array): { status: number; handle: bigint } {
+    const rlib = this.requireReplicationLib();
+    const outHandle = new BigUint64Array(1);
+    const status = rlib.symbols.folio_exchange_open(
+      bufPtr(cfgJsonUtf8),
+      cfgJsonUtf8.byteLength,
+      ptr(outHandle)
+    );
+    this.checkTrap("folio_exchange_open");
+    return { status, handle: outHandle[0]! };
+  }
+
+  /** @internal */
+  rawExchangeReceive(handle: bigint, bytes: Uint8Array): number {
+    const rlib = this.requireReplicationLib();
+    const status = rlib.symbols.folio_exchange_receive(handle, bufPtr(bytes), bytes.byteLength);
+    this.checkTrap("folio_exchange_receive");
+    return status;
+  }
+
+  /** @internal */
+  rawExchangeNext(handle: bigint, maxBytes: number): { status: number; bytes: Uint8Array } {
+    const rlib = this.requireReplicationLib();
+    const outWritten = new BigUint64Array(1);
+    const outTotal = new BigUint64Array(1);
+    let buf = new Uint8Array(8192);
+    let status = rlib.symbols.folio_exchange_next(
+      handle,
+      BigInt(maxBytes),
+      bufPtr(buf),
+      buf.byteLength,
+      ptr(outWritten),
+      ptr(outTotal)
+    );
+    this.checkTrap("folio_exchange_next");
+    if (status === FOLIO_STATUS.ERR_BUFFER_TOO_SMALL) {
+      const total = u64ToSafeNumber(outTotal[0]!, "out_total_len");
+      buf = new Uint8Array(total);
+      status = rlib.symbols.folio_exchange_next(
+        handle,
+        BigInt(maxBytes),
+        bufPtr(buf),
+        buf.byteLength,
+        ptr(outWritten),
+        ptr(outTotal)
+      );
+      this.checkTrap("folio_exchange_next");
+    }
+    const written = u64ToSafeNumber(outWritten[0]!, "out_written");
+    return { status, bytes: buf.subarray(0, written) };
+  }
+
+  /** @internal */
+  rawExchangeProvide(handle: bigint, inputJsonUtf8: Uint8Array): number {
+    const rlib = this.requireReplicationLib();
+    const status = rlib.symbols.folio_exchange_provide(
+      handle,
+      bufPtr(inputJsonUtf8),
+      inputJsonUtf8.byteLength
+    );
+    this.checkTrap("folio_exchange_provide");
+    return status;
+  }
+
+  /** @internal */
+  rawExchangeCancel(handle: bigint, reasonUtf8: Uint8Array): number {
+    const rlib = this.requireReplicationLib();
+    const status = rlib.symbols.folio_exchange_cancel(
+      handle,
+      bufPtr(reasonUtf8),
+      reasonUtf8.byteLength
+    );
+    this.checkTrap("folio_exchange_cancel");
+    return status;
+  }
+
+  /** @internal */
+  rawExchangeProgress(handle: bigint): { status: number; bytes: Uint8Array } {
+    const rlib = this.requireReplicationLib();
+    const outWritten = new BigUint64Array(1);
+    const outTotal = new BigUint64Array(1);
+    let buf = new Uint8Array(4096);
+    let status = rlib.symbols.folio_exchange_progress(
+      handle,
+      0n,
+      bufPtr(buf),
+      buf.byteLength,
+      ptr(outWritten),
+      ptr(outTotal)
+    );
+    this.checkTrap("folio_exchange_progress");
+    if (status === FOLIO_STATUS.ERR_BUFFER_TOO_SMALL) {
+      const total = u64ToSafeNumber(outTotal[0]!, "out_total_len");
+      buf = new Uint8Array(total);
+      status = rlib.symbols.folio_exchange_progress(
+        handle,
+        0n,
+        bufPtr(buf),
+        buf.byteLength,
+        ptr(outWritten),
+        ptr(outTotal)
+      );
+      this.checkTrap("folio_exchange_progress");
+    }
+    const written = u64ToSafeNumber(outWritten[0]!, "out_written");
+    return { status, bytes: buf.subarray(0, written) };
+  }
+
+  /** @internal */
+  rawExchangeClose(handle: bigint): number {
+    const rlib = this.requireReplicationLib();
+    const status = rlib.symbols.folio_exchange_close(handle);
+    this.checkTrap("folio_exchange_close");
+    return status;
+  }
+
   close(): void {
     if (this.closed) {
       return;
     }
     this.closed = true;
+    this.deltaLib?.close();
+    this.checkpointLib?.close();
+    this.replicationLib?.close();
+    this.deltaLib = null;
+    this.checkpointLib = null;
+    this.replicationLib = null;
     this.lib.close();
   }
 }

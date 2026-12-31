@@ -80,4 +80,77 @@ CREATE TABLE IF NOT EXISTS audit_log (
   detail TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp DESC);
+
+CREATE TABLE IF NOT EXISTS space_v2_meta (
+  space TEXT PRIMARY KEY REFERENCES spaces(space) ON DELETE CASCADE,
+  v2_enabled INTEGER NOT NULL DEFAULT 0 CHECK(v2_enabled IN (0, 1)),
+  checkpoint_revision INTEGER NOT NULL DEFAULT 0,
+  latest_checkpoint_id TEXT,
+  backup_expires_at INTEGER,
+  remote_writes_frozen INTEGER NOT NULL DEFAULT 0 CHECK(remote_writes_frozen IN (0, 1)),
+  last_mode_transition_at INTEGER,
+  last_recovery_source TEXT
+);
+
+CREATE TABLE IF NOT EXISTS space_grants (
+  grant_id TEXT PRIMARY KEY,
+  space TEXT NOT NULL REFERENCES spaces(space) ON DELETE CASCADE,
+  device_id TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  issuer TEXT NOT NULL DEFAULT 'admin',
+  app TEXT NOT NULL DEFAULT 'folio',
+  scopes_json TEXT NOT NULL DEFAULT '["*"]',
+  operations_json TEXT NOT NULL DEFAULT '["read","write","checkpoint","delete"]',
+  token_hash TEXT NOT NULL UNIQUE,
+  policy_epoch INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER,
+  revoked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_space_grants_space ON space_grants(space);
+
+CREATE TABLE IF NOT EXISTS space_checkpoints (
+  space TEXT NOT NULL REFERENCES spaces(space) ON DELETE CASCADE,
+  checkpoint_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  scope TEXT NOT NULL,
+  format_epoch INTEGER NOT NULL,
+  policy_epoch INTEGER NOT NULL,
+  request_id TEXT NOT NULL,
+  manifest_json TEXT NOT NULL,
+  required_blocks_json TEXT NOT NULL,
+  signer TEXT NOT NULL,
+  published_by_grant TEXT NOT NULL,
+  published_by_actor TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (space, checkpoint_id),
+  UNIQUE (space, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_space_checkpoints_space_rev ON space_checkpoints(space, revision DESC);
+
+CREATE TABLE IF NOT EXISTS checkpoint_requests (
+  space TEXT NOT NULL REFERENCES spaces(space) ON DELETE CASCADE,
+  request_id TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  status_code INTEGER NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (space, request_id)
+);
+
+CREATE TABLE IF NOT EXISTS list_cursors (
+  cursor TEXT PRIMARY KEY,
+  space TEXT NOT NULL REFERENCES spaces(space) ON DELETE CASCADE,
+  tenant TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  grant_id TEXT NOT NULL,
+  policy_epoch INTEGER NOT NULL,
+  cut_seq INTEGER NOT NULL,
+  last_seq INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_list_cursors_expires ON list_cursors(expires_at);
+CREATE INDEX IF NOT EXISTS idx_list_cursors_grant ON list_cursors(grant_id);
 """

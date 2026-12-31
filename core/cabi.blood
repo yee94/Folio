@@ -2,12 +2,46 @@ namespace folio
 
 priv struct Instance {
     sip_key: std.crypto.SipKey
+    format_epoch: u64
     committed: State
+    head_op_ids: std.SecureMap<str, str>
+    op_digests: std.SecureMap<str, str>
+    pruned_floor: std.SecureMap<str, u64>
+    conflict_keys: u64
     pending_state: Option<State>
+    pending_delta: Option<PendingDelta>
     last_result: Option<std.bytes.Bytes>
     cached_state_json: Option<std.bytes.Bytes>
     cached_progress_json: Option<std.bytes.Bytes>
     committed_batches: u64
+    tx_counter: u64
+    last_committed_batch: str
+}
+
+priv fn new_instance(
+    sip_key: std.crypto.SipKey,
+    format_epoch: u64,
+    move committed: State,
+    move pruned_floor: std.SecureMap<str, u64>,
+) -> Instance {
+    let (head_op_ids, op_digests, conflict_keys) = build_head_indices(committed, sip_key)
+    Instance {
+        sip_key: sip_key
+        format_epoch: format_epoch
+        committed: move committed
+        head_op_ids: move head_op_ids
+        op_digests: move op_digests
+        pruned_floor: move pruned_floor
+        conflict_keys: conflict_keys
+        pending_state: .None
+        pending_delta: .None
+        last_result: .None
+        cached_state_json: .None
+        cached_progress_json: .None
+        committed_batches: 0
+        tx_counter: 0
+        last_committed_batch: ""
+    }
 }
 
 priv fn make_sip_key() -> std.crypto.SipKey needs { std.sys.Random } {
@@ -47,11 +81,16 @@ priv fn copy_chunk(
 pub fn folio_abi_major() -> u32 { 1 }
 
 @export("folio_abi_minor")
-pub fn folio_abi_minor() -> u32 { 0 }
+pub fn folio_abi_minor() -> u32 { 1 }
 
 @export("folio_capabilities")
 pub fn folio_capabilities() -> u64 {
-    FOLIO_CAP_JSON_REDUCE | FOLIO_CAP_INSTANCE_TX | FOLIO_CAP_CHUNKED_READ
+    FOLIO_CAP_JSON_REDUCE
+        | FOLIO_CAP_INSTANCE_TX
+        | FOLIO_CAP_CHUNKED_READ
+        | FOLIO_CAP_DELTA_TX
+        | FOLIO_CAP_CHECKPOINT_STREAM
+        | FOLIO_CAP_REPLICATION
 }
 
 @export("folio_reduce_json")
@@ -81,15 +120,12 @@ pub fn folio_open(scope: [u8], mut out_handle: u64) -> i32 {
         std.Malformed { .. } => return FOLIO_ERR_INVALID_ARG
     }
     let sip_key = provide { std.sys.Random.Live } { make_sip_key() }
-    let inst = Instance {
-        sip_key: sip_key
-        committed: State.empty(scope_str, sip_key)
-        pending_state: .None
-        last_result: .None
-        cached_state_json: .None
-        cached_progress_json: .None
-        committed_batches: 0
-    }
+    let inst = new_instance(
+        sip_key,
+        1,
+        State.empty(scope_str, sip_key),
+        std.SecureMap.with_key<str, u64>(sip_key),
+    )
     match std.hot.try_box_new_shared(move inst) {
         .Ok(h) => {
             out_handle = h
@@ -111,14 +147,73 @@ pub fn folio_open_with_state(state_json: [u8], mut out_handle: u64) -> i32 {
         .Ok(s) => s
         .Err(e) => return e.code
     }
-    let inst = Instance {
-        sip_key: sip_key
-        committed: move valid_st
-        pending_state: .None
-        last_result: .None
-        cached_state_json: .None
-        cached_progress_json: .None
-        committed_batches: 0
+    let inst = new_instance(
+        sip_key,
+        1,
+        move valid_st,
+        std.SecureMap.with_key<str, u64>(sip_key),
+    )
+    match std.hot.try_box_new_shared(move inst) {
+        .Ok(h) => {
+            out_handle = h
+            FOLIO_OK
+        }
+        .Err(_) => FOLIO_ERR_INTERNAL
+    }
+}
+
+@export("folio_restore_delta")
+pub fn folio_restore_delta(req_json: [u8], mut out_handle: u64) -> i32 {
+    out_handle = 0
+    let sip_key = provide { std.sys.Random.Live } { make_sip_key() }
+    let parsed_res: Result<RestoreDeltaRequest, ReduceError> = try {
+        parse_restore_delta_request(req_json, sip_key)?
+    }
+    let req = match move parsed_res {
+        .Ok(r) => r
+        .Err(e) => return e.code
+    }
+    let base_res: Result<State, ReduceError> = try {
+        if req.state is .Some(st) {
+            normalize_and_validate_state(move st, sip_key)?
+        } else {
+            State.empty(req.scope, sip_key)
+        }
+    }
+    let valid_st = match move base_res {
+        .Ok(s) => s
+        .Err(e) => return e.code
+    }
+    let inst = new_instance(sip_key, req.format_epoch, move valid_st, move req.pruned_floor)
+    if !req.tail.is_empty() {
+        let dreq = DeltaRequest {
+            batch_id: ""
+            expected_vector: .None
+            ops: move req.tail
+        }
+        let stage_res: Result<PendingDelta, DeltaError> = try {
+            stage_delta(
+                inst.committed,
+                inst.head_op_ids,
+                inst.op_digests,
+                inst.pruned_floor,
+                move dreq,
+                1,
+                inst.sip_key,
+            )?
+        }
+        match move stage_res {
+            .Ok(delta) => {
+                apply_pending_delta(
+                    mut inst.committed,
+                    mut inst.head_op_ids,
+                    mut inst.op_digests,
+                    mut inst.conflict_keys,
+                    move delta,
+                )
+            }
+            .Err(err) => return err.code
+        }
     }
     match std.hot.try_box_new_shared(move inst) {
         .Ok(h) => {
@@ -126,6 +221,87 @@ pub fn folio_open_with_state(state_json: [u8], mut out_handle: u64) -> i32 {
             FOLIO_OK
         }
         .Err(_) => FOLIO_ERR_INTERNAL
+    }
+}
+
+@export("folio_submit_delta")
+pub fn folio_submit_delta(
+    handle: u64,
+    req_json: [u8],
+    mut out_total_len: u64,
+) -> i32 {
+    out_total_len = 0
+    match move std.hot.try_box_claim<Instance>(handle) {
+        .Claimed(inst) => {
+            let code: i32 = if inst.pending_state.is_some() || inst.pending_delta.is_some() {
+                FOLIO_ERR_PENDING_EXISTS
+            } else {
+                inst.cached_progress_json = .None
+                inst.tx_counter += 1
+                let tx_seq = inst.tx_counter
+                let res: Result<PendingDelta, DeltaError> = try {
+                    let req = parse_delta_request(req_json, inst.sip_key)?
+                    stage_delta(
+                        inst.committed,
+                        inst.head_op_ids,
+                        inst.op_digests,
+                        inst.pruned_floor,
+                        move req,
+                        tx_seq,
+                        inst.sip_key,
+                    )?
+                }
+                match move res {
+                    .Ok(delta) => {
+                        let encoded = encode_delta_candidate(inst.committed.scope, delta)
+                        out_total_len = encoded.len()
+                        inst.pending_delta = .Some(move delta)
+                        inst.last_result = .Some(move encoded)
+                        FOLIO_OK
+                    }
+                    .Err(err) => {
+                        let encoded = encode_delta_error(err)
+                        out_total_len = encoded.len()
+                        inst.last_result = .Some(move encoded)
+                        err.code
+                    }
+                }
+            }
+            std.hot.box_put(handle, move inst)
+            code
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_read_key")
+pub fn folio_read_key(
+    handle: u64,
+    key: [u8],
+    offset: u64,
+    mut out: [u8],
+    mut out_written: u64,
+    mut out_total_len: u64,
+) -> i32 {
+    out_written = 0
+    out_total_len = 0
+    let key_str = std.text.from_utf8_slice(key) catch {
+        std.Malformed { .. } => return FOLIO_ERR_INVALID_ARG
+    }
+    match move std.hot.try_box_claim<Instance>(handle) {
+        .Claimed(inst) => {
+            let encoded = if inst.committed.heads.get_view_str(key_str) is .Some(v) {
+                encode_key_heads_found(key_str, v)
+            } else {
+                encode_key_heads_missing(key_str)
+            }
+            let code = copy_chunk(encoded.view_of(), offset, mut out, mut out_written, mut out_total_len)
+            std.hot.box_put(handle, move inst)
+            code
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
     }
 }
 
@@ -138,7 +314,7 @@ pub fn folio_submit_batch(
     out_total_len = 0
     match move std.hot.try_box_claim<Instance>(handle) {
         .Claimed(inst) => {
-            let code: i32 = if inst.pending_state.is_some() {
+            let code: i32 = if inst.pending_state.is_some() || inst.pending_delta.is_some() {
                 FOLIO_ERR_PENDING_EXISTS
             } else {
                 inst.cached_progress_json = .None
@@ -170,8 +346,7 @@ pub fn folio_submit_batch(
     }
 }
 
-@export("folio_read_result")
-pub fn folio_read_result(
+pub fn read_result_impl(
     handle: u64,
     offset: u64,
     mut out: [u8],
@@ -195,21 +370,64 @@ pub fn folio_read_result(
     }
 }
 
+@export("folio_read_result")
+pub fn folio_read_result(
+    handle: u64,
+    offset: u64,
+    mut out: [u8],
+    mut out_written: u64,
+    mut out_total_len: u64,
+) -> i32 {
+    read_result_impl(handle, offset, mut out, mut out_written, mut out_total_len)
+}
+
 @export("folio_commit")
 pub fn folio_commit(handle: u64) -> i32 {
     match move std.hot.try_box_claim<Instance>(handle) {
         .Claimed(inst) => {
-            let staged = std.mem.replace(mut inst.pending_state, .None)
-            let code: i32 = match move staged {
-                .Some(next_st) => {
-                    inst.committed = move next_st
+            let staged_delta = std.mem.replace(mut inst.pending_delta, .None)
+            let code: i32 = match move staged_delta {
+                .Some(delta) => {
+                    let batch_id = delta.batch_id.clone()
+                    apply_pending_delta(
+                        mut inst.committed,
+                        mut inst.head_op_ids,
+                        mut inst.op_digests,
+                        mut inst.conflict_keys,
+                        move delta,
+                    )
                     inst.last_result = .None
                     inst.cached_state_json = .None
                     inst.cached_progress_json = .None
                     inst.committed_batches += 1
+                    if !batch_id.is_empty() {
+                        inst.last_committed_batch = move batch_id
+                    }
                     FOLIO_OK
                 }
-                .None => FOLIO_ERR_NO_PENDING
+                .None => {
+                    let staged = std.mem.replace(mut inst.pending_state, .None)
+                    match move staged {
+                        .Some(next_st) => {
+                            let (new_ids, new_digests, new_conflicts) = build_head_indices(next_st, inst.sip_key)
+                            inst.committed = move next_st
+                            inst.head_op_ids = move new_ids
+                            // Merge head digests into op_digests
+                            let d_keys = new_digests.keys_view()
+                            let d_vals = new_digests.values_view()
+                            for i in 0..d_keys.len() {
+                                inst.op_digests.insert(d_keys[i].clone(), d_vals[i].clone())
+                            }
+                            inst.conflict_keys = new_conflicts
+                            inst.last_result = .None
+                            inst.cached_state_json = .None
+                            inst.cached_progress_json = .None
+                            inst.committed_batches += 1
+                            FOLIO_OK
+                        }
+                        .None => FOLIO_ERR_NO_PENDING
+                    }
+                }
             }
             std.hot.box_put(handle, move inst)
             code
@@ -224,6 +442,7 @@ pub fn folio_abort(handle: u64) -> i32 {
     match move std.hot.try_box_claim<Instance>(handle) {
         .Claimed(inst) => {
             inst.pending_state = .None
+            inst.pending_delta = .None
             inst.last_result = .None
             inst.cached_progress_json = .None
             std.hot.box_put(handle, move inst)
@@ -234,8 +453,7 @@ pub fn folio_abort(handle: u64) -> i32 {
     }
 }
 
-@export("folio_read_state")
-pub fn folio_read_state(
+pub fn read_state_impl(
     handle: u64,
     offset: u64,
     mut out: [u8],
@@ -262,8 +480,18 @@ pub fn folio_read_state(
     }
 }
 
-@export("folio_read_progress")
-pub fn folio_read_progress(
+@export("folio_read_state")
+pub fn folio_read_state(
+    handle: u64,
+    offset: u64,
+    mut out: [u8],
+    mut out_written: u64,
+    mut out_total_len: u64,
+) -> i32 {
+    read_state_impl(handle, offset, mut out, mut out_written, mut out_total_len)
+}
+
+pub fn read_progress_impl(
     handle: u64,
     offset: u64,
     mut out: [u8],
@@ -275,8 +503,15 @@ pub fn folio_read_progress(
     match move std.hot.try_box_claim<Instance>(handle) {
         .Claimed(inst) => {
             if inst.cached_progress_json.is_none() {
+                let is_pending = inst.pending_state.is_some() || inst.pending_delta.is_some()
                 inst.cached_progress_json = .Some(
-                    encode_progress(inst.committed, inst.pending_state.is_some(), inst.committed_batches)
+                    encode_progress(
+                        inst.committed,
+                        inst.conflict_keys,
+                        is_pending,
+                        inst.committed_batches,
+                        inst.last_committed_batch,
+                    )
                 )
             }
             let code: i32 = if inst.cached_progress_json is .Some(buf) {
@@ -292,9 +527,389 @@ pub fn folio_read_progress(
     }
 }
 
+@export("folio_read_progress")
+pub fn folio_read_progress(
+    handle: u64,
+    offset: u64,
+    mut out: [u8],
+    mut out_written: u64,
+    mut out_total_len: u64,
+) -> i32 {
+    read_progress_impl(handle, offset, mut out, mut out_written, mut out_total_len)
+}
+
 @export("folio_close")
 pub fn folio_close(handle: u64) -> i32 {
     if std.hot.try_box_drop<Instance>(handle) {
+        FOLIO_OK
+    } else {
+        FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+priv enum CheckpointStreamBox {
+    Export(CheckpointExportStream)
+    Import(CheckpointImportStream)
+}
+
+priv fn copy_oneshot(
+    code: i32,
+    encoded: std.bytes.Bytes,
+    mut out: [u8],
+    mut out_needed: u64,
+) -> i32 {
+    let needed = encoded.len()
+    out_needed = needed
+    if out.len() < needed {
+        return FOLIO_ERR_BUFFER_TOO_SMALL
+    }
+    let _ = std.slice.copy_from(mut out, encoded.view_of())
+    code
+}
+
+@export("folio_covers")
+pub fn folio_covers(
+    req_json: [u8],
+    mut out: [u8],
+    mut out_needed: u64,
+) -> i32 {
+    let sip_key = provide { std.sys.Random.Live } { make_sip_key() }
+    let (code, encoded) = covers_json_bytes(req_json, sip_key)
+    copy_oneshot(code, encoded, mut out, mut out_needed)
+}
+
+@export("folio_auth_sign")
+pub fn folio_auth_sign(
+    req_json: [u8],
+    mut out: [u8],
+    mut out_needed: u64,
+) -> i32 {
+    let (code, encoded) = provide { std.sys.Random.Live } {
+        let sip_key = make_sip_key()
+        auth_sign_json_bytes(req_json, sip_key)
+    }
+    copy_oneshot(code, encoded, mut out, mut out_needed)
+}
+
+@export("folio_auth_verify")
+pub fn folio_auth_verify(
+    req_json: [u8],
+    mut out: [u8],
+    mut out_needed: u64,
+) -> i32 {
+    let sip_key = provide { std.sys.Random.Live } { make_sip_key() }
+    let (code, encoded) = auth_verify_json_bytes(req_json, sip_key)
+    copy_oneshot(code, encoded, mut out, mut out_needed)
+}
+
+@export("folio_checkpoint_export_begin")
+pub fn folio_checkpoint_export_begin(
+    replica_handle: u64,
+    opts_json: [u8],
+    mut out_stream_handle: u64,
+    mut out_manifest_len: u64,
+) -> i32 {
+    out_stream_handle = 0
+    out_manifest_len = 0
+    match move std.hot.try_box_claim<Instance>(replica_handle) {
+        .Claimed(inst) => {
+            let res: Result<CheckpointExportStream, ReduceError> = try {
+                build_checkpoint_export(inst.committed, inst.format_epoch, opts_json)?
+            }
+            std.hot.box_put(replica_handle, move inst)
+            match move res {
+                .Ok(stream) => {
+                    let mlen = stream.manifest_json.len()
+                    match std.hot.try_box_new_shared(CheckpointStreamBox.Export(move stream)) {
+                        .Ok(sh) => {
+                            out_stream_handle = sh
+                            out_manifest_len = mlen
+                            FOLIO_OK
+                        }
+                        .Err(_) => FOLIO_ERR_INTERNAL
+                    }
+                }
+                .Err(e) => e.code
+            }
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_checkpoint_export_manifest")
+pub fn folio_checkpoint_export_manifest(
+    stream_handle: u64,
+    offset: u64,
+    mut out: [u8],
+    mut out_written: u64,
+    mut out_total_len: u64,
+) -> i32 {
+    out_written = 0
+    out_total_len = 0
+    match move std.hot.try_box_claim<CheckpointStreamBox>(stream_handle) {
+        .Claimed(box_val) => {
+            let code: i32 = match box_val {
+                .Export(s) => copy_chunk(s.manifest_json.view_of(), offset, mut out, mut out_written, mut out_total_len)
+                .Import(_) => FOLIO_ERR_INVALID_HANDLE
+            }
+            std.hot.box_put(stream_handle, move box_val)
+            code
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_checkpoint_export_part")
+pub fn folio_checkpoint_export_part(
+    stream_handle: u64,
+    part_index: u64,
+    offset: u64,
+    mut out: [u8],
+    mut out_written: u64,
+    mut out_total_len: u64,
+) -> i32 {
+    out_written = 0
+    out_total_len = 0
+    match move std.hot.try_box_claim<CheckpointStreamBox>(stream_handle) {
+        .Claimed(box_val) => {
+            let code: i32 = match box_val {
+                .Export(s) => {
+                    if part_index >= s.parts.len() {
+                        FOLIO_ERR_INVALID_ARG
+                    } else {
+                        copy_chunk(s.parts[part_index].view_of(), offset, mut out, mut out_written, mut out_total_len)
+                    }
+                }
+                .Import(_) => FOLIO_ERR_INVALID_HANDLE
+            }
+            std.hot.box_put(stream_handle, move box_val)
+            code
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_checkpoint_import_begin")
+pub fn folio_checkpoint_import_begin(
+    manifest_json: [u8],
+    opts_json: [u8],
+    mut out_stream_handle: u64,
+) -> i32 {
+    out_stream_handle = 0
+    let sip_key = provide { std.sys.Random.Live } { make_sip_key() }
+    let res: Result<CheckpointImportStream, ReduceError> = try {
+        begin_checkpoint_import(manifest_json, opts_json, sip_key)?
+    }
+    match move res {
+        .Ok(stream) => {
+            match std.hot.try_box_new_shared(CheckpointStreamBox.Import(move stream)) {
+                .Ok(sh) => {
+                    out_stream_handle = sh
+                    FOLIO_OK
+                }
+                .Err(_) => FOLIO_ERR_INTERNAL
+            }
+        }
+        .Err(e) => e.code
+    }
+}
+
+@export("folio_checkpoint_import_part")
+pub fn folio_checkpoint_import_part(
+    stream_handle: u64,
+    part_index: u64,
+    part_id: [u8],
+    data: [u8],
+) -> i32 {
+    let pid_str = std.text.from_utf8_slice(part_id) catch {
+        std.Malformed { .. } => return FOLIO_ERR_INVALID_ARG
+    }
+    match move std.hot.try_box_claim<CheckpointStreamBox>(stream_handle) {
+        .Claimed(box_val) => {
+            let (code, next_box): (i32, CheckpointStreamBox) = match move box_val {
+                .Import(s) => {
+                    let c = add_checkpoint_import_part(mut s, part_index, pid_str, data)
+                    (c, CheckpointStreamBox.Import(move s))
+                }
+                .Export(e) => (FOLIO_ERR_INVALID_HANDLE, CheckpointStreamBox.Export(move e))
+            }
+            std.hot.box_put(stream_handle, move next_box)
+            code
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_checkpoint_import_finish")
+pub fn folio_checkpoint_import_finish(
+    stream_handle: u64,
+    mut out_replica_handle: u64,
+) -> i32 {
+    out_replica_handle = 0
+    match move std.hot.try_box_claim<CheckpointStreamBox>(stream_handle) {
+        .Claimed(box_val) => {
+            let res: Result<(State, u64, std.crypto.SipKey), ReduceError> = match box_val {
+                .Import(s) => try {
+                    let st = finish_checkpoint_import(s)?
+                    (move st, s.manifest.format_epoch, s.sip_key)
+                }
+                .Export(_) => .Err(ReduceError { code: FOLIO_ERR_INVALID_HANDLE, msg: "not an import stream" })
+            }
+            std.hot.box_put(stream_handle, move box_val)
+            match move res {
+                .Ok((st, fe, sip_key)) => {
+                    let pruned = st.vector.clone()
+                    let inst = new_instance(sip_key, fe, move st, move pruned)
+                    match std.hot.try_box_new_shared(move inst) {
+                        .Ok(rh) => {
+                            out_replica_handle = rh
+                            FOLIO_OK
+                        }
+                        .Err(_) => FOLIO_ERR_INTERNAL
+                    }
+                }
+                .Err(e) => e.code
+            }
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_checkpoint_close")
+pub fn folio_checkpoint_close(stream_handle: u64) -> i32 {
+    if std.hot.try_box_drop<CheckpointStreamBox>(stream_handle) {
+        FOLIO_OK
+    } else {
+        FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_exchange_open")
+pub fn folio_exchange_open(
+    cfg_json: [u8],
+    mut out_handle: u64,
+) -> i32 {
+    out_handle = 0
+    let sip_key = provide { std.sys.Random.Live } { make_sip_key() }
+    let res: Result<ExchangeState, ReduceError> = try {
+        open_exchange_state(cfg_json, sip_key)?
+    }
+    match move res {
+        .Ok(ex) => {
+            match std.hot.try_box_new_shared(move ex) {
+                .Ok(h) => {
+                    out_handle = h
+                    FOLIO_OK
+                }
+                .Err(_) => FOLIO_ERR_INTERNAL
+            }
+        }
+        .Err(e) => e.code
+    }
+}
+
+@export("folio_exchange_receive")
+pub fn folio_exchange_receive(
+    handle: u64,
+    bytes: [u8],
+) -> i32 {
+    match move std.hot.try_box_claim<ExchangeState>(handle) {
+        .Claimed(ex) => {
+            let code = exchange_receive_bytes(mut ex, bytes)
+            std.hot.box_put(handle, move ex)
+            code
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_exchange_next")
+pub fn folio_exchange_next(
+    handle: u64,
+    max_bytes: u64,
+    mut out: [u8],
+    mut out_written: u64,
+    mut out_total_len: u64,
+) -> i32 {
+    out_written = 0
+    out_total_len = 0
+    match move std.hot.try_box_claim<ExchangeState>(handle) {
+        .Claimed(ex) => {
+            let code = exchange_next_action(mut ex, max_bytes, mut out, mut out_written, mut out_total_len)
+            std.hot.box_put(handle, move ex)
+            code
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_exchange_provide")
+pub fn folio_exchange_provide(
+    handle: u64,
+    input_json: [u8],
+) -> i32 {
+    match move std.hot.try_box_claim<ExchangeState>(handle) {
+        .Claimed(ex) => {
+            let code = exchange_provide_json(mut ex, input_json)
+            std.hot.box_put(handle, move ex)
+            code
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_exchange_cancel")
+pub fn folio_exchange_cancel(
+    handle: u64,
+    reason: [u8],
+) -> i32 {
+    let r_str = std.text.from_utf8_slice(reason) catch {
+        std.Malformed { .. } => return FOLIO_ERR_INVALID_ARG
+    }
+    match move std.hot.try_box_claim<ExchangeState>(handle) {
+        .Claimed(ex) => {
+            let code = exchange_cancel(mut ex, r_str)
+            std.hot.box_put(handle, move ex)
+            code
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_exchange_progress")
+pub fn folio_exchange_progress(
+    handle: u64,
+    offset: u64,
+    mut out: [u8],
+    mut out_written: u64,
+    mut out_total_len: u64,
+) -> i32 {
+    out_written = 0
+    out_total_len = 0
+    match move std.hot.try_box_claim<ExchangeState>(handle) {
+        .Claimed(ex) => {
+            let encoded = encode_exchange_progress(ex)
+            let code = copy_chunk(encoded.view_of(), offset, mut out, mut out_written, mut out_total_len)
+            std.hot.box_put(handle, move ex)
+            code
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_exchange_close")
+pub fn folio_exchange_close(handle: u64) -> i32 {
+    if std.hot.try_box_drop<ExchangeState>(handle) {
         FOLIO_OK
     } else {
         FOLIO_ERR_INVALID_HANDLE

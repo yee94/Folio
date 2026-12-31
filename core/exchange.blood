@@ -1,0 +1,1074 @@
+namespace folio
+
+pub const EXCHANGE_PROTOCOL_VERSION: u64 = 1
+pub const DEFAULT_MAX_FRAME_BYTES: u64 = 65536
+pub const DEFAULT_MAX_BATCH_BYTES: u64 = 262144
+pub const HARD_MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024
+
+pub struct SeqRange {
+    pub actor: str
+    pub from_inclusive: u64
+    pub through_inclusive: u64
+}
+
+pub struct ExchangeChunkSlot {
+    pub part_id: str
+    pub data_b64: str
+    pub received: bool
+}
+
+pub struct ExchangeState {
+    pub sip_key: std.crypto.SipKey
+    pub scope: str
+    pub format_epoch: u64
+    pub transfer_id: str
+    pub role: str
+    pub local_max_frame: u64
+    pub local_max_batch: u64
+    pub neg_max_frame: u64
+    pub neg_max_batch: u64
+    pub policy_epoch: u64
+    pub grant_ref: str
+    pub read_only_partial: bool
+    pub applied_vector: std.SecureMap<str, u64>
+    pub peer_vector: std.SecureMap<str, u64>
+    pub available_ranges: Vec<SeqRange>
+    pub pruned_floor: std.SecureMap<str, u64>
+    pub checkpoint_id: str
+    pub hello_sent: bool
+    pub hello_received: bool
+    pub coverage_sent: bool
+    pub peer_coverage_received: bool
+    pub cancelled: bool
+    pub cancel_reason: str
+    pub failed: bool
+    pub rx_buf: std.bytes.Bytes
+    pub action_queue: Vec<std.bytes.Bytes>
+    pub items_sent: u64
+    pub items_received: u64
+    pub items_applied: u64
+    pub bytes_sent: u64
+    pub bytes_received: u64
+    pub conflicts: u64
+    pub gaps: Vec<MissingDep>
+    pub independently_recoverable: bool
+    pub saved: bool
+    pub pending_manifest_raw: str
+    pub pending_chunks: Vec<ExchangeChunkSlot>
+}
+
+priv fn parse_ranges_array(node: std.json.DocNode, ctx: str) -> Vec<SeqRange> fails { ReduceError } {
+    if !node.is_array() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "expected array for $ctx" }
+    }
+    let out: Vec<SeqRange> = Vec.with_capacity(node.len())
+    let it = node.elems()
+    while it.next(node) is .Some(el) {
+        if !el.is_object() {
+            fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "range must be object in $ctx" }
+        }
+        let actor = parse_req_str(el, "actor", ctx)?
+        let .Some(fn_n) = el.get("fromInclusive") else {
+            fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing fromInclusive in $ctx" }
+        }
+        let .Some(tn_n) = el.get("throughInclusive") else {
+            fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "missing throughInclusive in $ctx" }
+        }
+        let from_inc = parse_u64_counter(fn_n, "$ctx.fromInclusive")?
+        let through_inc = parse_u64_counter(tn_n, "$ctx.throughInclusive")?
+        if from_inc == 0 || through_inc < from_inc {
+            fail ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "invalid range bounds in $ctx" }
+        }
+        out.push(SeqRange { actor: move actor, from_inclusive: from_inc, through_inclusive: through_inc })
+    }
+    out
+}
+
+priv fn write_ranges_array(mut w: std.json.Writer, ranges: Vec<SeqRange>) {
+    w.begin_array()
+    for i in 0..ranges.len() {
+        w.begin_object()
+        w.field_str("actor", ranges[i].actor)
+        w.field_u64("fromInclusive", ranges[i].from_inclusive)
+        w.field_u64("throughInclusive", ranges[i].through_inclusive)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_missing_array(mut w: std.json.Writer, missing: Vec<MissingDep>) {
+    w.begin_array()
+    for i in 0..missing.len() {
+        w.begin_object()
+        w.field_str("actor", missing[i].actor)
+        w.field_u64("from", missing[i].from)
+        w.field_u64("through", missing[i].through)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn frame_envelope(env_json: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4 + env_json.len())
+    out.push_u32_be(env_json.len().to_u32())
+    out.push_bytes(env_json)
+    out
+}
+
+priv fn enqueue_send_envelope(mut ex: ExchangeState, env_type: str, payload_raw: str) {
+    let w = std.json.Writer.with_capacity(128 + payload_raw.len())
+    w.begin_object()
+    w.field_u64("version", EXCHANGE_PROTOCOL_VERSION)
+    w.field_str("type", env_type)
+    w.field_str("scope", ex.scope)
+    w.field_str("transferId", ex.transfer_id)
+    w.field_u64("policyEpoch", ex.policy_epoch)
+    w.field_raw("payload", payload_raw) catch {
+        std.json.Bad { .. } => {
+            w.key("payload")
+            w.begin_object()
+            w.end_object()
+        }
+    }
+    w.end_object()
+    let env_bytes = w.finish_bytes()
+    let framed = frame_envelope(env_bytes.view_of())
+    let flen = framed.len()
+    ex.bytes_sent += flen
+    let b64 = std.enc.base64_str(framed.view_of(), .Standard)
+
+    let act = std.json.Writer.with_capacity(64 + b64.len())
+    act.begin_object()
+    act.field_str("action", "send")
+    act.field_str("envelopeType", env_type)
+    act.field_str("frameBase64", b64)
+    act.field_u64("byteLength", flen)
+    act.end_object()
+    ex.action_queue.push(act.finish_bytes())
+}
+
+priv fn enqueue_hello(mut ex: ExchangeState) {
+    if ex.hello_sent {
+        return
+    }
+    ex.hello_sent = true
+    let pw = std.json.Writer.with_capacity(160)
+    pw.begin_object()
+    pw.key("versions")
+    pw.begin_array()
+    pw.u64(EXCHANGE_PROTOCOL_VERSION)
+    pw.end_array()
+    pw.key("features")
+    pw.begin_array()
+    pw.str("delta")
+    pw.str("checkpoint")
+    pw.str("auth")
+    pw.end_array()
+    pw.field_u64("maxFrameBytes", ex.local_max_frame)
+    pw.field_u64("maxBatchBytes", ex.local_max_batch)
+    pw.field_str("grantRef", ex.grant_ref)
+    pw.end_object()
+    enqueue_send_envelope(mut ex, "hello", pw.finish())
+}
+
+priv fn enqueue_coverage(mut ex: ExchangeState) {
+    if ex.coverage_sent {
+        return
+    }
+    ex.coverage_sent = true
+    let pw = std.json.Writer.with_capacity(256)
+    pw.begin_object()
+    pw.field_str("scope", ex.scope)
+    pw.field_u64("formatEpoch", ex.format_epoch)
+    pw.key("applied")
+    write_counter_map(mut pw, ex.applied_vector)
+    pw.key("available")
+    write_ranges_array(mut pw, ex.available_ranges)
+    if !ex.checkpoint_id.is_empty() {
+        pw.field_str("checkpointId", ex.checkpoint_id)
+    }
+    pw.end_object()
+    enqueue_send_envelope(mut ex, "coverage", pw.finish())
+}
+
+priv fn enqueue_error_frame(mut ex: ExchangeState, code: str, message: str, retryable: bool, resume_hint: str) {
+    let pw = std.json.Writer.with_capacity(128)
+    pw.begin_object()
+    pw.field_str("code", code)
+    pw.field_str("message", message)
+    pw.field_bool("retryable", retryable)
+    if !resume_hint.is_empty() {
+        pw.field_str("resumeHint", resume_hint)
+    }
+    pw.end_object()
+    enqueue_send_envelope(mut ex, "error", pw.finish())
+
+    let aw = std.json.Writer.with_capacity(128)
+    aw.begin_object()
+    aw.field_str("action", "error")
+    aw.field_str("code", code)
+    aw.field_str("message", message)
+    aw.field_bool("retryable", retryable)
+    if !resume_hint.is_empty() {
+        aw.field_str("resumeHint", resume_hint)
+    }
+    aw.end_object()
+    ex.action_queue.push(aw.finish_bytes())
+}
+
+pub fn open_exchange_state(cfg_json: [u8], sip_key: std.crypto.SipKey) -> ExchangeState fails { ReduceError } {
+    let doc = std.json.Doc.parse_bytes(cfg_json) catch {
+        std.json.Bad { .. } => fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "malformed exchange config JSON" }
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "exchange config must be object" }
+    }
+    let scope = parse_req_str(root, "scope", "exchange")?
+    if scope.is_empty() {
+        fail ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "exchange scope must be nonempty" }
+    }
+    let format_epoch: u64 = if root.get("formatEpoch") is .Some(v) { parse_u64_counter(v, "formatEpoch")? } else { 1 }
+    let transfer_id = parse_req_str(root, "transferId", "exchange")?
+    let role = parse_req_str(root, "role", "exchange")?
+    if role != "initiator" && role != "responder" {
+        fail ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "exchange role must be 'initiator' or 'responder'" }
+    }
+    let max_frame: u64 = if root.get("maxFrameBytes") is .Some(v) {
+        let mf = parse_u64_counter(v, "maxFrameBytes")?
+        if mf < 128 || mf > HARD_MAX_FRAME_BYTES {
+            fail ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "maxFrameBytes out of range" }
+        }
+        mf
+    } else {
+        DEFAULT_MAX_FRAME_BYTES
+    }
+    let max_batch: u64 = if root.get("maxBatchBytes") is .Some(v) {
+        let mb = parse_u64_counter(v, "maxBatchBytes")?
+        if mb < 128 || mb > HARD_MAX_FRAME_BYTES {
+            fail ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "maxBatchBytes out of range" }
+        }
+        mb
+    } else {
+        DEFAULT_MAX_BATCH_BYTES
+    }
+    let policy_epoch: u64 = if root.get("policyEpoch") is .Some(v) {
+        parse_u64_counter(v, "policyEpoch")?
+    } else {
+        1
+    }
+    let grant_ref: str = if root.get("grantRef") is .Some(v) {
+        if v.as_str() is .Some(s) { s } else { "" }
+    } else {
+        ""
+    }
+    let read_only_partial: bool = if root.get("readOnlyPartial") is .Some(v) {
+        v.as_bool() ?? false
+    } else {
+        false
+    }
+    let applied_vector: std.SecureMap<str, u64> = if root.get("appliedVector") is .Some(v) {
+        if v.is_null() { std.SecureMap.with_key<str, u64>(sip_key) } else { parse_counter_map(v, sip_key, "appliedVector")? }
+    } else {
+        std.SecureMap.with_key<str, u64>(sip_key)
+    }
+    let available_ranges: Vec<SeqRange> = if root.get("availableRanges") is .Some(v) {
+        if v.is_null() { [] } else { parse_ranges_array(v, "availableRanges")? }
+    } else {
+        []
+    }
+    let pruned_floor: std.SecureMap<str, u64> = if root.get("prunedFloor") is .Some(v) {
+        if v.is_null() { std.SecureMap.with_key<str, u64>(sip_key) } else { parse_counter_map(v, sip_key, "prunedFloor")? }
+    } else {
+        std.SecureMap.with_key<str, u64>(sip_key)
+    }
+    let checkpoint_id: str = if root.get("checkpointId") is .Some(v) {
+        if v.as_str() is .Some(s) { s } else { "" }
+    } else {
+        ""
+    }
+
+    let ex = ExchangeState {
+        sip_key: sip_key
+        scope: move scope
+        format_epoch: format_epoch
+        transfer_id: move transfer_id
+        role: move role
+        local_max_frame: max_frame
+        local_max_batch: max_batch
+        neg_max_frame: max_frame
+        neg_max_batch: max_batch
+        policy_epoch: policy_epoch
+        grant_ref: move grant_ref
+        read_only_partial: read_only_partial
+        applied_vector: move applied_vector
+        peer_vector: std.SecureMap.with_key<str, u64>(sip_key)
+        available_ranges: move available_ranges
+        pruned_floor: move pruned_floor
+        checkpoint_id: move checkpoint_id
+        hello_sent: false
+        hello_received: false
+        coverage_sent: false
+        peer_coverage_received: false
+        cancelled: false
+        cancel_reason: ""
+        failed: false
+        rx_buf: std.bytes.Bytes.new()
+        action_queue: []
+        items_sent: 0
+        items_received: 0
+        items_applied: 0
+        bytes_sent: 0
+        bytes_received: 0
+        conflicts: 0
+        gaps: []
+        independently_recoverable: false
+        saved: true
+        pending_manifest_raw: ""
+        pending_chunks: []
+    }
+
+    if ex.role == "initiator" {
+        enqueue_hello(mut ex)
+    }
+    ex
+}
+
+priv fn handle_envelope(mut ex: ExchangeState, frame_bytes: [u8]) -> i32 {
+    let doc = std.json.Doc.parse_bytes(frame_bytes) catch {
+        std.json.Bad { .. } => {
+            ex.failed = true
+            enqueue_error_frame(mut ex, "malformed_json", "invalid envelope JSON", false, "")
+            return FOLIO_ERR_MALFORMED_JSON
+        }
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        ex.failed = true
+        enqueue_error_frame(mut ex, "malformed_json", "envelope must be object", false, "")
+        return FOLIO_ERR_MALFORMED_JSON
+    }
+    let ver: u64 = match root.get("version") {
+        .Some(v) => v.as_u64() ?? 0
+        .None => 0
+    }
+    if ver != EXCHANGE_PROTOCOL_VERSION {
+        ex.failed = true
+        enqueue_error_frame(mut ex, "unknown_version", "unsupported protocol version", false, "")
+        return FOLIO_ERR_UNSUPPORTED
+    }
+    let env_type: str = match root.get("type") {
+        .Some(t) => t.as_str() ?? ""
+        .None => ""
+    }
+    let scope: str = match root.get("scope") {
+        .Some(s) => s.as_str() ?? ""
+        .None => ""
+    }
+    if scope != ex.scope {
+        ex.failed = true
+        enqueue_error_frame(mut ex, "scope_mismatch", "envelope scope mismatch", false, "")
+        return FOLIO_ERR_SCOPE_MISMATCH
+    }
+    let p_epoch: u64 = match root.get("policyEpoch") {
+        .Some(pe) => pe.as_u64() ?? 0
+        .None => 0
+    }
+    if p_epoch != ex.policy_epoch {
+        ex.failed = true
+        enqueue_error_frame(mut ex, "policy_epoch_mismatch", "policyEpoch mismatch; authorization re-check required", false, "")
+        return FOLIO_ERR_UNAUTHORIZED
+    }
+    let .Some(payload) = root.get("payload") else {
+        ex.failed = true
+        enqueue_error_frame(mut ex, "malformed_json", "missing envelope payload", false, "")
+        return FOLIO_ERR_MALFORMED_JSON
+    }
+
+    if env_type == "hello" {
+        // Verify version overlap
+        let ver_ok = false
+        if payload.get("versions") is .Some(vs) {
+            if vs.is_array() {
+                let it = vs.elems()
+                while it.next(vs) is .Some(el) {
+                    if (el.as_u64() ?? 0) == EXCHANGE_PROTOCOL_VERSION {
+                        ver_ok = true
+                    }
+                }
+            }
+        }
+        if !ver_ok {
+            ex.failed = true
+            enqueue_error_frame(mut ex, "unknown_version", "no compatible protocol version", false, "")
+            return FOLIO_ERR_UNSUPPORTED
+        }
+        if payload.get("maxFrameBytes") is .Some(mf_n) {
+            let rmf = mf_n.as_u64() ?? ex.local_max_frame
+            if rmf < 128 {
+                ex.failed = true
+                enqueue_error_frame(mut ex, "invalid_limits", "peer maxFrameBytes too small", false, "")
+                return FOLIO_ERR_INVALID_ARG
+            }
+            if rmf < ex.neg_max_frame {
+                ex.neg_max_frame = rmf
+            }
+        }
+        if payload.get("maxBatchBytes") is .Some(mb_n) {
+            let rmb = mb_n.as_u64() ?? ex.local_max_batch
+            if rmb < 128 {
+                ex.failed = true
+                enqueue_error_frame(mut ex, "invalid_limits", "peer maxBatchBytes too small", false, "")
+                return FOLIO_ERR_INVALID_ARG
+            }
+            if rmb < ex.neg_max_batch {
+                ex.neg_max_batch = rmb
+            }
+        }
+        ex.hello_received = true
+        enqueue_hello(mut ex)
+        enqueue_coverage(mut ex)
+        return FOLIO_OK
+    }
+
+    if !ex.hello_received {
+        ex.failed = true
+        enqueue_error_frame(mut ex, "protocol_error", "expected hello before $env_type", false, "")
+        return FOLIO_ERR_INVALID_STATE
+    }
+
+    if env_type == "coverage" {
+        let peer_fe: u64 = if payload.get("formatEpoch") is .Some(fe) { fe.as_u64() ?? 0 } else { 0 }
+        if peer_fe != ex.format_epoch {
+            ex.failed = true
+            enqueue_error_frame(mut ex, "format_epoch_mismatch", "incompatible formatEpoch", false, "")
+            return FOLIO_ERR_INCOMPARABLE
+        }
+        if payload.get("applied") is .Some(ap) {
+            match try parse_counter_map(ap, ex.sip_key, "coverage.applied") {
+                .Ok(pv) => { ex.peer_vector = move pv }
+                .Err(_) => return FOLIO_ERR_MALFORMED_JSON
+            }
+        }
+        let peer_avail: Vec<SeqRange> = if payload.get("available") is .Some(av) {
+            match try parse_ranges_array(av, "coverage.available") {
+                .Ok(r) => r
+                .Err(e) => return e.code
+            }
+        } else {
+            []
+        }
+        let peer_cp: str = if payload.get("checkpointId") is .Some(cp) { cp.as_str() ?? "" } else { "" }
+        ex.peer_coverage_received = true
+
+        // Compute wanted ranges from peer_avail minus our applied_vector
+        let want_ranges: Vec<SeqRange> = []
+        let pruned_gaps: Vec<MissingDep> = []
+        for i in 0..peer_avail.len() {
+            let r = peer_avail[i]
+            let have = map_u64_get(ex.applied_vector, r.actor)
+            if r.through_inclusive <= have {
+                continue
+            }
+            if r.from_inclusive > have + 1 {
+                // Gap before peer's earliest available seq!
+                pruned_gaps.push(MissingDep { actor: r.actor.clone(), from: have + 1, through: r.from_inclusive - 1 })
+            } else {
+                let start = if have + 1 > r.from_inclusive { have + 1 } else { r.from_inclusive }
+                want_ranges.push(SeqRange { actor: r.actor.clone(), from_inclusive: start, through_inclusive: r.through_inclusive })
+            }
+        }
+
+        if !pruned_gaps.is_empty() {
+            ex.gaps = pruned_gaps.clone()
+            let gw = std.json.Writer.with_capacity(256)
+            gw.begin_object()
+            gw.field_str("action", "gap")
+            gw.key("missing")
+            write_missing_array(mut gw, pruned_gaps)
+            gw.key("checkpointIds")
+            gw.begin_array()
+            if !peer_cp.is_empty() {
+                gw.str(peer_cp)
+            }
+            gw.end_array()
+            gw.field_str("reason", "pruned")
+            gw.end_object()
+            ex.action_queue.push(gw.finish_bytes())
+        }
+
+        if !want_ranges.is_empty() {
+            let ww = std.json.Writer.with_capacity(256)
+            ww.begin_object()
+            ww.key("ranges")
+            write_ranges_array(mut ww, want_ranges)
+            ww.field_u64("byteBudget", ex.neg_max_batch)
+            ww.end_object()
+            enqueue_send_envelope(mut ex, "want", ww.finish())
+        }
+        return FOLIO_OK
+    }
+
+    if env_type == "want" {
+        let .Some(rn) = payload.get("ranges") else { return FOLIO_ERR_MALFORMED_JSON }
+        let want_ranges = match try parse_ranges_array(rn, "want.ranges") {
+            .Ok(r) => r
+            .Err(e) => return e.code
+        }
+        let budget: u64 = if payload.get("byteBudget") is .Some(bb) { bb.as_u64() ?? ex.neg_max_batch } else { ex.neg_max_batch }
+        let eff_budget = if budget < ex.neg_max_batch { budget } else { ex.neg_max_batch }
+
+        // Check if any requested range falls into pruned_floor
+        let pruned_missing: Vec<MissingDep> = []
+        let fulfillable: Vec<SeqRange> = []
+        for i in 0..want_ranges.len() {
+            let r = want_ranges[i]
+            let floor = map_u64_get(ex.pruned_floor, r.actor)
+            if r.from_inclusive <= floor {
+                let end_miss = if r.through_inclusive < floor { r.through_inclusive } else { floor }
+                pruned_missing.push(MissingDep { actor: r.actor.clone(), from: r.from_inclusive, through: end_miss })
+                if r.through_inclusive > floor {
+                    fulfillable.push(SeqRange { actor: r.actor.clone(), from_inclusive: floor + 1, through_inclusive: r.through_inclusive })
+                }
+            } else {
+                fulfillable.push(r.clone())
+            }
+        }
+        if !pruned_missing.is_empty() {
+            let gw = std.json.Writer.with_capacity(256)
+            gw.begin_object()
+            gw.key("missing")
+            write_missing_array(mut gw, pruned_missing)
+            gw.key("checkpointIds")
+            gw.begin_array()
+            if !ex.checkpoint_id.is_empty() {
+                gw.str(ex.checkpoint_id)
+            }
+            gw.end_array()
+            gw.field_str("reason", "pruned")
+            gw.end_object()
+            enqueue_send_envelope(mut ex, "gap", gw.finish())
+            if !ex.checkpoint_id.is_empty() {
+                let nw = std.json.Writer.with_capacity(128)
+                nw.begin_object()
+                nw.field_str("action", "need_checkpoint")
+                nw.field_str("checkpointId", ex.checkpoint_id)
+                nw.end_object()
+                ex.action_queue.push(nw.finish_bytes())
+            }
+        }
+        if !fulfillable.is_empty() {
+            let nw = std.json.Writer.with_capacity(256)
+            nw.begin_object()
+            nw.field_str("action", "need_local_ops")
+            nw.key("ranges")
+            write_ranges_array(mut nw, fulfillable)
+            nw.field_u64("byteBudget", eff_budget)
+            nw.end_object()
+            ex.action_queue.push(nw.finish_bytes())
+        }
+        return FOLIO_OK
+    }
+
+    if env_type == "ops" {
+        let batch_id: str = match payload.get("batchId") {
+            .Some(b) => b.as_str() ?? ""
+            .None => ""
+        }
+        let .Some(envs_node) = payload.get("originalEnvelopes") else { return FOLIO_ERR_MALFORMED_JSON }
+        if !envs_node.is_array() {
+            return FOLIO_ERR_MALFORMED_JSON
+        }
+        let count = envs_node.len()
+        ex.items_received += count
+        let envs_raw = std.text.from_utf8_slice(envs_node.raw_bytes()) catch {
+            std.Malformed { .. } => return FOLIO_ERR_MALFORMED_JSON
+        }
+        let ranges_raw: str = if payload.get("ranges") is .Some(rn) {
+            std.text.from_utf8_slice(rn.raw_bytes()) catch {
+                std.Malformed { .. } => "[]"
+            }
+        } else {
+            "[]"
+        }
+        let aw = std.json.Writer.with_capacity(128 + envs_raw.len() + ranges_raw.len())
+        aw.begin_object()
+        aw.field_str("action", "apply_batch")
+        aw.field_str("batchId", batch_id)
+        aw.field_raw("envelopes", envs_raw) catch { std.json.Bad { .. } => return FOLIO_ERR_MALFORMED_JSON }
+        aw.field_raw("ranges", ranges_raw) catch { std.json.Bad { .. } => return FOLIO_ERR_MALFORMED_JSON }
+        aw.end_object()
+        ex.action_queue.push(aw.finish_bytes())
+        return FOLIO_OK
+    }
+
+    if env_type == "applied" {
+        if payload.get("vector") is .Some(vn) {
+            match try parse_counter_map(vn, ex.sip_key, "applied.vector") {
+                .Ok(pv) => { ex.peer_vector = move pv }
+                .Err(_) => return FOLIO_ERR_MALFORMED_JSON
+            }
+        }
+        return FOLIO_OK
+    }
+
+    if env_type == "gap" {
+        let missing_raw: str = if payload.get("missing") is .Some(mn) {
+            std.text.from_utf8_slice(mn.raw_bytes()) catch { std.Malformed { .. } => "[]" }
+        } else {
+            "[]"
+        }
+        let cps_raw: str = if payload.get("checkpointIds") is .Some(cn) {
+            std.text.from_utf8_slice(cn.raw_bytes()) catch { std.Malformed { .. } => "[]" }
+        } else {
+            "[]"
+        }
+        let reason: str = if payload.get("reason") is .Some(rn) { rn.as_str() ?? "missing_predecessor" } else { "missing_predecessor" }
+        let aw = std.json.Writer.with_capacity(128 + missing_raw.len() + cps_raw.len())
+        aw.begin_object()
+        aw.field_str("action", "gap")
+        aw.field_raw("missing", missing_raw) catch { std.json.Bad { .. } => return FOLIO_ERR_MALFORMED_JSON }
+        aw.field_raw("checkpointIds", cps_raw) catch { std.json.Bad { .. } => return FOLIO_ERR_MALFORMED_JSON }
+        aw.field_str("reason", reason)
+        aw.end_object()
+        ex.action_queue.push(aw.finish_bytes())
+        return FOLIO_OK
+    }
+
+    if env_type == "manifest" {
+        let man_raw = std.text.from_utf8_slice(payload.raw_bytes()) catch {
+            std.Malformed { .. } => return FOLIO_ERR_MALFORMED_JSON
+        }
+        let .Some(parts_n) = payload.get("parts") else { return FOLIO_ERR_MALFORMED_JSON }
+        if !parts_n.is_array() || parts_n.len() == 0 {
+            return FOLIO_ERR_CORRUPT_CHECKPOINT
+        }
+        let slots: Vec<ExchangeChunkSlot> = Vec.with_capacity(parts_n.len())
+        let it = parts_n.elems()
+        while it.next(parts_n) is .Some(el) {
+            let pid: str = match el.get("partId") {
+                .Some(p) => p.as_str() ?? ""
+                .None => ""
+            }
+            if pid.is_empty() {
+                return FOLIO_ERR_CORRUPT_CHECKPOINT
+            }
+            slots.push(ExchangeChunkSlot { part_id: move pid, data_b64: "", received: false })
+        }
+        ex.pending_manifest_raw = move man_raw
+        ex.pending_chunks = move slots
+        return FOLIO_OK
+    }
+
+    if env_type == "chunk" {
+        let pid: str = match payload.get("partId") {
+            .Some(p) => p.as_str() ?? ""
+            .None => ""
+        }
+        let b64: str = match payload.get("bytesBase64") {
+            .Some(b) => b.as_str() ?? ""
+            .None => ""
+        }
+        if pid.is_empty() || ex.pending_manifest_raw.is_empty() {
+            return FOLIO_ERR_INVALID_STATE
+        }
+        let matched = for i in 0..ex.pending_chunks.len() {
+            if ex.pending_chunks[i].part_id == pid {
+                ex.pending_chunks[i].data_b64 = b64.clone()
+                ex.pending_chunks[i].received = true
+                break true
+            }
+        } else { false }
+        if !matched {
+            return FOLIO_ERR_CORRUPT_CHECKPOINT
+        }
+        let all_done = for i in 0..ex.pending_chunks.len() {
+            if !ex.pending_chunks[i].received { break false }
+        } else { true }
+        if all_done {
+            let iw = std.json.Writer.with_capacity(256 + ex.pending_manifest_raw.len())
+            iw.begin_object()
+            iw.field_str("action", "install_checkpoint")
+            iw.field_raw("manifest", ex.pending_manifest_raw) catch { std.json.Bad { .. } => return FOLIO_ERR_INTERNAL }
+            iw.key("parts")
+            iw.begin_array()
+            for i in 0..ex.pending_chunks.len() {
+                iw.begin_object()
+                iw.field_str("partId", ex.pending_chunks[i].part_id)
+                iw.field_str("bytesBase64", ex.pending_chunks[i].data_b64)
+                iw.end_object()
+            }
+            iw.end_array()
+            iw.end_object()
+            ex.action_queue.push(iw.finish_bytes())
+            ex.pending_manifest_raw = ""
+            ex.pending_chunks = []
+        }
+        return FOLIO_OK
+    }
+
+    if env_type == "cancel" {
+        let reason: str = if payload.get("code") is .Some(c) { c.as_str() ?? "cancelled" } else { "cancelled" }
+        ex.cancelled = true
+        ex.cancel_reason = reason.clone()
+        let aw = std.json.Writer.with_capacity(96)
+        aw.begin_object()
+        aw.field_str("action", "cancelled")
+        aw.field_str("reason", reason)
+        aw.end_object()
+        ex.action_queue.push(aw.finish_bytes())
+        return FOLIO_OK
+    }
+
+    if env_type == "error" {
+        let code: str = if payload.get("code") is .Some(c) { c.as_str() ?? "peer_error" } else { "peer_error" }
+        let msg: str = if payload.get("message") is .Some(m) { m.as_str() ?? "" } else { "" }
+        let retryable: bool = if payload.get("retryable") is .Some(r) { r.as_bool() ?? false } else { false }
+        let hint: str = if payload.get("resumeHint") is .Some(h) { h.as_str() ?? "" } else { "" }
+        ex.failed = true
+        let aw = std.json.Writer.with_capacity(128)
+        aw.begin_object()
+        aw.field_str("action", "error")
+        aw.field_str("code", code)
+        aw.field_str("message", msg)
+        aw.field_bool("retryable", retryable)
+        if !hint.is_empty() {
+            aw.field_str("resumeHint", hint)
+        }
+        aw.end_object()
+        ex.action_queue.push(aw.finish_bytes())
+        return FOLIO_OK
+    }
+
+    ex.failed = true
+    enqueue_error_frame(mut ex, "unknown_type", "unknown envelope type '$env_type'", false, "")
+    FOLIO_ERR_UNSUPPORTED
+}
+
+pub fn exchange_receive_bytes(mut ex: ExchangeState, data: [u8]) -> i32 {
+    if ex.cancelled {
+        return FOLIO_ERR_CANCELLED
+    }
+    if data.len() == 0 {
+        return FOLIO_OK
+    }
+    // Pre-allocation length guard: check if this chunk starts or completes a 4-byte length header
+    // exceeding neg_max_frame BEFORE appending unbounded data!
+    if ex.rx_buf.len() < 4 && ex.rx_buf.len() + data.len() >= 4 {
+        let hdr: [u8; 4] = [0u8; 4]
+        let existing = ex.rx_buf.len()
+        for i in 0..existing {
+            hdr[i] = ex.rx_buf.byte(i)
+        }
+        for i in existing..4 {
+            hdr[i] = data[i - existing]
+        }
+        let flen: u64 = std.bytes.load_u32_be(hdr, 0).to_u64()
+        if flen == 0 || flen > ex.neg_max_frame {
+            ex.failed = true
+            enqueue_error_frame(mut ex, "frame_too_large", "frame exceeds maxFrameBytes before allocation", false, "")
+            return FOLIO_ERR_FRAME_TOO_LARGE
+        }
+    }
+
+    // Also guard total rx_buf growth against neg_max_frame + 4
+    if ex.rx_buf.len() + data.len() > ex.neg_max_frame + 4 && ex.rx_buf.len() >= 4 {
+        let flen: u64 = std.bytes.load_u32_be(ex.rx_buf.view_of(), 0).to_u64()
+        if flen == 0 || flen > ex.neg_max_frame {
+            ex.failed = true
+            enqueue_error_frame(mut ex, "frame_too_large", "frame exceeds maxFrameBytes", false, "")
+            return FOLIO_ERR_FRAME_TOO_LARGE
+        }
+    }
+
+    ex.bytes_received += data.len()
+    ex.rx_buf.push_bytes(data)
+
+    // Process all complete frames in rx_buf
+    let consumed: u64 = 0
+    while ex.rx_buf.len() - consumed >= 4 {
+        let flen: u64 = std.bytes.load_u32_be(ex.rx_buf.view_of(), consumed).to_u64()
+        if flen == 0 || flen > ex.neg_max_frame {
+            ex.failed = true
+            ex.rx_buf = std.bytes.Bytes.new()
+            enqueue_error_frame(mut ex, "frame_too_large", "frame exceeds maxFrameBytes", false, "")
+            return FOLIO_ERR_FRAME_TOO_LARGE
+        }
+        let frame_total = 4 + flen
+        if ex.rx_buf.len() - consumed < frame_total {
+            break
+        }
+        let payload_copy = std.bytes.Bytes.with_capacity(flen)
+        payload_copy.push_bytes(ex.rx_buf.view_range(consumed + 4, consumed + frame_total))
+        consumed += frame_total
+        let rc = handle_envelope(mut ex, payload_copy.view_of())
+        if rc != FOLIO_OK {
+            ex.rx_buf = std.bytes.Bytes.new()
+            return rc
+        }
+    }
+
+    if consumed > 0 {
+        let rem = ex.rx_buf.len() - consumed
+        if rem == 0 {
+            ex.rx_buf = std.bytes.Bytes.new()
+        } else {
+            let next_buf = std.bytes.Bytes.with_capacity(rem)
+            next_buf.push_bytes(ex.rx_buf.view_range(consumed, ex.rx_buf.len()))
+            ex.rx_buf = move next_buf
+        }
+    }
+    FOLIO_OK
+}
+
+pub fn exchange_provide_json(mut ex: ExchangeState, input: [u8]) -> i32 {
+    if ex.cancelled {
+        return FOLIO_ERR_CANCELLED
+    }
+    let doc = std.json.Doc.parse_bytes(input) catch {
+        std.json.Bad { .. } => return FOLIO_ERR_MALFORMED_JSON
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return FOLIO_ERR_MALFORMED_JSON
+    }
+    let kind: str = match root.get("kind") {
+        .Some(k) => k.as_str() ?? ""
+        .None => return FOLIO_ERR_MALFORMED_JSON
+    }
+
+    if kind == "local_ops" {
+        let batch_id: str = if root.get("batchId") is .Some(b) { b.as_str() ?? "" } else { "" }
+        let .Some(envs_node) = root.get("envelopes") else { return FOLIO_ERR_MALFORMED_JSON }
+        if !envs_node.is_array() { return FOLIO_ERR_MALFORMED_JSON }
+        let envs_raw = std.text.from_utf8_slice(envs_node.raw_bytes()) catch {
+            std.Malformed { .. } => return FOLIO_ERR_MALFORMED_JSON
+        }
+        let ranges_raw: str = if root.get("ranges") is .Some(rn) {
+            std.text.from_utf8_slice(rn.raw_bytes()) catch { std.Malformed { .. } => "[]" }
+        } else {
+            "[]"
+        }
+        let more: bool = if root.get("more") is .Some(mn) { mn.as_bool() ?? false } else { false }
+        ex.items_sent += envs_node.len()
+        let pw = std.json.Writer.with_capacity(128 + envs_raw.len() + ranges_raw.len())
+        pw.begin_object()
+        pw.field_str("batchId", batch_id)
+        pw.field_raw("originalEnvelopes", envs_raw) catch { std.json.Bad { .. } => return FOLIO_ERR_MALFORMED_JSON }
+        pw.field_raw("ranges", ranges_raw) catch { std.json.Bad { .. } => return FOLIO_ERR_MALFORMED_JSON }
+        pw.field_bool("more", more)
+        pw.end_object()
+        enqueue_send_envelope(mut ex, "ops", pw.finish())
+        return FOLIO_OK
+    }
+
+    if kind == "applied" {
+        // F3 / FR05 hard invariant: readOnlyPartial mobile views MUST NEVER emit partition-level applied!
+        if ex.read_only_partial {
+            return FOLIO_ERR_UNAUTHORIZED
+        }
+        let batch_id: str = if root.get("batchId") is .Some(b) { b.as_str() ?? "" } else { "" }
+        let .Some(vn) = root.get("vector") else { return FOLIO_ERR_MALFORMED_JSON }
+        let next_vec = match try parse_counter_map(vn, ex.sip_key, "applied.vector") {
+            .Ok(v) => v
+            .Err(e) => return e.code
+        }
+        // Count newly applied items
+        let keys = next_vec.keys_view()
+        let vals = next_vec.values_view()
+        for i in 0..keys.len() {
+            let prev = map_u64_get(ex.applied_vector, keys[i])
+            if vals[i] > prev {
+                ex.items_applied += (vals[i] - prev)
+            }
+        }
+        if root.get("conflicts") is .Some(cn) {
+            if cn.as_u64() is .Some(c) { ex.conflicts = c }
+        }
+        if root.get("independentlyRecoverable") is .Some(ir) {
+            if ir.as_bool() is .Some(b) { ex.independently_recoverable = b }
+        }
+        ex.applied_vector = move next_vec
+        ex.gaps = []
+        let pw = std.json.Writer.with_capacity(128)
+        pw.begin_object()
+        pw.field_str("batchId", batch_id)
+        pw.key("vector")
+        write_counter_map(mut pw, ex.applied_vector)
+        pw.end_object()
+        enqueue_send_envelope(mut ex, "applied", pw.finish())
+        return FOLIO_OK
+    }
+
+    if kind == "gap" {
+        let missing_raw: str = if root.get("missing") is .Some(mn) {
+            std.text.from_utf8_slice(mn.raw_bytes()) catch { std.Malformed { .. } => "[]" }
+        } else {
+            "[]"
+        }
+        let cps_raw: str = if root.get("checkpointIds") is .Some(cn) {
+            std.text.from_utf8_slice(cn.raw_bytes()) catch { std.Malformed { .. } => "[]" }
+        } else {
+            "[]"
+        }
+        let reason: str = if root.get("reason") is .Some(rn) { rn.as_str() ?? "missing_predecessor" } else { "missing_predecessor" }
+        let pw = std.json.Writer.with_capacity(128 + missing_raw.len() + cps_raw.len())
+        pw.begin_object()
+        pw.field_raw("missing", missing_raw) catch { std.json.Bad { .. } => return FOLIO_ERR_MALFORMED_JSON }
+        pw.field_raw("checkpointIds", cps_raw) catch { std.json.Bad { .. } => return FOLIO_ERR_MALFORMED_JSON }
+        pw.field_str("reason", reason)
+        pw.end_object()
+        enqueue_send_envelope(mut ex, "gap", pw.finish())
+        return FOLIO_OK
+    }
+
+    if kind == "checkpoint_manifest" {
+        let .Some(mn) = root.get("manifest") else { return FOLIO_ERR_MALFORMED_JSON }
+        let raw = std.text.from_utf8_slice(mn.raw_bytes()) catch {
+            std.Malformed { .. } => return FOLIO_ERR_MALFORMED_JSON
+        }
+        enqueue_send_envelope(mut ex, "manifest", raw)
+        return FOLIO_OK
+    }
+
+    if kind == "checkpoint_chunk" {
+        let pid = match root.get("partId") {
+            .Some(p) => p.as_str() ?? ""
+            .None => return FOLIO_ERR_MALFORMED_JSON
+        }
+        let off: u64 = if root.get("offset") is .Some(o) { o.as_u64() ?? 0 } else { 0 }
+        let b64 = match root.get("bytesBase64") {
+            .Some(b) => b.as_str() ?? ""
+            .None => return FOLIO_ERR_MALFORMED_JSON
+        }
+        let pw = std.json.Writer.with_capacity(64 + b64.len())
+        pw.begin_object()
+        pw.field_str("partId", pid)
+        pw.field_u64("offset", off)
+        pw.field_str("bytesBase64", b64)
+        pw.end_object()
+        enqueue_send_envelope(mut ex, "chunk", pw.finish())
+        return FOLIO_OK
+    }
+
+    if kind == "policy_update" {
+        if root.get("policyEpoch") is .Some(pe) {
+            if pe.as_u64() is .Some(ep) {
+                if ep != ex.policy_epoch {
+                    ex.policy_epoch = ep
+                    ex.failed = true
+                    enqueue_error_frame(mut ex, "policy_epoch_changed", "authorization policyEpoch changed; auto-retry disabled", false, "")
+                }
+            }
+        }
+        return FOLIO_OK
+    }
+
+    FOLIO_ERR_INVALID_ARG
+}
+
+pub fn exchange_cancel(mut ex: ExchangeState, reason: str) -> i32 {
+    if ex.cancelled {
+        return FOLIO_OK
+    }
+    ex.cancelled = true
+    let r = if reason.is_empty() { "cancelled" } else { reason }
+    ex.cancel_reason = r.clone()
+    // Clear queued work and emit cancel envelope while preserving applied/progress state
+    ex.action_queue = []
+    let pw = std.json.Writer.with_capacity(96)
+    pw.begin_object()
+    pw.field_str("code", r)
+    pw.field_bool("retryable", true)
+    pw.end_object()
+    enqueue_send_envelope(mut ex, "cancel", pw.finish())
+    FOLIO_OK
+}
+
+priv fn is_caught_up(ex: ExchangeState) -> bool {
+    if !ex.peer_coverage_received || !ex.gaps.is_empty() || ex.failed {
+        return false
+    }
+    let (ok, _, _, _) = covers_check(
+        ex.scope,
+        ex.format_epoch,
+        ex.applied_vector,
+        ex.scope,
+        ex.format_epoch,
+        ex.peer_vector,
+    )
+    ok
+}
+
+pub fn exchange_next_action(
+    mut ex: ExchangeState,
+    _max_bytes: u64,
+    mut out: [u8],
+    mut out_written: u64,
+    mut out_total_len: u64,
+) -> i32 {
+    out_written = 0
+    out_total_len = 0
+    if !ex.action_queue.is_empty() {
+        let total = ex.action_queue[0].len()
+        out_total_len = total
+        if out.len() < total {
+            return FOLIO_ERR_BUFFER_TOO_SMALL
+        }
+        let n = std.slice.copy_from(mut out, ex.action_queue[0].view_of())
+        out_written = n
+        // Pop front
+        let rest: Vec<std.bytes.Bytes> = Vec.with_capacity(ex.action_queue.len() - 1)
+        for i in 1..ex.action_queue.len() {
+            rest.push(ex.action_queue[i].clone())
+        }
+        ex.action_queue = move rest
+        return FOLIO_OK
+    }
+    // Emit idle action
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    if ex.cancelled {
+        w.field_str("action", "cancelled")
+        w.field_str("reason", ex.cancel_reason)
+    } else {
+        w.field_str("action", "idle")
+        w.field_bool("caughtUp", is_caught_up(ex))
+        w.key("peerVector")
+        write_counter_map(mut w, ex.peer_vector)
+    }
+    w.end_object()
+    let idle = w.finish_bytes()
+    out_total_len = idle.len()
+    if out.len() < idle.len() {
+        return FOLIO_ERR_BUFFER_TOO_SMALL
+    }
+    let n = std.slice.copy_from(mut out, idle.view_of())
+    out_written = n
+    FOLIO_OK
+}
+
+pub fn encode_exchange_progress(ex: ExchangeState) -> std.bytes.Bytes {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("scope", ex.scope)
+    w.field_str("transferId", ex.transfer_id)
+    w.field_bool("saved", ex.saved)
+    w.field_u64("received", ex.items_received)
+    w.field_u64("applied", ex.items_applied)
+    w.field_bool("caughtUp", is_caught_up(ex))
+    w.field_bool("independentlyRecoverable", ex.independently_recoverable)
+    w.key("gaps")
+    write_missing_array(mut w, ex.gaps)
+    w.field_u64("conflicts", ex.conflicts)
+    w.field_u64("itemsSent", ex.items_sent)
+    w.field_u64("itemsReceived", ex.items_received)
+    w.field_u64("itemsApplied", ex.items_applied)
+    w.field_u64("bytesSent", ex.bytes_sent)
+    w.field_u64("bytesReceived", ex.bytes_received)
+    w.field_null("rateBytesPerSec")
+    w.field_null("etaMs")
+    w.field_bool("cancelled", ex.cancelled)
+    w.end_object()
+    w.finish_bytes()
+}

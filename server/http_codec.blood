@@ -20,6 +20,8 @@ priv struct ParsedHead {
     token: str
     kind: str
     policy: str
+    policy_epoch: str
+    range: str
     protocol: str
     idem: str
     raw_request_id: str
@@ -232,6 +234,8 @@ priv fn http_parse_head(head_bytes: [u8]) -> ParsedHead fails { Err } {
     let token = ""
     let kind = ""
     let policy = ""
+    let policy_epoch = ""
+    let range = ""
     let protocol = ""
     let has_protocol = false
     let idem = ""
@@ -380,6 +384,12 @@ priv fn http_parse_head(head_bytes: [u8]) -> ParsedHead fails { Err } {
                 "x-folio-policy-version" => {
                     policy = val.clone()
                 }
+                "x-folio-policy-epoch" => {
+                    policy_epoch = val.clone()
+                }
+                "range" => {
+                    range = val.clone()
+                }
                 "x-folio-protocol-version" => {
                     protocol = val.clone()
                     has_protocol = true
@@ -428,6 +438,8 @@ priv fn http_parse_head(head_bytes: [u8]) -> ParsedHead fails { Err } {
         token: token,
         kind: kind,
         policy: policy,
+        policy_epoch: policy_epoch,
+        range: range,
         protocol: protocol,
         idem: idem,
         raw_request_id: raw_request_id,
@@ -558,6 +570,7 @@ priv fn http_status_reason(status: u64) -> str {
         200 => "OK"
         201 => "Created"
         204 => "No Content"
+        206 => "Partial Content"
         400 => "Bad Request"
         401 => "Unauthorized"
         403 => "Forbidden"
@@ -565,7 +578,9 @@ priv fn http_status_reason(status: u64) -> str {
         405 => "Method Not Allowed"
         408 => "Request Timeout"
         409 => "Conflict"
+        410 => "Gone"
         413 => "Payload Too Large"
+        416 => "Range Not Satisfiable"
         417 => "Expectation Failed"
         426 => "Upgrade Required"
         431 => "Request Header Fields Too Large"
@@ -611,6 +626,36 @@ priv fn http_error_message(code: str) -> str {
         "http_version_not_supported" => "HTTP version not supported"
         "expectation_failed" => "Expectation failed"
         "not_ready" => "Server storage is not ready"
+        "legacy_auth_disabled" => "Legacy v1 shared-credential path is disabled for v2 spaces"
+        "v2_downgrade_forbidden" => "Cannot downgrade a v2 space back to v1"
+        "v2_not_enabled" => "Space must enable v2 before issuing device grants"
+        "grant_revoked" => "Device grant has been revoked"
+        "grant_expired" => "Device grant has expired"
+        "grant_operation_denied" => "Device grant does not authorize this operation"
+        "grant_scope_denied" => "Device grant does not authorize this scope"
+        "grant_not_found" => "Device grant not found"
+        "missing_policy_epoch" => "X-Folio-Policy-Epoch header is required for v2 writes"
+        "invalid_policy_epoch" => "Invalid policy epoch value"
+        "stale_policy_epoch" => "Client policy epoch does not match current space policy epoch"
+        "writes_frozen" => "Remote writes are currently frozen for this space"
+        "cursor_expired" => "Pagination cursor has expired; re-list from the beginning"
+        "cursor_stale_policy" => "Space policy epoch changed during pagination; re-list from the beginning"
+        "cursor_gap_expired" => "Blocks in the unread pagination window expired or were evicted; re-list from the beginning"
+        "cursor_mismatch" => "Pagination cursor does not match tenant, space, scope, or grant"
+        "invalid_cursor" => "Malformed pagination cursor"
+        "invalid_limit" => "Invalid pagination limit"
+        "invalid_range" => "Invalid HTTP Range header"
+        "range_not_satisfiable" => "Requested byte range is not satisfiable"
+        "mode_disallows_checkpoints" => "Space mode does not allow checkpoint publishing"
+        "missing_expected_revision" => "expectedRevision is required to publish a checkpoint"
+        "missing_request_id" => "Idempotency-Key header or requestId field is required"
+        "request_id_mismatch" => "Idempotency-Key header does not match body requestId"
+        "revision_conflict" => "Checkpoint expectedRevision does not match current revision"
+        "checkpoint_exists" => "Checkpoint ID already exists in this space"
+        "checkpoint_not_found" => "Checkpoint not found"
+        "missing_blocks" => "One or more checkpoint-referenced blocks are missing from storage"
+        "block_referenced_by_checkpoint" => "Block is referenced by the active checkpoint; pass force=true to delete"
+        "recovery_source_required" => "At least one verified recovery source is required before downgrading storage mode"
         "internal_error" => "Internal server error"
         _ => code.clone()
     }
@@ -618,10 +663,10 @@ priv fn http_error_message(code: str) -> str {
 
 priv fn http_block_id_from_path(path: str) -> Option<str> {
     let parts = path.split("/")
-    // Leading "/" produces parts[0] == ""; "/v1/spaces/{space}/blocks/{id}" has 6 parts.
+    // Leading "/" produces parts[0] == ""; "/v1|v2/spaces/{space}/blocks/{id}" has 6 parts.
     if parts.len() == 6
         && parts[0].is_empty()
-        && parts[1] == "v1"
+        && (parts[1] == "v1" || parts[1] == "v2")
         && parts[2] == "spaces"
         && !parts[3].is_empty()
         && parts[4] == "blocks"
@@ -686,7 +731,12 @@ priv fn http_build_reply_parts(move reply: Reply, request_id: str, path: str, he
         head.push_u64(body_len)
         head.push_str("\r\nx-request-id: ")
         head.push_str(request_id)
-        head.push_str("\r\nx-content-type-options: nosniff\r\ncache-control: no-store\r\nconnection: close\r\n\r\n")
+        head.push_str("\r\nx-content-type-options: nosniff\r\ncache-control: no-store")
+        if !reply.content_range.is_empty() {
+            head.push_str("\r\ncontent-range: ")
+            head.push_str(http_sanitize_header_val(reply.content_range))
+        }
+        head.push_str("\r\nconnection: close\r\n\r\n")
     } else {
         let safe_kind = http_sanitize_header_val(reply.kind)
         head.push_str("\r\ncontent-type: application/octet-stream\r\ncontent-length: ")
@@ -695,6 +745,13 @@ priv fn http_build_reply_parts(move reply: Reply, request_id: str, path: str, he
         head.push_str(request_id)
         head.push_str("\r\nx-content-type-options: nosniff\r\ncache-control: private, no-store\r\nx-folio-kind: ")
         head.push_str(safe_kind)
+        if reply.accept_ranges {
+            head.push_str("\r\naccept-ranges: bytes")
+        }
+        if !reply.content_range.is_empty() {
+            head.push_str("\r\ncontent-range: ")
+            head.push_str(http_sanitize_header_val(reply.content_range))
+        }
         if http_block_id_from_path(path) is .Some(block_id) {
             head.push_str("\r\nx-folio-block-id: ")
             head.push_str(block_id)

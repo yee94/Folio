@@ -22,5 +22,6 @@ git ls-files -z -- README.md RELEASE.md specs benchmarks package.json workspace.
   cd "$stage/$name"
   python3 scripts/test_spaces.py
   bun scripts/test-space-sdk.ts
+  bun test --timeout 30000 core/ sdk/replication.test.ts
 )
 tar -czf "dist/$name.tar.gz" -C "$stage" "$name"

@@ -117,6 +117,12 @@ priv fn port_value(input: str) -> u16 fails { Err } {
     port.to_u16()
 }
 
+priv fn cursor_ttl_value(input: str) -> u64 fails { Err } {
+    let v = std.text.parse_u64(input) ?? fail issue(400, "invalid_cursor_ttl")
+    if v < 50 || v > 3600000 { fail issue(400, "invalid_cursor_ttl") }
+    v
+}
+
 priv fn start() -> u8 needs { std.sys.Host, folio_sql.Sqlite } fails { Err } {
     let dir = setting("FOLIO_DIR", "./data")
     let required = setting("FOLIO_REQUIRE_EXISTING_IDENTITY", "0")
@@ -126,6 +132,8 @@ priv fn start() -> u8 needs { std.sys.Host, folio_sql.Sqlite } fails { Err } {
     let admin_host = setting("FOLIO_ADMIN_HOST", "127.0.0.1")
     let port_str = setting("FOLIO_ADMIN_PORT", "")
     let admin_port: Option<u16> = if port_str.is_empty() { .None } else { .Some(port_value(port_str)?) }
+    let cursor_ttl_str = setting("FOLIO_CURSOR_TTL_MS", "")
+    let cursor_ttl_ms = if cursor_ttl_str.is_empty() { 300000 } else { cursor_ttl_value(cursor_ttl_str)? }
     let admin_path = setting("FOLIO_ADMIN_TOKEN_FILE", "")
     let admin_hash = if !admin_path.is_empty() {
         let token = std.sys.Fs.read_regular_bounded(admin_path, 4096) ?? fail issue(500, "admin_token_read_failed")
@@ -144,7 +152,8 @@ priv fn start() -> u8 needs { std.sys.Host, folio_sql.Sqlite } fails { Err } {
         dir: dir.clone(), host: move host, port: port, admin_host: move admin_host, admin_port: admin_port,
         admin_hash: move admin_hash, started: now(),
         fingerprint: scalar(db,"SELECT value FROM instance_meta WHERE key='instance_fingerprint'",[])?,
-        instance_id: scalar(db,"SELECT value FROM instance_meta WHERE key='instance_id'",[])?
+        instance_id: scalar(db,"SELECT value FROM instance_meta WHERE key='instance_id'",[])?,
+        cursor_ttl_ms: cursor_ttl_ms
     }
     reconcile(c, db)?
     serve(c, db)

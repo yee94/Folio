@@ -123,7 +123,31 @@ struct SwiftFolioStandaloneTests {
             assertTrue(progress2.committedBatches == 1, "reopened committedBatches should be 1")
             reopened.close()
 
-            print("[PASS] Swift stateful tx, chunked read, abort, stale-handle rejection, and reopen")
+            // 4. Spec 006 F1/F3 delta transaction & covers()
+            let deltaInst = try FolioInstance(scope: "ios-delta")
+            let d1 = """
+            {"batchId":"sb1","expectedVector":{},"ops":[
+              {"scope":"ios-delta","actor":"iphone","seq":1,"deps":{},"key":"k1","kind":"put","value":"v1"},
+              {"scope":"ios-delta","actor":"iphone","seq":2,"deps":{"iphone":1},"key":"k2","kind":"put","value":"v2"}
+            ]}
+            """
+            _ = try deltaInst.submitDelta(d1)
+            try deltaInst.commit()
+            let d2 = """
+            {"batchId":"sb2","expectedVector":{"iphone":2},"ops":[
+              {"scope":"ios-delta","actor":"iphone","seq":3,"deps":{"iphone":2},"key":"k2","kind":"put","value":"v2-upd"}
+            ]}
+            """
+            _ = try deltaInst.submitDelta(d2)
+            let d2Cand = String(data: try deltaInst.readResult(chunkSize: 32), encoding: .utf8) ?? ""
+            assertTrue(!d2Cand.contains("\"k1\""), "delta should omit untouched k1")
+            assertTrue(d2Cand.contains("\"k2\""), "delta should include changed k2")
+            try deltaInst.commit()
+            let covOut = String(data: try FolioABI.coversJSON(Data("{\"have\":{\"scope\":\"ios-delta\",\"formatEpoch\":1,\"vector\":{\"iphone\":3}},\"need\":{\"scope\":\"ios-delta\",\"formatEpoch\":1,\"vector\":{\"iphone\":2}}}".utf8)), encoding: .utf8) ?? ""
+            assertTrue(covOut.contains("\"covers\":true"), "covers should return true")
+            deltaInst.close()
+
+            print("[PASS] Swift stateful tx, delta tx, covers, chunked read, abort, stale-handle rejection, and reopen")
             print("ALL SWIFT STATICLIB TESTS PASSED")
         } catch {
             fputs("UNEXPECTED ERROR: \(error)\n", stderr)

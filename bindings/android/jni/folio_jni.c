@@ -518,3 +518,112 @@ JNIEXPORT jint JNICALL Java_dev_yee94_folio_FolioNative_close(
     }
     return (jint)rc;
 }
+
+JNIEXPORT jlong JNICALL Java_dev_yee94_folio_FolioNative_restoreDelta(
+    JNIEnv *env,
+    jclass cls,
+    jbyteArray req_json,
+    jintArray status_out
+) {
+    (void)cls;
+    uint8_t *ptr = NULL;
+    size_t len = 0;
+    if (!copy_jbytes_in(env, req_json, &ptr, &len)) {
+        write_status(env, status_out, FOLIO_ERR_INTERNAL);
+        return 0;
+    }
+    folio_handle_t h = 0;
+    int32_t rc = folio_restore_delta(ptr, len, &h);
+    free(ptr);
+    if (check_blood_trap(env)) {
+        write_status(env, status_out, FOLIO_ERR_INTERNAL);
+        return 0;
+    }
+    write_status(env, status_out, rc);
+    return (jlong)h;
+}
+
+JNIEXPORT jlong JNICALL Java_dev_yee94_folio_FolioNative_submitDelta(
+    JNIEnv *env,
+    jclass cls,
+    jlong handle,
+    jbyteArray req_json,
+    jintArray status_out
+) {
+    (void)cls;
+    uint8_t *ptr = NULL;
+    size_t len = 0;
+    if (!copy_jbytes_in(env, req_json, &ptr, &len)) {
+        write_status(env, status_out, FOLIO_ERR_INTERNAL);
+        return 0;
+    }
+    uint64_t total_len = 0;
+    int32_t rc = folio_submit_delta((folio_handle_t)handle, ptr, len, &total_len);
+    free(ptr);
+    if (check_blood_trap(env)) {
+        write_status(env, status_out, FOLIO_ERR_INTERNAL);
+        return 0;
+    }
+    write_status(env, status_out, rc);
+    return (jlong)total_len;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_dev_yee94_folio_FolioNative_coversJson(
+    JNIEnv *env,
+    jclass cls,
+    jbyteArray req_json,
+    jintArray status_out
+) {
+    (void)cls;
+    uint8_t *in_ptr = NULL;
+    size_t in_len = 0;
+    if (!copy_jbytes_in(env, req_json, &in_ptr, &in_len)) {
+        write_status(env, status_out, FOLIO_ERR_INTERNAL);
+        return NULL;
+    }
+    size_t cap = 1024u;
+    uint8_t *out_ptr = (uint8_t *)malloc(cap);
+    if (out_ptr == NULL) {
+        free(in_ptr);
+        throw_java_exception(env, "java/lang/OutOfMemoryError", "Folio JNI covers alloc failed");
+        return NULL;
+    }
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        uint64_t needed = 0;
+        int32_t rc = folio_covers(in_ptr, in_len, out_ptr, cap, &needed);
+        if (check_blood_trap(env)) {
+            free(in_ptr);
+            free(out_ptr);
+            write_status(env, status_out, FOLIO_ERR_INTERNAL);
+            return NULL;
+        }
+        if (rc == FOLIO_OK) {
+            write_status(env, status_out, FOLIO_OK);
+            jbyteArray res = make_jbytes_out(env, out_ptr, (size_t)needed);
+            free(in_ptr);
+            free(out_ptr);
+            return res;
+        }
+        if (rc == FOLIO_ERR_BUFFER_TOO_SMALL) {
+            size_t next_cap = (needed > 0) ? (size_t)needed : 1u;
+            uint8_t *grown = (uint8_t *)realloc(out_ptr, next_cap);
+            if (grown == NULL) {
+                free(in_ptr);
+                free(out_ptr);
+                throw_java_exception(env, "java/lang/OutOfMemoryError", "Folio JNI covers realloc failed");
+                return NULL;
+            }
+            out_ptr = grown;
+            cap = next_cap;
+            continue;
+        }
+        free(in_ptr);
+        free(out_ptr);
+        write_status(env, status_out, rc);
+        return NULL;
+    }
+    free(in_ptr);
+    free(out_ptr);
+    write_status(env, status_out, FOLIO_ERR_BUFFER_TOO_SMALL);
+    return NULL;
+}
