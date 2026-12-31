@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -72,71 +72,108 @@ describe("Folio 006 Embedded Replication SDK (F1-F5 / FR01-FR06, FR08)", () => {
     // Compile a real v1.0-only C shared library (capabilities = 7, NO v1.1 symbols!)
     const dir = mkdtempSync(join(tmpdir(), "folio-v10-compat-"));
     try {
-      const ext = process.platform === "darwin" ? "dylib" : "so";
+      const ext = process.platform === "darwin" ? "dylib" : process.platform === "win32" ? "dll" : "so";
       const src = join(dir, "v10.c");
-      const out = join(dir, `libfolio_v10.${ext}`);
+      const out = join(dir, process.platform === "win32" ? "folio_v10.dll" : `libfolio_v10.${ext}`);
+      const exportAttr = process.platform === "win32" ? "__declspec(dllexport) " : "";
       writeFileSync(
         src,
         `
         #include <stdint.h>
         #include <stddef.h>
-        uint32_t folio_abi_major(void) { return 1; }
-        uint32_t folio_abi_minor(void) { return 0; }
-        uint64_t folio_capabilities(void) { return 7; }
-        int32_t folio_reduce_json(const uint8_t *a, size_t b, uint8_t *c, size_t d, uint64_t *e) { (void)a;(void)b;(void)c;(void)d;*e=0; return 0; }
-        int32_t folio_open(const uint8_t *a, size_t b, uint64_t *c) { (void)a;(void)b;*c=1; return 0; }
-        int32_t folio_open_with_state(const uint8_t *a, size_t b, uint64_t *c) { (void)a;(void)b;*c=1; return 0; }
-        int32_t folio_submit_batch(uint64_t a, const uint8_t *b, size_t c, uint64_t *d) { (void)a;(void)b;(void)c;*d=0; return 0; }
-        int32_t folio_read_result(uint64_t a, uint64_t b, uint8_t *c, size_t d, uint64_t *e, uint64_t *f) { (void)a;(void)b;(void)c;(void)d;*e=0;*f=0; return 0; }
-        int32_t folio_commit(uint64_t a) { (void)a; return 0; }
-        int32_t folio_abort(uint64_t a) { (void)a; return 0; }
-        int32_t folio_read_state(uint64_t a, uint64_t b, uint8_t *c, size_t d, uint64_t *e, uint64_t *f) { (void)a;(void)b;(void)c;(void)d;*e=0;*f=0; return 0; }
-        int32_t folio_read_progress(uint64_t a, uint64_t b, uint8_t *c, size_t d, uint64_t *e, uint64_t *f) { (void)a;(void)b;(void)c;(void)d;*e=0;*f=0; return 0; }
-        int32_t folio_close(uint64_t a) { (void)a; return 0; }
-        int32_t blood_thread_enter(void) { return 0; }
-        void blood_thread_leave(void) {}
-        int32_t blood_last_trap_code(void) { return 0; }
-        const char *blood_last_trap_msg(void) { return ""; }
-        int32_t blood_cdylib_last_trap(void) { return 0; }
+        ${exportAttr}uint32_t folio_abi_major(void) { return 1; }
+        ${exportAttr}uint32_t folio_abi_minor(void) { return 0; }
+        ${exportAttr}uint64_t folio_capabilities(void) { return 7; }
+        ${exportAttr}int32_t folio_reduce_json(const uint8_t *a, size_t b, uint8_t *c, size_t d, uint64_t *e) { (void)a;(void)b;(void)c;(void)d;*e=0; return 0; }
+        ${exportAttr}int32_t folio_open(const uint8_t *a, size_t b, uint64_t *c) { (void)a;(void)b;*c=1; return 0; }
+        ${exportAttr}int32_t folio_open_with_state(const uint8_t *a, size_t b, uint64_t *c) { (void)a;(void)b;*c=1; return 0; }
+        ${exportAttr}int32_t folio_submit_batch(uint64_t a, const uint8_t *b, size_t c, uint64_t *d) { (void)a;(void)b;(void)c;*d=0; return 0; }
+        ${exportAttr}int32_t folio_read_result(uint64_t a, uint64_t b, uint8_t *c, size_t d, uint64_t *e, uint64_t *f) { (void)a;(void)b;(void)c;(void)d;*e=0;*f=0; return 0; }
+        ${exportAttr}int32_t folio_commit(uint64_t a) { (void)a; return 0; }
+        ${exportAttr}int32_t folio_abort(uint64_t a) { (void)a; return 0; }
+        ${exportAttr}int32_t folio_read_state(uint64_t a, uint64_t b, uint8_t *c, size_t d, uint64_t *e, uint64_t *f) { (void)a;(void)b;(void)c;(void)d;*e=0;*f=0; return 0; }
+        ${exportAttr}int32_t folio_read_progress(uint64_t a, uint64_t b, uint8_t *c, size_t d, uint64_t *e, uint64_t *f) { (void)a;(void)b;(void)c;(void)d;*e=0;*f=0; return 0; }
+        ${exportAttr}int32_t folio_close(uint64_t a) { (void)a; return 0; }
+        ${exportAttr}int32_t blood_thread_enter(void) { return 0; }
+        ${exportAttr}void blood_thread_leave(void) {}
+        ${exportAttr}int32_t blood_last_trap_code(void) { return 0; }
+        ${exportAttr}const char *blood_last_trap_msg(void) { return ""; }
+        ${exportAttr}int32_t blood_cdylib_last_trap(void) { return 0; }
         `,
         "utf8"
       );
-      const cc = Bun.spawnSync(["clang", "-shared", "-fPIC", src, "-o", out]);
-      expect(cc.exitCode).toBe(0);
-
-      const v10Lib = loadFolioLibrary(out);
-      try {
-        expect((v10Lib.capabilities & FOLIO_CAP_DELTA_TX) === 0n).toBe(true);
-        expect((v10Lib.capabilities & FOLIO_CAP_CHECKPOINT_STREAM) === 0n).toBe(true);
-        expect((v10Lib.capabilities & FOLIO_CAP_REPLICATION) === 0n).toBe(true);
-
-        let errDelta: FolioError | null = null;
-        try {
-          openReplica({ scope: "s", lib: v10Lib });
-        } catch (e) {
-          errDelta = e as FolioError;
-        }
-        expect(errDelta).toBeInstanceOf(FolioError);
-        expect(errDelta!.code).toBe(FOLIO_STATUS.ERR_UNSUPPORTED);
-
-        let errEx: FolioError | null = null;
-        try {
-          createExchange({
-            scope: "s",
-            transferId: "t",
-            role: "initiator",
-            policyEpoch: 1,
-            grantRef: "g",
-            lib: v10Lib,
-          });
-        } catch (e) {
-          errEx = e as FolioError;
-        }
-        expect(errEx).toBeInstanceOf(FolioError);
-        expect(errEx!.code).toBe(FOLIO_STATUS.ERR_UNSUPPORTED);
-      } finally {
-        v10Lib.close();
+      const flags = process.platform === "win32" ? [] : ["-fPIC"];
+      const cc = Bun.spawnSync(["clang", "-shared", ...flags, src, "-o", out], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (cc.exitCode !== 0) {
+        throw new Error(`clang failed (${cc.exitCode}): ${new TextDecoder().decode(cc.stderr)}`);
       }
+
+      // Run fixture loader in a child process so Windows releases the DLL file lock before cleanup.
+      const probe = Bun.spawnSync(
+        [
+          process.execPath,
+          "-e",
+          `
+          import {
+            FOLIO_CAP_CHECKPOINT_STREAM,
+            FOLIO_CAP_DELTA_TX,
+            FOLIO_CAP_REPLICATION,
+            FOLIO_STATUS,
+            FolioError,
+            createExchange,
+            loadFolioLibrary,
+            openReplica,
+          } from "./sdk/replication.ts";
+
+          const v10Lib = loadFolioLibrary(process.argv[1]);
+          try {
+            if ((v10Lib.capabilities & FOLIO_CAP_DELTA_TX) !== 0n) throw new Error("unexpected DELTA_TX");
+            if ((v10Lib.capabilities & FOLIO_CAP_CHECKPOINT_STREAM) !== 0n) throw new Error("unexpected CHECKPOINT_STREAM");
+            if ((v10Lib.capabilities & FOLIO_CAP_REPLICATION) !== 0n) throw new Error("unexpected REPLICATION");
+
+            let errDelta = null;
+            try {
+              openReplica({ scope: "s", lib: v10Lib });
+            } catch (e) {
+              errDelta = e;
+            }
+            if (!(errDelta instanceof FolioError) || errDelta.code !== FOLIO_STATUS.ERR_UNSUPPORTED) {
+              throw new Error("expected ERR_UNSUPPORTED for openReplica");
+            }
+
+            let errEx = null;
+            try {
+              createExchange({
+                scope: "s",
+                transferId: "t",
+                role: "initiator",
+                policyEpoch: 1,
+                grantRef: "g",
+                lib: v10Lib,
+              });
+            } catch (e) {
+              errEx = e;
+            }
+            if (!(errEx instanceof FolioError) || errEx.code !== FOLIO_STATUS.ERR_UNSUPPORTED) {
+              throw new Error("expected ERR_UNSUPPORTED for createExchange");
+            }
+          } finally {
+            v10Lib.close();
+          }
+          `,
+          out,
+        ],
+        { cwd: ROOT, env: process.env, stdout: "pipe", stderr: "pipe" }
+      );
+      if (probe.exitCode !== 0) {
+        throw new Error(
+          `v1.0 compat probe failed (${probe.exitCode}): ${new TextDecoder().decode(probe.stderr)}`
+        );
+      }
+      expect(probe.exitCode).toBe(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -598,51 +635,112 @@ describe("Folio 006 Embedded Replication SDK (F1-F5 / FR01-FR06, FR08)", () => {
   test("FR08: dual Blood libraries in same process are isolated, zero CLI spawning, closed handle rejects callbacks", () => {
     const dir = mkdtempSync(join(tmpdir(), "folio-fr08-"));
     try {
-      // Build a second independent Blood library (folio_core compiled with a distinct --rt-prefix!)
-      // to verify two Blood cdylibs coexist in the same process with isolated runtime/handles/threads.
-      const ext = process.platform === "darwin" ? "dylib" : "so";
-      const secondLibPath = join(dir, `libfolio_peer_rt.${ext}`);
-      const buildSecond = Bun.spawnSync(
-        ["bash", "core/build.sh", "--release", "--rt-prefix", "peer_blood", "-o", secondLibPath],
-        { cwd: ROOT, stdout: "pipe", stderr: "pipe" }
+      const bloodExe = process.platform === "win32" ? "blood.exe" : "blood";
+      const candidates = [
+        process.env.BLOOD_BIN,
+        Bun.which(bloodExe),
+        Bun.which("blood"),
+        process.env.RUNNER_TEMP ? join(process.env.RUNNER_TEMP, "blood", "bin", bloodExe) : null,
+        join(homedir(), ".blood", "bin", bloodExe),
+      ].filter((p): p is string => Boolean(p));
+      const bloodBin = candidates.find((p) => existsSync(p));
+      if (!bloodBin) {
+        throw new Error(`blood compiler not found (checked: ${candidates.join(", ")})`);
+      }
+
+      // Build a second independent Blood library directly with blood/blood.exe (no bash)
+      // and a distinct --rt-prefix so two Blood cdylibs coexist in the same process.
+      const secondLibPath = join(
+        dir,
+        process.platform === "win32"
+          ? "folio_peer_rt.dll"
+          : process.platform === "darwin"
+            ? "libfolio_peer_rt.dylib"
+            : "libfolio_peer_rt.so"
       );
+      const buildSecond = Bun.spawnSync(
+        [
+          bloodBin,
+          "build",
+          "folio_core",
+          "--release",
+          "--emit",
+          "cdylib",
+          "--rt-prefix",
+          "peer_blood",
+          "-o",
+          secondLibPath,
+        ],
+        { cwd: ROOT, env: process.env, stdout: "pipe", stderr: "pipe" }
+      );
+      if (buildSecond.exitCode !== 0) {
+        throw new Error(
+          `blood build failed (${buildSecond.exitCode}): ${new TextDecoder().decode(buildSecond.stderr)}`
+        );
+      }
       expect(buildSecond.exitCode).toBe(0);
 
-      // Load primary libfolio and secondary peer_blood-prefixed library simultaneously via dlopen
-      const primary = loadFolioLibrary();
-      const repA = openReplica({ scope: "dual-a", lib: primary });
-      const repB = openReplica({ scope: "dual-b", lib: primary });
+      // Run dual-library in-process verification in a child process so Windows releases the
+      // temporary DLL file lock cleanly when the child exits, before rmSync(dir).
+      const probe = Bun.spawnSync(
+        [
+          process.execPath,
+          "-e",
+          `
+          import { dlopen, FFIType } from "bun:ffi";
+          import { FolioError, loadFolioLibrary, openReplica } from "./sdk/replication.ts";
 
-      try {
-        // Exercise second library symbols directly in the exact same process/thread
-        const { dlopen, FFIType } = require("bun:ffi");
-        const peerLib = dlopen(secondLibPath, {
-          folio_abi_major: { args: [], returns: FFIType.u32 },
-          folio_capabilities: { args: [], returns: FFIType.u64 },
-          peer_blood_thread_enter: { args: [], returns: FFIType.i32 },
-          peer_blood_last_trap_code: { args: [], returns: FFIType.i32 },
-        });
-        try {
-          peerLib.symbols.peer_blood_thread_enter();
-          expect(peerLib.symbols.folio_abi_major()).toBe(1);
-          expect(peerLib.symbols.peer_blood_last_trap_code()).toBe(0);
+          const secondLibPath = process.argv[1];
+          const primary = loadFolioLibrary();
+          const repA = openReplica({ scope: "dual-a", lib: primary });
+          const repB = openReplica({ scope: "dual-b", lib: primary });
+          try {
+            const peerLib = dlopen(secondLibPath, {
+              folio_abi_major: { args: [], returns: FFIType.u32 },
+              folio_capabilities: { args: [], returns: FFIType.u64 },
+              peer_blood_thread_enter: { args: [], returns: FFIType.i32 },
+              peer_blood_last_trap_code: { args: [], returns: FFIType.i32 },
+            });
+            try {
+              peerLib.symbols.peer_blood_thread_enter();
+              if (peerLib.symbols.folio_abi_major() !== 1) throw new Error("peer abi major mismatch");
+              if (peerLib.symbols.peer_blood_last_trap_code() !== 0) throw new Error("peer trap nonzero");
 
-          // Mutate repA -> repB stays completely isolated
-          const txA = repA.stage("b-a", {}, [makeOp("dual-a", "a", 1, "k", "put", "only-a")]);
-          txA.commit();
-          expect(repA.get("k")[0]?.value).toBe("only-a");
-          expect(repB.get("k")).toEqual([]);
-          expect(peerLib.symbols.peer_blood_last_trap_code()).toBe(0);
-        } finally {
-          peerLib.close();
-        }
-      } finally {
-        repA.close();
-        repB.close();
-        // Post-close callbacks must cleanly fail with ERR_INVALID_HANDLE
-        expect(() => repA.progress()).toThrow(FolioError);
-        primary.close();
+              const txA = repA.stage("b-a", {}, [
+                { scope: "dual-a", actor: "a", seq: 1, deps: {}, key: "k", kind: "put", value: "only-a" },
+              ]);
+              txA.commit();
+              if (repA.get("k")[0]?.value !== "only-a") throw new Error("repA missing value");
+              if (repB.get("k").length !== 0) throw new Error("repB leaked repA state");
+              if (peerLib.symbols.peer_blood_last_trap_code() !== 0) throw new Error("peer trap after tx");
+            } finally {
+              peerLib.close();
+            }
+          } finally {
+            repA.close();
+            repB.close();
+            let closedErr = null;
+            try {
+              repA.progress();
+            } catch (e) {
+              closedErr = e;
+            }
+            if (!(closedErr instanceof FolioError)) {
+              throw new Error("expected FolioError on closed replica");
+            }
+            primary.close();
+          }
+          `,
+          secondLibPath,
+        ],
+        { cwd: ROOT, env: process.env, stdout: "pipe", stderr: "pipe" }
+      );
+      if (probe.exitCode !== 0) {
+        throw new Error(
+          `dual Blood probe failed (${probe.exitCode}): ${new TextDecoder().decode(probe.stderr)}`
+        );
       }
+      expect(probe.exitCode).toBe(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

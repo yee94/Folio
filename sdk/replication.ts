@@ -1433,10 +1433,10 @@ export class SqliteReplicationHost {
           }
         }
 
-        const upsertHead = this.db.prepare(
+        const upsertHead = this.db.query(
           "INSERT INTO heads(scope, key, heads_json) VALUES (?, ?, ?) ON CONFLICT(scope, key) DO UPDATE SET heads_json = excluded.heads_json"
         );
-        const upsertProj = this.db.prepare(
+        const upsertProj = this.db.query(
           "INSERT INTO projections(scope, key, values_json) VALUES (?, ?, ?) ON CONFLICT(scope, key) DO UPDATE SET values_json = excluded.values_json"
         );
         for (const ch of cand.changed) {
@@ -1444,17 +1444,17 @@ export class SqliteReplicationHost {
           upsertProj.run(scope, ch.key, JSON.stringify(headsToValues(ch.heads)));
         }
 
-        const upsertVec = this.db.prepare(
+        const upsertVec = this.db.query(
           "INSERT INTO vectors(scope, actor, seq) VALUES (?, ?, ?) ON CONFLICT(scope, actor) DO UPDATE SET seq = excluded.seq"
         );
         for (const [actor, seq] of Object.entries(cand.nextVector)) {
           upsertVec.run(scope, actor, seq);
         }
 
-        const insertJournal = this.db.prepare(
+        const insertJournal = this.db.query(
           "INSERT OR IGNORE INTO journal(scope, actor, seq, op_json, envelope_json) VALUES (?, ?, ?, ?, ?)"
         );
-        const insertOutbox = this.db.prepare(
+        const insertOutbox = this.db.query(
           "INSERT OR IGNORE INTO outbox(target, op_id, scope, actor, seq, envelope_json, acked) VALUES (?, ?, ?, ?, ?, ?, 0)"
         );
         const targets = opts?.targets ?? [];
@@ -1469,7 +1469,7 @@ export class SqliteReplicationHost {
           }
         }
 
-        const upsertCursor = this.db.prepare(
+        const upsertCursor = this.db.query(
           "INSERT INTO cursors(scope, consumer_id, vector_json) VALUES (?, ?, ?) ON CONFLICT(scope, consumer_id) DO UPDATE SET vector_json = excluded.vector_json"
         );
         upsertCursor.run(scope, "local", JSON.stringify(cand.nextVector));
@@ -1522,7 +1522,7 @@ export class SqliteReplicationHost {
         if (!v.valid) {
           if (v.code === "revoked" || v.code === "expired" || v.code === "policy_epoch_mismatch") {
             this.db
-              .prepare(
+              .query(
                 "INSERT OR REPLACE INTO quarantine(scope, actor, seq, reason, op_json) VALUES (?, ?, ?, ?, ?)"
               )
               .run(scope, env.op.actor, env.op.seq, v.code ?? "unauthorized", JSON.stringify(env.op));
@@ -1541,26 +1541,26 @@ export class SqliteReplicationHost {
       const cand = pending.candidate;
       const acceptedSet = new Set(cand.accepted.map((a) => `${a.actor}:${a.seq}`));
       const persistTx = this.db.transaction(() => {
-        const upsertHead = this.db.prepare(
+        const upsertHead = this.db.query(
           "INSERT INTO heads(scope, key, heads_json) VALUES (?, ?, ?) ON CONFLICT(scope, key) DO UPDATE SET heads_json = excluded.heads_json"
         );
-        const upsertProj = this.db.prepare(
+        const upsertProj = this.db.query(
           "INSERT INTO projections(scope, key, values_json) VALUES (?, ?, ?) ON CONFLICT(scope, key) DO UPDATE SET values_json = excluded.values_json"
         );
         for (const ch of cand.changed) {
           upsertHead.run(scope, ch.key, JSON.stringify(ch.heads));
           upsertProj.run(scope, ch.key, JSON.stringify(headsToValues(ch.heads)));
         }
-        const upsertVec = this.db.prepare(
+        const upsertVec = this.db.query(
           "INSERT INTO vectors(scope, actor, seq) VALUES (?, ?, ?) ON CONFLICT(scope, actor) DO UPDATE SET seq = excluded.seq"
         );
         for (const [actor, seq] of Object.entries(cand.nextVector)) {
           upsertVec.run(scope, actor, seq);
         }
-        const insertJournal = this.db.prepare(
+        const insertJournal = this.db.query(
           "INSERT OR IGNORE INTO journal(scope, actor, seq, op_json, envelope_json) VALUES (?, ?, ?, ?, ?)"
         );
-        const insertOutbox = this.db.prepare(
+        const insertOutbox = this.db.query(
           "INSERT OR IGNORE INTO outbox(target, op_id, scope, actor, seq, envelope_json, acked) VALUES (?, ?, ?, ?, ?, ?, 0)"
         );
         // Forwarders preserve ORIGINAL signed envelopes verbatim (never rewriting actor/signer!)
@@ -1620,7 +1620,7 @@ export class SqliteReplicationHost {
 
   ackOutbox(scope: string, target: string, upToVector: Vector): void {
     this.ensureOpen();
-    const stmt = this.db.prepare(
+    const stmt = this.db.query(
       "UPDATE outbox SET acked = 1 WHERE scope = ? AND target = ? AND actor = ? AND seq <= ?"
     );
     const tx = this.db.transaction(() => {
@@ -1687,7 +1687,7 @@ export class SqliteReplicationHost {
         .get(scope);
       const nextGen = (maxGenRow?.g ?? 0) + 1;
       this.db
-        .prepare(
+        .query(
           "INSERT OR REPLACE INTO checkpoints(scope, checkpoint_id, generation, manifest_json, active) VALUES (?, ?, ?, ?, 1)"
         )
         .run(scope, manifest.checkpointId, nextGen, JSON.stringify(manifest));
@@ -1746,19 +1746,19 @@ export class SqliteReplicationHost {
 
     // Atomic single-transaction generation switch in SQLite (previous view stays intact on any error)
     const switchTx = this.db.transaction(() => {
-      this.db.prepare("DELETE FROM heads WHERE scope = ?").run(scope);
-      this.db.prepare("DELETE FROM projections WHERE scope = ?").run(scope);
-      this.db.prepare("DELETE FROM vectors WHERE scope = ?").run(scope);
+      this.db.query("DELETE FROM heads WHERE scope = ?").run(scope);
+      this.db.query("DELETE FROM projections WHERE scope = ?").run(scope);
+      this.db.query("DELETE FROM vectors WHERE scope = ?").run(scope);
 
-      const insHead = this.db.prepare("INSERT INTO heads(scope, key, heads_json) VALUES (?, ?, ?)");
-      const insProj = this.db.prepare("INSERT INTO projections(scope, key, values_json) VALUES (?, ?, ?)");
+      const insHead = this.db.query("INSERT INTO heads(scope, key, heads_json) VALUES (?, ?, ?)");
+      const insProj = this.db.query("INSERT INTO projections(scope, key, values_json) VALUES (?, ?, ?)");
       for (const [k, tips] of Object.entries(newState.heads)) {
         insHead.run(scope, k, JSON.stringify(tips));
         insProj.run(scope, k, JSON.stringify(headsToValues(tips)));
       }
 
-      const insVec = this.db.prepare("INSERT INTO vectors(scope, actor, seq) VALUES (?, ?, ?)");
-      const upsertPf = this.db.prepare(
+      const insVec = this.db.query("INSERT INTO vectors(scope, actor, seq) VALUES (?, ?, ?)");
+      const upsertPf = this.db.query(
         "INSERT INTO pruned_floor(scope, actor, seq) VALUES (?, ?, ?) ON CONFLICT(scope, actor) DO UPDATE SET seq = MAX(seq, excluded.seq)"
       );
       for (const [actor, seq] of Object.entries(newState.vector)) {
@@ -1766,9 +1766,9 @@ export class SqliteReplicationHost {
         upsertPf.run(scope, actor, seq);
       }
 
-      this.db.prepare("UPDATE checkpoints SET active = 0 WHERE scope = ?").run(scope);
+      this.db.query("UPDATE checkpoints SET active = 0 WHERE scope = ?").run(scope);
       this.db
-        .prepare(
+        .query(
           "INSERT OR REPLACE INTO checkpoints(scope, checkpoint_id, generation, manifest_json, active) VALUES (?, ?, ?, ?, 1)"
         )
         .run(scope, manifest.checkpointId, nextGen, JSON.stringify(manifest));
@@ -1830,8 +1830,8 @@ export class SqliteReplicationHost {
 
     let prunedCount = 0;
     const tx = this.db.transaction(() => {
-      const delStmt = this.db.prepare("DELETE FROM journal WHERE scope = ? AND actor = ? AND seq <= ?");
-      const upsertPf = this.db.prepare(
+      const delStmt = this.db.query("DELETE FROM journal WHERE scope = ? AND actor = ? AND seq <= ?");
+      const upsertPf = this.db.query(
         "INSERT INTO pruned_floor(scope, actor, seq) VALUES (?, ?, ?) ON CONFLICT(scope, actor) DO UPDATE SET seq = MAX(seq, excluded.seq)"
       );
       for (const [actor, seq] of Object.entries(opts.upToVector)) {
@@ -1856,7 +1856,7 @@ export class SqliteReplicationHost {
         "SELECT seq, op_json FROM journal WHERE scope = ? AND actor = ? ORDER BY seq ASC"
       )
       .all(scope, actor);
-    const ins = this.db.prepare(
+    const ins = this.db.query(
       "INSERT OR REPLACE INTO quarantine(scope, actor, seq, reason, op_json) VALUES (?, ?, ?, ?, ?)"
     );
     const tx = this.db.transaction(() => {
@@ -1897,7 +1897,7 @@ export class SqliteReplicationHost {
       value: e.op.kind === "delete" ? null : e.op.value,
     }));
     const cand = await this.write(scope, changes, opts);
-    this.db.prepare("DELETE FROM quarantine WHERE scope = ? AND actor = ?").run(scope, fromActor);
+    this.db.query("DELETE FROM quarantine WHERE scope = ? AND actor = ?").run(scope, fromActor);
     return cand;
   }
 
@@ -1908,7 +1908,8 @@ export class SqliteReplicationHost {
       if (!rep.isClosed) rep.close();
     }
     this.replicas.clear();
-    this.db.close();
+    // Strict close finalizes all cached queries and immediately releases OS file/WAL handles (critical on Windows).
+    this.db.close(true);
     if (this.ownedLib) {
       this.lib.close();
     }
