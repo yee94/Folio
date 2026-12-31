@@ -1679,7 +1679,6 @@ def test_journal_eviction_ttl_gc_and_chunked(ctx: TestContext) -> None:
     )
     assert got_b1.body == b1
 
-    t_b2 = time.monotonic()
     r2_json = expect_status(
         put_block(srv.url, "runmark_journal", j_token, b2, "journal"),
         201,
@@ -1690,7 +1689,6 @@ def test_journal_eviction_ttl_gc_and_chunked(ctx: TestContext) -> None:
 
     # Separate b2 and b3 by ~1.1s so b2 expires well before b3
     time.sleep(1.1)
-    t_b3 = time.monotonic()
     r3_json = expect_status(
         put_block(srv.url, "runmark_journal", j_token, b3, "journal"),
         201,
@@ -1755,10 +1753,12 @@ def test_journal_eviction_ttl_gc_and_chunked(ctx: TestContext) -> None:
     )
     expect_error(chunked_400, 400, "hash_mismatch", "chunked hash mismatch")
 
-    # Wait until b2 expires (~2.4s after t_b2) while b3 still has ~1s left
-    sleep_until_b2_exp = (t_b2 + (retention_ms / 1000.0) + 0.15) - time.monotonic()
-    if sleep_until_b2_exp > 0:
-        time.sleep(sleep_until_b2_exp)
+    # Client request start can precede insertion by a full disk sync on CI.
+    # Both processes use the same host wall clock for absolute expiry times.
+    def wait_for_expiry(expires_at):
+        time.sleep(max(0, expires_at / 1000.0 + 0.05 - time.time()))
+
+    wait_for_expiry(b2_expires_at)
 
     expect_status(
         http_request(
@@ -1803,9 +1803,7 @@ def test_journal_eviction_ttl_gc_and_chunked(ctx: TestContext) -> None:
     b3_blob_path = b3_blobs[0]
 
     # Wait until b3 expires and verify POST /v1/admin/gc sweeps it
-    sleep_until_b3_exp = (t_b3 + (retention_ms / 1000.0) + 0.15) - time.monotonic()
-    if sleep_until_b3_exp > 0:
-        time.sleep(sleep_until_b3_exp)
+    wait_for_expiry(r3_json['expiresAt'])
 
     existed_before_gc = b3_blob_path.exists()
     gc_res = expect_status(
