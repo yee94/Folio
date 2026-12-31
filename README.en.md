@@ -14,24 +14,60 @@
 - **Merge offline edits.** Each operation records a device ID, sequence number and dependencies. Replicas converge on the same result from the same valid history. Concurrent versions remain available for conflict resolution.
 - **Run in process.** [C ABI v1](core/folio.h), [Swift](bindings/swift/Sources/Folio/Folio.swift) and [Kotlin](bindings/android/kotlin/dev/yee94/folio/Folio.kt) expose the same `folio_core` engine. Stage a batch, read the result in chunks, then commit or abort. No background service is required.
 
-For example, an editor can store its theme under `editor.theme`. This Swift snippet applies the first change from a laptop to an empty replica.
+### Example — Sync an editor’s dark theme to a phone
+
+You switch to dark mode on your laptop while offline. The editor records `editor.theme = dark` and sends that operation to your phone when it reconnects. Folio merges the change into the phone’s local replica. The editor reads `dark` and switches themes.
+
+```mermaid
+sequenceDiagram
+    participant A as Laptop editor
+    participant B as Phone editor
+    participant F as Folio SDK on phone
+    A->>A: Change theme offline, commit locally and save the operation
+    A->>B: Send the operation through the app on reconnect
+    B->>F: submitBatch(changes) to stage the change
+    B->>F: readResult() to inspect the merge
+    F-->>B: editor.theme = dark
+    B->>F: commit() to update the local replica
+    B->>F: readState() to get the committed state
+    F-->>B: Return restorable replica state
+    B->>B: Save state and switch to dark mode
+```
+
+<details>
+<summary>Swift example · Simulate two devices in one process</summary>
+
+Two empty replicas apply the same operation. Passing `changes` directly simulates network delivery. The final check compares the committed states.
 
 ```swift
 import Folio
 
-let replica = try FolioInstance(scope: "preferences")
-defer { replica.close() }
+let laptop = try FolioInstance(scope: "preferences")
+defer { laptop.close() }
+let phone = try FolioInstance(scope: "preferences")
+defer { phone.close() }
 let changes = """
 [{"scope":"preferences","actor":"laptop","seq":1,"deps":{},
   "key":"editor.theme","kind":"put","value":"dark"}]
 """
-_ = try replica.submitBatch(changes)
-let result = try replica.readResult()
-try replica.commit()
-let state = try replica.readState()
+
+_ = try laptop.submitBatch(changes)
+try laptop.commit()
+
+_ = try phone.submitBatch(changes)
+let result = try phone.readResult()
+print(String(decoding: result, as: UTF8.self))
+try phone.commit()
+let state = try phone.readState()
+let original = try laptop.readState()
+print(state == original)  // true
 ```
 
-`result` contains the staged merge result. Persist `state` and restore it with `FolioInstance(stateJSON:)` on restart. Your app manages durable storage, identity, sequence numbers, keys and transport. [C example](bindings/c/folio_example.c) · [Integration guide](bindings/README.md)
+The first operation has `actor` set to `laptop`, `seq` set to `1` and no dependencies. Persist `state` and restore the replica with `FolioInstance(stateJSON: state)` on restart.
+
+</details>
+
+**Folio handles merges and transactions. Your app manages device identity, sequence numbers, keys, transport and persistence.** [C example](bindings/c/folio_example.c) · [Integration guide](bindings/README.md)
 
 ## Desktop SDK and adapters
 

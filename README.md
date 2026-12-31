@@ -14,24 +14,60 @@
 - **离线编辑与冲突处理**　操作携带设备标识、序号和依赖关系。各端收到相同的有效操作后得到一致结果，同时保留并发版本，供应用裁决。
 - **进程内集成**　通过 [C ABI v1](core/folio.h)、[Swift](bindings/swift/Sources/Folio/Folio.swift) 或 [Kotlin](bindings/android/kotlin/dev/yee94/folio/Folio.kt) 调用同一个 `folio_core`。应用可以暂存一批操作，分块读取合并结果，再提交或放弃，无需常驻服务。
 
-例如，编辑器可以用 `editor.theme` 表示主题设置。下面用 Swift 在空副本中应用笔记本发出的第一次修改。
+### 示例：把编辑器的深色主题同步到手机
+
+在笔记本上离线切换到深色主题，编辑器把这次修改记为 `editor.theme = dark`。联网后，应用把这条操作发给手机。手机上的 Folio 将它合并到本地副本，编辑器读到 `dark` 后切换主题。
+
+```mermaid
+sequenceDiagram
+    participant A as 笔记本上的编辑器
+    participant B as 手机上的编辑器
+    participant F as 手机端 Folio SDK
+    A->>A: 离线修改主题，在本地提交并保存操作
+    A->>B: 联网后通过应用的同步通道发送操作
+    B->>F: submitBatch(changes) 暂存变更
+    B->>F: readResult() 读取合并结果
+    F-->>B: editor.theme = dark
+    B->>F: commit() 提交到本地副本
+    B->>F: readState() 读取已提交状态
+    F-->>B: 返回可恢复的副本状态
+    B->>B: 保存状态并切换到深色主题
+```
+
+<details>
+<summary>Swift 示例 · 在一个进程里模拟两台设备</summary>
+
+两个空副本分别应用同一条操作。这里直接传递 `changes` 模拟网络交付，最后检查两端状态是否一致。
 
 ```swift
 import Folio
 
-let replica = try FolioInstance(scope: "preferences")
-defer { replica.close() }
+let laptop = try FolioInstance(scope: "preferences")
+defer { laptop.close() }
+let phone = try FolioInstance(scope: "preferences")
+defer { phone.close() }
 let changes = """
 [{"scope":"preferences","actor":"laptop","seq":1,"deps":{},
   "key":"editor.theme","kind":"put","value":"dark"}]
 """
-_ = try replica.submitBatch(changes)
-let result = try replica.readResult()
-try replica.commit()
-let state = try replica.readState()
+
+_ = try laptop.submitBatch(changes)
+try laptop.commit()
+
+_ = try phone.submitBatch(changes)
+let result = try phone.readResult()
+print(String(decoding: result, as: UTF8.self))
+try phone.commit()
+let state = try phone.readState()
+let original = try laptop.readState()
+print(state == original)  // true
 ```
 
-`result` 是待提交的合并结果。应用保存 `state` 后，下次可用 `FolioInstance(stateJSON:)` 恢复。接入底层 SDK 时，持久化、设备身份、操作序号、密钥和网络传输由应用管理。[C 示例](bindings/c/folio_example.c) · [各平台接入指南](bindings/README.md)
+首次运行时，`actor` 为 `laptop`，`seq` 为 `1`，`deps` 为空。保存 `state` 后，下次启动用 `FolioInstance(stateJSON: state)` 恢复副本。
+
+</details>
+
+**Folio 负责合并与事务，应用负责设备身份、操作序号、密钥、传输和持久化。** [C 示例](bindings/c/folio_example.c) · [各平台接入指南](bindings/README.md)
 
 ## 桌面 SDK 与适配器
 
