@@ -80,13 +80,39 @@ def exercise(kind, exe, server, admin, restart=None):
             run('provision','a.json',admin[0],admin[1])
         target = '--server' if server else 'exchange'
 
+        def observed(side,*args,items=False,fail=False):
+            flag = '--progress-items' if items else '--progress'
+            proc = subprocess.run([exe,'sync',side+'.json',target,*args,flag], cwd=td,env=env,capture_output=True,timeout=45)
+            assert proc.returncode == int(fail), proc.stderr[-300:]
+            events = [json.loads(line) for line in proc.stderr.splitlines()]
+            assert len({e['runId'] for e in events}) == 1
+            assert [e['seq'] for e in events] == list(range(1,len(events)+1))
+            for field in ['percent','bytesIn','bytesOut','elapsedMs']:
+                values=[e[field] for e in events]
+                assert values == sorted(values), (field,values)
+            assert all(e['version']==1 and e['adapter']==kind and e['transport']==('http' if server else 'directory') for e in events)
+            assert all(e['state']=='running' and e['percent']<100 for e in events[:-1])
+            assert events[0]['etaMs'] is None
+            assert all('item' not in e or items for e in events)
+            assert not any(s in proc.stderr for s in [invite['token'].encode(),invite['key'].encode(),b'before'])
+            last=events[-1]
+            if fail:
+                assert last['state']=='failed' and last['percent']<100 and last['etaMs'] is None
+                return None,events
+            assert last['state']=='completed' and last['percent']==100 and last['etaMs']==0
+            return json.loads(proc.stdout),events
+
         def sync(side,*args):
-            out=run('sync',side+'.json',target,*args)
+            out,events=observed(side,*args)
+            if side=='fresh': assert any(e.get('action')=='reuse' for e in events)
             assert out['missing'] == 0
             return out
 
         put('a','原文','before')
-        snap=sync('a','--snapshot')['snapshot']
+        first,events=observed('a','--snapshot',items=True)
+        assert any(e.get('item') and e.get('action')=='put' for e in events)
+        assert events[-1]['bytesOut']>0 and events[-1]['strategy']=='snapshot'
+        snap=first['snapshot']
         if restart:
             new_url=restart()
             for side in 'abc':
@@ -137,7 +163,7 @@ def exercise(kind, exe, server, admin, restart=None):
             assert len(parts)>=3
             last=min(parts,key=lambda p:p.stat().st_size)
             last.rename(root/'missing')
-            run('sync','fresh.json',target,'--bootstrap',manifest,fail=True)
+            observed('fresh','--bootstrap',manifest,fail=True)
             assert not (root/'fresh/large.md').exists()
             assert len(list((root/'fresh.json.folio').glob('*.part')))==len(parts)-1
             (root/'missing').rename(last)

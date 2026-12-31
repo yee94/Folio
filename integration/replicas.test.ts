@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { Replica, generateIdentity, generateKey, type Adapter } from "../sdk";
-import { directory, sync } from "../sdk/sync";
+import { directory, sync, type SyncProgress } from "../sdk/sync";
 import { SQLiteAdapter } from "../adapters/sqlite";
 import { MarkdownAdapter } from "../adapters/markdown";
 import { startServer } from "./native-server";
@@ -44,7 +44,20 @@ test("interrupt a signed snapshot download, restart and reuse only verified chun
   expect(b.status().vector).toEqual({});
   b.close();
   const resumed = create(1, notes(1));
-  const result = await sync(resumed, interrupted, { bootstrap: snapshot });
+  const events: SyncProgress[] = [];
+  const result = await sync(resumed, interrupted, {
+    bootstrap: snapshot,
+    onProgress(e) {
+      events.push(e);
+    },
+  });
+  expect(events.some((e) => e.action === "reuse")).toBe(true);
+  expect(events.at(-1)).toMatchObject({
+    state: "completed",
+    percent: 100,
+    etaMs: 0,
+    strategy: "bootstrap",
+  });
   expect(result.received).toBe(0);
   expect(gets.filter((h) => h === gets[0])).toHaveLength(1);
   expect(readFileSync(join(root, "notes1", "large.md"), "utf8") === body).toBe(
@@ -84,6 +97,39 @@ function setup() {
   }
   return { root, create, notes, exchange: directory(join(root, "exchange")) };
 }
+test("progress is ordered, optional, private and isolated from observers", async () => {
+  const { create, notes, exchange, root } = setup();
+  const a = create(0, notes(0)),
+    b = create(1, notes(1));
+  writeFileSync(join(root, "notes0", "private.md"), "sensitive body");
+  const events: SyncProgress[] = [];
+  await sync(a, exchange, {
+    onProgress(e) {
+      events.push(e);
+      throw Error("observer");
+    },
+  });
+  expect(JSON.stringify(events)).not.toContain("private.md");
+  expect(events.at(-1)).toMatchObject({
+    state: "completed",
+    adapter: "markdown",
+    percent: 100,
+    transport: "directory",
+  });
+  expect(events.at(-1)!.bytesOut).toBeGreaterThan(0);
+  const incoming: SyncProgress[] = [];
+  await sync(b, exchange, {
+    includeItems: true,
+    onProgress(e) {
+      incoming.push(e);
+    },
+  });
+  expect(incoming.some((e) => e.item === "private.md")).toBe(true);
+  expect(JSON.stringify(incoming)).not.toContain("sensitive body");
+  expect(incoming.map((e) => e.seq)).toEqual(incoming.map((_, i) => i + 1));
+  expect(incoming[0].runId).not.toBe(events[0].runId);
+  expect(incoming.at(-1)!.bytesIn).toBe(events.at(-1)!.bytesOut);
+});
 test("Markdown two devices: independent edits merge, overlapping edits require explicit resolution, replay survives restart", async () => {
   const { create, notes, exchange, root } = setup();
   const a = create(0, notes(0)),

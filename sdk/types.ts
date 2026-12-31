@@ -15,6 +15,7 @@ export type State = {
 export type Change = { key: string; value: string | null };
 export type Table = { name: string; keys: string[]; columns: string[] };
 export interface Adapter {
+  readonly adapterKind?: 'markdown' | 'sqlite';
   scan(): Record<string, string>;
   apply(changes: Change[]): void;
   merge?(base: string, left: string, right: string): string | null;

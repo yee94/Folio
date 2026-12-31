@@ -1,5 +1,7 @@
 # folio-markdown
 
+在 `sync` 命令末尾加 `--progress`，从 stderr 逐行读取 JSON 进度事件，stdout 仍返回最终结果。`--progress-items` 额外输出变更文件的相对路径。按 `runId` 和 `seq` 更新界面，`percent` 是总体估计，`etaMs` 为 `null` 时隐藏剩余时间。仅 `state=completed` 表示本轮同步完成。
+
 Blood 原生 Markdown 同步命令。解压后直接运行 `./folio-markdown help`，Windows 使用 `folio-markdown.exe`。本地目录交换只使用系统库，远端同步需要系统 `curl`。源码构建命令为 `blood build markdown_cli.main --release -o folio-markdown`。
 
 ```sh

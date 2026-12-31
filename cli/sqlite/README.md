@@ -1,5 +1,7 @@
 # folio-sqlite
 
+在 `sync` 命令末尾加 `--progress`，从 stderr 逐行读取 JSON 进度事件，stdout 仍返回最终结果。`--progress-items` 额外输出表名和编码后的主键，请保护这些信息。按 `runId` 和 `seq` 更新界面，`percent` 是总体估计，`etaMs` 为 `null` 时隐藏剩余时间。仅 `state=completed` 表示本轮同步完成。
+
 Blood 原生 SQLite 同步命令。解压后直接运行 `./folio-sqlite help`，Windows 使用 `folio-sqlite.exe`。链接系统 SQLite，远端同步需要系统 `curl`。源码构建需 SQLite 开发头文件及库，在仓库根目录运行 `blood build sqlite_cli.main --release -o folio-sqlite`。
 
 示例用系统 `sqlite3` 创建和查询数据。同步程序直接调用 SQLite 库。两端先建好相同表结构，`keys` 指定稳定业务键，`columns` 只选需要同步的列并包含全部键。

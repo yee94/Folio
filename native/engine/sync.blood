@@ -11,8 +11,11 @@ priv fn checked_get(c: ftypes.Config, target: str, b: ftypes.Block) -> std.bytes
     wire
 }
 
-priv fn receive(mut r: Replica, c: ftypes.Config, target: str, b: ftypes.Block) -> bool needs { Adapter, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ftypes.Failure } {
+priv fn receive(mut p: Progress, mut r: Replica, c: ftypes.Config, target: str, b: ftypes.Block) -> bool needs { Observer, std.sys.Clock, Adapter, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ftypes.Failure } {
+    emit(mut p, "running", Detail { block: b.id.clone(), action: "download" })
     let wire = checked_get(c, target, b)?
+    p.bytes_in += wire.len()
+    emit(mut p, "running", Detail { block: b.id.clone(), action: "verify" })
     let d = parse(fwire.unpack(c, wire)?)?
     if text(d.root(), "kind")? != "journal" { fail bad("invalid_kind") }
     let ops = folio.parse_ops_json(field(d.root(), "ops")?.raw_bytes(), r.sip) ?? fail bad("invalid_operations")
@@ -30,22 +33,27 @@ priv fn receive(mut r: Replica, c: ftypes.Config, target: str, b: ftypes.Block) 
         }
         vector.insert(op.actor.clone(), op.seq)
     }
+    emit(mut p, "running", Detail { block: b.id.clone(), action: "merge" })
     let before = view_items(r.st)
     let old = std.mem.replace(mut r.st, folio.State.empty(c.scope, r.sip))
     r.st = folio.apply_ops_to_validated(move old, move ops, r.sip) ?? fail bad("invalid_operation")
     reconcile(mut r, c)?
     r.book.seen.push(b.id.clone())
-    apply_intent(mut r, c, move before)?
+    apply_intent(mut p, mut r, c, move before)?
     true
 }
 
-priv fn snapshot(mut r: Replica, c: ftypes.Config, target: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { ftypes.Failure } {
+priv fn snapshot(mut p: Progress, mut r: Replica, c: ftypes.Config, target: str) -> str needs { Observer, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { ftypes.Failure } {
     let packet = "{\"kind\":\"snapshot\",\"state\":${r.book.state},\"covered\":${std.json.encode(r.book.seen)}}"
     let data = fwire.pack(c, "snapshot", packet)?
     if data.len() > MAX_WIRE { fail bad("snapshot_too_large") }
     let hash = fwire.digest(data)
+    p.total = (data.len() + CHUNK - 1) / CHUNK
+    if data.len() > CHUNK { p.total += 1 }
     if data.len() <= CHUNK {
+        emit(mut p, "running", Detail { block: hash.clone(), action: "upload" })
         ftransport.put(c, target, "snapshot", hash, data)?
+        p.bytes_out += data.len()
         return hash
     }
     let chunks: Vec<str> = []
@@ -54,7 +62,10 @@ priv fn snapshot(mut r: Replica, c: ftypes.Config, target: str) -> str needs { s
         let end = if data.len() - pos > CHUNK { pos + CHUNK } else { data.len() }
         let part = data.view_of()[pos..end]
         let h = fwire.digest(part)
+        emit(mut p, "running", Detail { block: h.clone(), action: "upload" })
         ftransport.put(c, target, "blob", h, part)?
+        p.bytes_out += part.len
+        p.done += 1
         chunks.push(move h)
         pos = end
     }
@@ -67,15 +78,18 @@ priv fn snapshot(mut r: Replica, c: ftypes.Config, target: str) -> str needs { s
     w.end_object()
     let manifest = fwire.pack(c, "manifest", w.finish())?
     let id = fwire.digest(manifest)
+    emit(mut p, "running", Detail { block: id.clone(), action: "manifest" })
     ftransport.put(c, target, "snapshot", id, manifest)?
+    p.bytes_out += manifest.len()
     id
 }
 
-priv fn assemble(r: Replica, c: ftypes.Config, target: str, root: std.json.DocNode) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { ftypes.Failure } {
+priv fn assemble(mut p: Progress, r: Replica, c: ftypes.Config, target: str, root: std.json.DocNode) -> str needs { Observer, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ftypes.Failure } {
     let .Some(length) = field(root, "length")?.as_u64() else { fail bad("invalid_manifest") }
     let chunks = std.json.decode<Vec<str>>(raw(field(root, "chunks")?)?) ?? fail bad("invalid_manifest")
     if length == 0 || length > MAX_WIRE || chunks.len() != (length + CHUNK - 1) / CHUNK { fail bad("invalid_manifest") }
     let all = std.bytes.Bytes.with_capacity(length)
+    p.total = chunks.len() + 1
     for i in 0..chunks.len() {
         let hash = chunks[i]
         check_hex(hash)?
@@ -84,10 +98,13 @@ priv fn assemble(r: Replica, c: ftypes.Config, target: str, root: std.json.DocNo
         let size = if left > CHUNK { CHUNK } else { left }
         let part = std.sys.Fs.read_regular_bounded_nofollow(path, CHUNK) ?? std.bytes.Bytes.new()
         if part.len() != size || fwire.digest(part) != hash {
+            emit(mut p, "running", Detail { block: hash.clone(), action: "download" })
             part = checked_get(c, target, ftypes.Block { id: hash.clone(), kind: "blob", size: size })?
+            p.bytes_in += part.len()
             persist(path, part, false)?
-        }
+        } else { emit(mut p, "running", Detail { block: hash.clone(), action: "reuse" }) }
         all.push_bytes(part)
+        p.done += 1
     }
     if fwire.digest(all) != text(root, "hash")? { fail bad("corrupt_snapshot") }
     let packet = fwire.unpack(c, all)?
@@ -95,12 +112,14 @@ priv fn assemble(r: Replica, c: ftypes.Config, target: str, root: std.json.DocNo
     packet
 }
 
-priv fn restore(mut r: Replica, c: ftypes.Config, target: str, b: ftypes.Block) needs { Adapter, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ftypes.Failure } {
+priv fn restore(mut p: Progress, mut r: Replica, c: ftypes.Config, target: str, b: ftypes.Block) needs { Observer, std.sys.Clock, Adapter, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ftypes.Failure } {
     if r.book.seen.contains(b.id) { return }
     if r.st.vector.len() > 0 { fail bad("snapshot_requires_empty_target") }
+    emit(mut p, "running", Detail { block: b.id.clone(), action: "download" })
     let wire = checked_get(c, target, b)?
+    p.bytes_in += wire.len()
     let d = parse(fwire.unpack(c, wire)?)?
-    let snap = if text(d.root(), "kind")? == "manifest" { parse(assemble(r, c, target, d.root())?)? } else { move d }
+    let snap = if text(d.root(), "kind")? == "manifest" { parse(assemble(mut p, r, c, target, d.root())?)? } else { move d }
     let root = snap.root()
     if text(root, "kind")? != "snapshot" { fail bad("invalid_snapshot") }
     let state = folio.parse_state_json(field(root, "state")?.raw_bytes(), r.sip) ?? fail bad("invalid_snapshot")
@@ -110,7 +129,7 @@ priv fn restore(mut r: Replica, c: ftypes.Config, target: str, b: ftypes.Block) 
     r.st = folio.normalize_and_validate_state(move state, r.sip) ?? fail bad("invalid_snapshot_state")
     r.book.seen = move covered
     r.book.seen.push(b.id.clone())
-    apply_intent(mut r, c, [])?
+    apply_intent(mut p, mut r, c, [])?
 }
 
 priv fn status(r: Replica, c: ftypes.Config, captured: u64, sent: u64, received: u64, missing: u64, hash: str) -> str fails { ftypes.Failure } {
@@ -139,21 +158,25 @@ priv fn status(r: Replica, c: ftypes.Config, captured: u64, sent: u64, received:
     w.finish()
 }
 
-priv fn exchange(mut r: Replica, c: ftypes.Config, args: Vec<str>, captured: u64) -> (str, u8) needs { std.sys.Fs, Adapter, std.sys.Process, std.sys.Env, std.sys.Random } fails { ftypes.Failure } {
+priv fn exchange(mut p: Progress, mut r: Replica, c: ftypes.Config, args: Vec<str>, captured: u64) -> (str, u8) needs { Observer, std.sys.Clock, std.sys.Fs, Adapter, std.sys.Process, std.sys.Env, std.sys.Random } fails { ftypes.Failure } {
     let target = args[2]
     let server = target == "--server"
     if server && (c.mode == "peer" || c.url.is_empty()) { fail bad("destination_forbidden") }
     if server && c.mode == "journal" && args.len() > 3 { fail bad("snapshot_forbidden") }
+    stage(mut p,"list",0)
     let blocks = ftransport.list(c, target)?
+    p.completed += 1
     if args.len() == 5 {
+        stage(mut p,"bootstrap",0)
         let found = for i in 0..blocks.len() {
             if blocks[i].kind == "snapshot" && blocks[i].id == args[4] { break true }
         } else { false }
         if !found { fail bad("snapshot_unavailable") }
         for i in 0..blocks.len() {
-            if blocks[i].kind == "snapshot" && blocks[i].id == args[4] { restore(mut r, c, target, blocks[i])?; break }
+            if blocks[i].kind == "snapshot" && blocks[i].id == args[4] { restore(mut p, mut r, c, target, blocks[i])?; break }
         }
     }
+    if args.len() == 5 { p.completed += 1 }
     let known = std.SecureMap.with_key<str, bool>(r.sip)
     for i in 0..r.book.seen.len() { known.insert(r.book.seen[i].clone(), true) }
     let remote = std.SecureMap.with_key<str, bool>(r.sip)
@@ -165,15 +188,33 @@ priv fn exchange(mut r: Replica, c: ftypes.Config, args: Vec<str>, captured: u64
         if known.get_view_str(b.id) is .None { waiting.push(i) }
     }
     let received: u64 = 0
+    stage(mut p,"receive",waiting.len())
     while !waiting.is_empty() {
         let retry: Vec<u64> = []
         for i in 0..waiting.len() {
-            if receive(mut r, c, target, blocks[waiting[i]])? { received += 1 } else { retry.push(waiting[i]) }
+            let b = blocks[waiting[i]]
+            if receive(mut p, mut r, c, target, b)? {
+                received += 1
+                p.done += 1
+                emit(mut p, "running", Detail { block: b.id.clone(), action: "accepted" })
+            } else {
+                emit(mut p, "running", Detail { block: b.id.clone(), action: "deferred" })
+                retry.push(waiting[i])
+            }
         }
         if waiting.len() == retry.len() { break }
         waiting = move retry
     }
     let sent: u64 = 0
+    if waiting.is_empty() { p.completed += 1 }
+    let uploads: u64 = 0
+    if p.enabled {
+        for i in 0..r.book.outgoing.len() {
+            let id = r.book.outgoing[i]
+            if remote.get_view_str(id) is .None && !(server && r.book.sent.contains(id)) { uploads += 1 }
+        }
+    }
+    stage(mut p,"send",uploads)
     for i in 0..r.book.outgoing.len() {
         let id = r.book.outgoing[i].clone()
         if server && r.book.sent.contains(id) { continue }
@@ -181,13 +222,21 @@ priv fn exchange(mut r: Replica, c: ftypes.Config, args: Vec<str>, captured: u64
             check_hex(id)?
             let bytes = std.sys.Fs.read_regular_bounded_nofollow("${r.dir}/$id.journal", MAX_WIRE) ?? fail bad("missing_local_block")
             if fwire.digest(bytes) != id { fail bad("corrupt_local_block") }
+            emit(mut p, "running", Detail { block: id.clone(), action: "upload" })
             ftransport.put(c, target, "journal", id, bytes)?
+            p.bytes_out += bytes.len()
+            p.done += 1
+            emit(mut p, "running", Detail { block: id.clone(), action: "accepted" })
             sent += 1
         }
         if server { r.book.sent.push(id.clone()) }
     }
     if server { save(mut r)? }
-    let hash = if args.len() == 4 && waiting.is_empty() { snapshot(mut r, c, target)? } else { "" }
+    p.completed += 1
+    if args.len() == 4 && waiting.is_empty() { stage(mut p,"snapshot",0) }
+    let hash = if args.len() == 4 && waiting.is_empty() { snapshot(mut p, mut r, c, target)? } else { "" }
+    if !hash.is_empty() { p.completed += 1 }
+    stage(mut p,"finalize",0)
     let code: u8 = if waiting.is_empty() { 0 } else { 2 }
     (status(r, c, captured, sent, received, waiting.len(), hash)?, code)
 }

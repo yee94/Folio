@@ -2,14 +2,14 @@ namespace fengine
 
 priv fn usage(adapter: str) -> str {
     let location = if adapter == "markdown" { "DIRECTORY" } else { "DATABASE TABLES_JSON" }
-    "folio-$adapter\n  init CONFIG SPACE $location [--join INVITATION] [--hosted URL | --journal URL]\n  public CONFIG\n  invite CONFIG PRIVATE_FILE\n  trust CONFIG PEER_PUBLIC_JSON\n  status|capture CONFIG\n  conflicts CONFIG [--values]\n  resolve CONFIG DECISION_JSON\n  sync CONFIG EXCHANGE_DIRECTORY|--server [--snapshot | --bootstrap HASH]\n  provision CONFIG ADMIN_TOKEN_FILE [LOCAL_ADMIN_URL]\n  capabilities\n"
+    "folio-$adapter\n  init CONFIG SPACE $location [--join INVITATION] [--hosted URL | --journal URL]\n  public CONFIG\n  invite CONFIG PRIVATE_FILE\n  trust CONFIG PEER_PUBLIC_JSON\n  status|capture CONFIG\n  conflicts CONFIG [--values]\n  resolve CONFIG DECISION_JSON\n  sync CONFIG EXCHANGE_DIRECTORY|--server [--snapshot | --bootstrap HASH] [--progress | --progress-items]\n  provision CONFIG ADMIN_TOKEN_FILE [LOCAL_ADMIN_URL]\n  capabilities\n"
 }
 
-priv fn execute(args: Vec<str>, adapter: str) -> (str, u8) needs { Adapter, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
+priv fn execute(mut p: Progress, args: Vec<str>, adapter: str) -> (str, u8) needs { Observer, std.sys.Clock, Adapter, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
     if args.is_empty() || args[0] == "help" || args[0] == "--help" { return (usage(adapter), 0) }
     let cmd = args[0]
     if cmd == "capabilities" {
-        return ("{\"version\":1,\"adapter\":\"$adapter\",\"runtime\":\"blood\",\"commands\":[\"init\",\"public\",\"invite\",\"trust\",\"status\",\"capture\",\"conflicts\",\"resolve\",\"sync\",\"provision\"]}", 0)
+        return ("{\"version\":1,\"adapter\":\"$adapter\",\"runtime\":\"blood\",\"progressVersion\":1,\"commands\":[\"init\",\"public\",\"invite\",\"trust\",\"status\",\"capture\",\"conflicts\",\"resolve\",\"sync\",\"provision\"]}", 0)
     }
     if args.len() < 2 || args[1].is_empty() { fail bad("config_required") }
     let file = args[1]
@@ -18,6 +18,7 @@ priv fn execute(args: Vec<str>, adapter: str) -> (str, u8) needs { Adapter, std.
     let .Some(lock) = std.sys.Fs.try_lock_path("$file.lock") ?? fail bad("lock_failed") else { fail bad("busy") }
     defer std.sys.Fs.Lock.release(move lock)
     let c = config(file, adapter)?
+    p.mode = c.mode.clone()
     match cmd {
         "public" if args.len() == 2 => return (public_json(c), 0)
         "invite" if args.len() == 3 => {
@@ -58,21 +59,52 @@ priv fn execute(args: Vec<str>, adapter: str) -> (str, u8) needs { Adapter, std.
     let r = load(c, file, adapter)?
     if cmd == "status" { return (status(r, c, 0, 0, 0, 0, "")?, 0) }
     if cmd == "conflicts" { return (report_conflicts(r.st, args.len() == 3)?, 0) }
-    let count = capture(mut r, c)?
-    if cmd == "sync" { return exchange(mut r, c, args, count)? }
-    if cmd == "resolve" { resolve_choice(mut r, c, args[2])? }
+    stage(mut p,"scan",0)
+    let count = capture(mut p, mut r, c)?
+    p.completed += 1
+    if cmd == "sync" { return exchange(mut p, mut r, c, args, count)? }
+    if cmd == "resolve" { resolve_choice(mut p, mut r, c, args[2])? }
     (status(r, c, count, 0, 0, 0, "")?, 0)
 }
 
-pub fn run(args: Vec<str>, adapter: str) -> u8 needs { Adapter, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env } {
-    let result: Result<(str, u8), ftypes.Failure> = try { execute(args, adapter)? }
+pub fn run(args: Vec<str>, adapter: str) -> u8 needs { Observer, std.sys.Clock, Adapter, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    let input = args.clone()
+    let p = Progress { adapter: adapter.clone() }
+    if input.len() >= 4 && input[0] == "sync" {
+        let last = input[input.len()-1].clone()
+        if last == "--progress" || last == "--progress-items" {
+            let _ = input.pop() ?? return 1
+            p.enabled = true
+            p.items = last == "--progress-items"
+            p.started = std.sys.Clock.now()
+            let nonce = std.sys.Random.bytes(16) ?? Vec.new<u8>()
+            p.run_id = if nonce.is_empty() { "${p.started}" } else { std.enc.hex_str(nonce) }
+            if input[2] == "--server" { p.transport = "http" }
+            if input.len() > 3 {
+                p.strategy = if input[3] == "--snapshot" { "snapshot" } else { "bootstrap" }
+                p.stages += 1
+            }
+            emit(mut p, "running", Detail {})
+        }
+    }
+    let result: Result<(str, u8), ftypes.Failure> = try { execute(mut p, input, adapter)? }
     match move result {
         .Ok(pair) => {
             let (message, code) = move pair
+            emit(mut p, if code == 0 { "completed" } else { "partial" }, Detail {  })
             std.sys.Stdio.write_out("$message\n") ?? return 1
             code
         }
         .Err(err) => {
+            if p.enabled {
+                // Adapter diagnostics may contain private paths and SQL text.
+                match err.code {
+                    "busy" | "config_missing" | "destination_forbidden" | "snapshot_forbidden" | "snapshot_unavailable" | "corrupt_block" | "missing_local_block" | "external_edit_during_apply" | "explicit_resolution_required" => p.error = err.code.clone()
+                    _ => ()
+                }
+                emit(mut p, "failed", Detail {})
+                return 1
+            }
             std.sys.Stdio.write_err_bytes("{\"error\":${std.json.encode(err.code)}}\n") ?? return 1
             1
         }

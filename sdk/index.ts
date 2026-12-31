@@ -4,6 +4,8 @@ import { reduce } from "../core";
 import { applyDelta } from "./delta";
 import { actorId, digest, pack, unpack, type Credentials } from "./wire";
 import type { Adapter, Change, Op, State } from "./types";
+import type { Progress } from "./progress";
+export type { SyncProgress, SyncOptions } from "./progress";
 export type * from "./types";
 export { generateKey, generateIdentity } from "../crypto";
 export { reduce };
@@ -60,6 +62,9 @@ function validateSnapshot(state: State) {
 
 /** One instance owns one adapter and one private metadata file. No implicit network. */
 export class Replica {
+  get adapterKind() {
+    return this.c.adapter.adapterKind ?? "custom";
+  }
   private db: Database;
   private actor: string;
   private c: Options;
@@ -161,7 +166,7 @@ export class Replica {
     if (diff(s.view, target).length) s.intent = { from: s.view, to: target };
     this.save(s);
   }
-  private recover() {
+  private recover(progress?: Progress) {
     const s = this.read();
     if (!s.intent) return;
     const { from, to } = s.intent,
@@ -172,19 +177,24 @@ export class Replica {
         throw Error("external_edit_during_apply");
       return true;
     });
-    if (batch.length) this.c.adapter.apply(batch);
+    if (batch.length) {
+      progress?.emit("apply");
+      progress?.changes(batch);
+      this.c.adapter.apply(batch);
+    }
     s.view = to;
     delete s.intent;
     this.save(s);
   }
-  capture() {
-    this.db.transaction(() => this.recover()).immediate();
+  capture(progress?: Progress) {
+    this.db.transaction(() => this.recover(progress)).immediate();
     return this.db
       .transaction(() => {
         const s = this.read(),
           view = this.c.adapter.scan(),
           changes = diff(s.view, view);
         if (!changes.length) return 0;
+        progress?.changes(changes);
         for (const { key } of changes)
           if (isConflict(s.state.heads[key]))
             throw Error("explicit_resolution_required");
@@ -247,12 +257,17 @@ export class Replica {
       return pack(this.c, { kind: "snapshot", state, covered });
     })();
   }
+  outboxHashes(unsentOnly = false) {
+    return (
+      this.db
+        .query(
+          `SELECT hash FROM blocks WHERE data IS NOT NULL ${unsentOnly ? "AND sent=0" : ""} ORDER BY rowid`,
+        )
+        .all() as { hash: string }[]
+    ).map((row) => row.hash);
+  }
   *outbox(unsentOnly = false) {
-    for (const { hash } of this.db
-      .query(
-        `SELECT hash FROM blocks WHERE data IS NOT NULL ${unsentOnly ? "AND sent=0" : ""} ORDER BY rowid`,
-      )
-      .all() as { hash: string }[]) {
+    for (const hash of this.outboxHashes(unsentOnly)) {
       const row = this.db
         .query("SELECT data FROM blocks WHERE hash=?")
         .get(hash) as { data: Uint8Array };
@@ -271,8 +286,9 @@ export class Replica {
   async restoreSnapshot(
     wire: Uint8Array,
     fetchPart: (hash: string, size: number) => Promise<Uint8Array>,
+    progress?: Progress,
   ) {
-    if (wire[0] === 1) return this.receive(wire, "snapshot");
+    if (wire[0] === 1) return this.receive(wire, "snapshot", progress);
     const manifest = unpack(this.c, wire);
     if (
       manifest.kind !== "manifest" ||
@@ -288,6 +304,7 @@ export class Replica {
       "DELETE FROM partial WHERE hash NOT IN (SELECT value FROM json_each(?))",
       [JSON.stringify(manifest.chunks)],
     );
+    if (progress) progress.total = manifest.chunks.length + 1;
     for (const [i, h] of manifest.chunks.entries()) {
       const offset = i * 1048576,
         size = Math.min(1048576, manifest.length - offset);
@@ -297,16 +314,21 @@ export class Replica {
         if (part.length !== size || digest(part) !== h)
           throw Error("corrupt_chunk");
         this.db.run("INSERT OR REPLACE INTO partial VALUES (?,?)", [h, part]);
-      }
+      } else progress?.emit("reuse", h);
       bytes.set(part, offset);
+      if (progress) progress.done++;
     }
     if (digest(bytes) !== manifest.hash) throw Error("invalid_manifest");
-    const applied = this.receive(bytes, "snapshot");
+    const applied = this.receive(bytes, "snapshot", progress);
     this.db.exec("DELETE FROM partial");
     return applied;
   }
-  receive(data: Uint8Array, expected?: "snapshot" | "journal") {
-    this.capture();
+  receive(
+    data: Uint8Array,
+    expected?: "snapshot" | "journal",
+    progress?: Progress,
+  ) {
+    this.capture(progress);
     const hash = digest(data);
     if (this.has(hash)) return false;
     const p = unpack(this.c, data);
@@ -382,7 +404,7 @@ export class Replica {
         this.materialize(s);
       })
       .immediate();
-    this.db.transaction(() => this.recover()).immediate();
+    this.db.transaction(() => this.recover(progress)).immediate();
     return true;
   }
   close() {

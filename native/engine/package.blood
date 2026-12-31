@@ -1,6 +1,6 @@
 Package {
     name: "folio_engine"
-    caps: [.Fs, .Random, .Process, .Env, .Stdio]
+    caps: [.Fs, .Random, .Process, .Env, .Stdio, .Clock]
     deps: [
         Dep { name: "folio_types", caps: [] }
         Dep { name: "folio_core", caps: [], allow_ffi: true }

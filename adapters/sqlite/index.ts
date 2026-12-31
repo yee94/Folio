@@ -81,6 +81,7 @@ function isUniqueConstraintError(err: unknown): boolean {
 }
 
 export class SQLiteAdapter implements Adapter {
+  readonly adapterKind = 'sqlite';
   private readonly db: Database;
   private readonly schema: ValidatedSchema;
   private readonly stmts: Map<string, TableStatements>;

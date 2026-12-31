@@ -7,5 +7,5 @@ priv layer Files: fengine.Adapter needs { std.sys.Fs } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Files } { fengine.run(std.os.args(), "markdown") }
+    provide { std.sys.Host, fengine.JsonLines, Files } { fengine.run(std.os.args(), "markdown") }
 }

@@ -286,6 +286,7 @@ function statToTrackedDoc(
 }
 
 export class MarkdownAdapter implements Adapter {
+  readonly adapterKind = 'markdown';
   private readonly directory: string;
   private readonly extensions: string[];
   private readonly customStateDir?: string;

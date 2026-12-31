@@ -65,6 +65,10 @@ try {
 - `sync CONFIG DIRECTORY --snapshot` 发布加密快照，返回其哈希。新建空目标用 `sync CONFIG DIRECTORY --bootstrap HASH` 安装指定基线并补尾部。已有数据的目标会拒绝直接恢复。快照和操作都必须来自可信写入者。
 - 配置文件包含私钥、空间密钥和访问令牌。原生 CLI 的 `CONFIG.folio/` 含明文状态、进度及待发记录。二者放在私有目录，随业务数据一起做一致性备份。不要在写入身份不变时删除或回滚元数据。
 
+## GUI 与宿主集成
+
+在 `sync` 命令末尾加 `--progress`，从 stderr 逐行读取 JSON 事件。需要显示文件相对路径或 SQLite 记录键时改用 `--progress-items`。TypeScript 宿主通过 `sync(replica, transport, { onProgress })` 订阅。[同步进度事件 v1](sdk/progress.md) 列出阶段、总体进度、预计剩余时间、传输方式与终态。
+
 ## 可选的自托管服务
 
 [服务端与管理命令](server/README.md) 都由 Blood 编译。下载 `folio-host-平台-架构.tar.gz` 或按 [Docker 部署](deploy/README.md) 导入镜像。服务使用系统 SQLite，管理命令调用 curl。两者都无需 Bun。

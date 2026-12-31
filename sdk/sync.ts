@@ -11,6 +11,8 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { digest, limit } from "./wire";
 import type { Replica } from "./index";
+import { Progress, type SyncOptions } from "./progress";
+export type { SyncOptions, SyncProgress } from "./progress";
 
 type Kind = "journal" | "snapshot" | "blob";
 interface Block {
@@ -19,6 +21,7 @@ interface Block {
   size: number;
 }
 export interface Exchange {
+  readonly transport?: "directory" | "http";
   readonly destination: "device" | "server";
   list(): Promise<Block[]>;
   get(block: Block): Promise<Uint8Array>;
@@ -32,6 +35,7 @@ export function directory(path: string): Exchange {
   mkdirSync(path, { recursive: true, mode: 0o700 });
   return {
     destination: "device",
+    transport: "directory",
     async list() {
       return readdirSync(path)
         .sort()
@@ -119,6 +123,7 @@ export function remote(
   }
   return {
     destination: "server",
+    transport: "http",
     async list() {
       return JSON.parse((await request()).toString()).blocks;
     },
@@ -132,13 +137,35 @@ export function remote(
 export async function sync(
   replica: Replica,
   transport: Exchange,
-  options: {
-    publishSnapshot?: boolean;
-    bootstrap?: string;
-    signal?: AbortSignal;
-  } = {},
+  options: SyncOptions = {},
 ) {
-  const { mode } = replica.status();
+  const progress = new Progress(
+    { ...options },
+    "unknown",
+    transport.transport ?? "custom",
+    replica.adapterKind ?? "custom",
+  );
+  try {
+    progress.emit();
+    const { mode } = replica.status();
+    progress.mode = mode;
+    const result = await exchange(replica, transport, options, progress, mode);
+    progress.finish(result.missing ? "partial" : "completed");
+    return result;
+  } catch (error) {
+    const cancelled = options.signal?.aborted === true;
+    progress.finish(cancelled ? "cancelled" : "failed");
+    throw error;
+  }
+}
+
+async function exchange(
+  replica: Replica,
+  transport: Exchange,
+  options: SyncOptions,
+  p: Progress,
+  mode: string,
+) {
   if (
     mode === "local" ||
     (mode === "peer" && transport.destination === "server")
@@ -152,8 +179,14 @@ export async function sync(
     throw Error("snapshot_forbidden");
   const check = () => options.signal?.throwIfAborted();
   check();
-  const captured = replica.capture();
+  p.begin("scan");
+  const captured = replica.capture(p);
+  p.completed++;
+  p.begin("list");
+  check();
   const blocks = await transport.list();
+  check();
+  p.completed++;
   const known = new Set(blocks.map((b) => b.id));
   let sent = 0,
     received = 0,
@@ -167,33 +200,45 @@ export async function sync(
       b.size > hardLimit
     )
       throw Error("invalid_block");
+    p.emit("download", b.id);
     const wire = await transport.get(b);
     check();
     if (wire.length !== b.size || digest(wire) !== b.id)
       throw Error("corrupt_block");
+    p.bytesIn += wire.length;
+    p.emit("verify", b.id);
     return wire;
   }
   if (options.bootstrap) {
+    p.begin("bootstrap");
     const b = blocks.find(
       (x) => x.id === options.bootstrap && x.kind === "snapshot",
     );
     if (!b) throw Error("snapshot_unavailable");
-    await replica.restoreSnapshot(await read(b), (id, size) =>
-      read({ id, kind: "blob", size }),
+    await replica.restoreSnapshot(
+      await read(b),
+      (id, size) => read({ id, kind: "blob", size }),
+      p,
     );
+    p.completed++;
   }
   const pending = blocks.filter(
     (b) => b.kind === "journal" && !replica.has(b.id),
   );
   let missing = 0;
+  p.begin("receive", pending.length);
   while (pending.length) {
     const count = pending.length;
     for (const b of pending.splice(0)) {
       const bytes = await read(b);
       try {
-        if (replica.receive(bytes, "journal")) received++;
+        p.emit("merge", b.id);
+        if (replica.receive(bytes, "journal", p)) received++;
+        p.done++;
+        p.emit("accepted", b.id);
       } catch (e) {
         if ((e as Error).message !== "missing_dependency") throw e;
+        p.emit("deferred", b.id);
         pending.push(b);
       }
     }
@@ -202,33 +247,59 @@ export async function sync(
       break;
     }
   }
+  if (!missing) p.completed++;
+  p.begin(
+    "send",
+    options.onProgress && replica.outboxHashes
+      ? replica
+          .outboxHashes(transport.destination === "server")
+          .filter((hash) => !known.has(hash)).length
+      : null,
+  );
   for (const { hash, data } of replica.outbox(
     transport.destination === "server",
   )) {
     check();
     if (!known.has(hash)) {
+      p.emit("upload", hash);
       await transport.put("journal", hash, data);
+      p.bytesOut += data.length;
+      p.done++;
+      p.emit("accepted", hash);
       sent++;
     }
     if (transport.destination === "server") replica.acknowledge(hash);
   }
+  p.completed++;
+  check();
   if (options.publishSnapshot) {
     if (missing) throw Error("missing_dependency");
+    p.begin("snapshot");
     let data = replica.snapshot();
+    p.total = data.length > 1048576 ? Math.ceil(data.length / 1048576) + 1 : 1;
     if (data.length > 1048576) {
       const chunks: string[] = [];
       for (let offset = 0; offset < data.length; offset += 1048576) {
         check();
         const part = data.subarray(offset, offset + 1048576),
           hash = digest(part);
+        p.emit("upload", hash);
         await transport.put("blob", hash, part);
+        p.bytesOut += part.length;
+        p.done++;
         chunks.push(hash);
       }
       data = replica.snapshotManifest(digest(data), data.length, chunks);
     }
     snapshot = digest(data);
+    check();
+    p.emit(p.done ? "manifest" : "upload", snapshot);
     await transport.put("snapshot", snapshot, data);
+    p.bytesOut += data.length;
+    p.completed++;
   }
+  p.begin("finalize");
+  check();
   return {
     captured,
     sent,
