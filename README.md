@@ -2,7 +2,7 @@
 
 **中文** | [English](README.en.md)
 
-**Folio 是用 [Blood](https://github.com/anomalyco/blood) 编写的跨平台离线同步 SDK。** 应用可以在 macOS、Linux、Windows、iOS 和 Android 上嵌入同一套原生核心，合并多台设备对业务数据的修改。五个平台的 [SDK 下载包](#包大小)均小于 **4 MiB**，本机内核批处理实测 **31.8 万次操作/秒**。
+**Folio 是用 [Blood](https://github.com/anomalyco/blood) 编写的跨平台离线同步 SDK。** 应用可以在 macOS、Linux、Windows、iOS 和 Android 上嵌入同一套原生核心，合并多台设备对业务数据的修改。在 iOS 和 macOS 上，接入 Folio 后，Swift 示例程序的[可执行文件增大约 **0.47 MiB**](#包大小)。本机内核批处理实测 **31.8 万次操作/秒**。
 
 [下载](https://github.com/yee94/Folio/releases) · [底层 SDK](#底层-sdk) · [性能实测](#性能实测) · [包大小](#包大小) · [Markdown](#markdown) · [SQLite](#sqlite)
 
@@ -112,6 +112,19 @@ try {
 | 单次变更，100 B 或 4 KiB | P95 为 0.041 ms |
 
 ## 包大小
+
+### 接入 SDK 后的体积增量
+
+用 Xcode 27.3 分别构建接入 RC8 前后的同一个最小 Swift 示例，比较链接并剥离本地符号后的未压缩可执行文件。接入版本包含 Swift 绑定，静态链接原生核心，调用了批量提交、读取结果和确认事务接口。
+
+| 目标平台 | 接入前 | 接入后 | 增量 |
+| --- | ---: | ---: | ---: |
+| iOS 17.4 arm64 | 67,088 B | 559,520 B | **481 KiB** |
+| macOS 15 arm64 | 51,096 B | 546,392 B | **484 KiB** |
+
+运行 `bash benchmarks/linked-size.sh <Apple SDK 解压目录>` [复现实测](benchmarks/linked-size.sh)。实际增量随调用的接口和构建配置变化。
+
+### 下载包大小
 
 以下为 [RC8 发布附件](https://github.com/yee94/Folio/releases/tag/v0.1.0-rc.8) 的压缩下载大小。桌面综合包包含原生库、CLI 和参考宿主。Apple 包包含 XCFramework 和 Swift 源码。
 

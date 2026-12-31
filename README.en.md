@@ -2,7 +2,7 @@
 
 [中文](README.md) | **English**
 
-**Folio is an embeddable, offline-first sync SDK written in [Blood](https://github.com/anomalyco/blood).** Use the same native core on macOS, Linux, Windows, iOS and Android to merge changes to your app’s own data. Each [SDK download](#package-sizes) is under **4 MiB** across all five platforms. The core processed **318,282 operations/s** in the local batch benchmark below.
+**Folio is an embeddable, offline-first sync SDK written in [Blood](https://github.com/anomalyco/blood).** Use the same native core on macOS, Linux, Windows, iOS and Android to merge changes to your app’s own data. Embedding Folio [added about **0.47 MiB**](#package-sizes) to the sample Swift executable on both iOS and macOS. The core processed **318,282 operations/s** in the local batch benchmark below.
 
 [Download](https://github.com/yee94/Folio/releases) · [Native SDK](#native-sdk) · [Performance](#performance) · [Package sizes](#package-sizes) · [Markdown](#markdown) · [SQLite](#sqlite)
 
@@ -112,6 +112,19 @@ try {
 | Single change, 100 B or 4 KiB | 0.041 ms P95 |
 
 ## Package sizes
+
+### Embedded SDK footprint
+
+We built the same minimal Swift host with and without RC8 using Xcode 27.3 and measured the uncompressed executables after linking and stripping. The integrated build includes the Swift binding and statically links the native core to submit a batch, read the result and commit it.
+
+| Target | Without Folio | With Folio | Increase |
+| --- | ---: | ---: | ---: |
+| iOS 17.4 arm64 | 67,088 B | 559,520 B | **481 KiB** |
+| macOS 15 arm64 | 51,096 B | 546,392 B | **484 KiB** |
+
+[Reproduce the measurement](benchmarks/linked-size.sh) with `bash benchmarks/linked-size.sh <extracted-apple-sdk>`. The increase depends on the APIs used and build settings.
+
+### Downloads
 
 [RC8 downloads](https://github.com/yee94/Folio/releases/tag/v0.1.0-rc.8), compressed. The desktop bundle includes the native library, CLIs and a reference host. The Apple package includes the XCFramework and Swift sources.
 
