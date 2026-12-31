@@ -6,9 +6,9 @@
 
 [Download](https://github.com/yee94/Folio/releases) · [Native SDK](#native-sdk) · [Performance](#performance) · [Package sizes](#package-sizes) · [Markdown](#markdown) · [SQLite](#sqlite)
 
-![A traveler edits a journal entry offline on a train, bookmarks it on a phone and sees both changes on a desktop at home.](assets/folio-journal.webp)
+![Offline, a laptop adds “Sunrise” to a journal entry and a phone adds an orange bookmark. After syncing with Folio, both devices show the new text and the bookmark.](assets/folio-offline-en.webp)
 
-Edit a journal entry offline on your laptop and bookmark it on your phone. When the devices reconnect, your app exchanges changes and Folio merges the text and bookmark into each local copy.
+**Edit an entry on your laptop and bookmark the same entry on your phone.** This journal app uses separate keys for the text and bookmark. When the devices reconnect, the app exchanges changes and Folio merges them on each device. The phone gets the new text and the laptop gets the bookmark.
 
 ## Native SDK
 
