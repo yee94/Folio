@@ -4,7 +4,7 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "folio_types", caps: [] }
-        Dep { name: "folio_engine", caps: [.Fs, .Random, .Process, .Env, .Stdio, .Clock], allow_ffi: true }
-        Dep { name: "folio_markdown", caps: [.Fs] }
+        Dep { name: "folio_engine", caps: [.Fs, .Random, .Process, .Env, .Stdio, .Clock, .Net], allow_ffi: true }
+        Dep { name: "folio_file", caps: [.Fs] }
     ]
 }

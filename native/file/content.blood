@@ -1,0 +1,107 @@
+namespace folio_file
+
+// Explicit value tags make text that looks like a binary marker unambiguous.
+priv fn printable(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 && b != 9 && b != 10 && b != 13 && b != 12 { return false }
+    }
+    true
+}
+
+pub fn encode_file(bytes: [u8], path: str) -> str {
+    if bytes.len >= 2 && bytes.len % 2 == 0 {
+        let bom = std.bytes.load_u16_le(bytes, 0)
+        if bom == 65534 || bom == 65279 {
+            let units: Vec<u16> = []
+            for i in 1..(bytes.len / 2) {
+                units.push(if bom == 65279 { std.bytes.load_u16_le(bytes,i*2) } else { std.bytes.load_u16_be(bytes,i*2) })
+            }
+            let text = std.utf16.utf16_to_utf8_strict(units) ?? return "b:${std.enc.base64_str(bytes,.Standard)}"
+            if printable(text) { return if bom == 65279 { "l:$text" } else { "r:$text" } }
+        }
+    }
+    let s = std.text.from_utf8_slice(bytes) ?? return "b:${std.enc.base64_str(bytes,.Standard)}"
+    if !printable(s) || s.starts_with("%PDF-") { return "b:${std.enc.base64_str(bytes,.Standard)}" }
+    if std.text.ascii_lower_str(path).ends_with(".json") { return "j:$s" }
+    "t:$s"
+}
+
+pub fn decode_file(value: str) -> Vec<u8> fails { ftypes.Failure } {
+    let err = ftypes.Failure { code: "invalid_file_encoding" }
+    if value.len() < 2 || value.byte(1) != 58 { fail err }
+    let text = value[2..].clone()
+    if value.starts_with("b:") {
+        let bytes = std.enc.base64_decode_vec_with(text, .Standard, .Strict) ?? fail err
+        if std.enc.base64_str(bytes, .Standard) != text { fail err }
+        return bytes
+    }
+    if value.starts_with("t:") || value.starts_with("j:") { return std.bytes.of_str(text) }
+    if !value.starts_with("l:") && !value.starts_with("r:") { fail err }
+    let bytes: Vec<u8> = []
+    let le = value.starts_with("l:")
+    bytes.push_u16_le(if le { 65279 } else { 65534 })
+    let units = std.utf16.utf8_to_utf16(text)
+    for i in 0..units.len() {
+        if le { bytes.push_u16_le(units[i]) } else { bytes.push_u16_be(units[i]) }
+    }
+    bytes
+}
+
+// Preserve numeric literals exactly. Arrays and nested objects are atomic
+// values here. Ambiguous duplicate keys require manual resolution.
+priv fn object_fields(s: str) -> Option<Map<str,str>> {
+    let doc = std.json.Doc.parse(s) ?? return .None
+    let obj = doc.root()
+    if !obj.is_object() || obj.len() > 4096 { return .None }
+    let fields = obj.fields()
+    let out: Map<str,str> = Map.new()
+    while fields.next(obj) is .Some(f) {
+        let key = f.key_str()
+        if out.lookup(key) is .Some(_) { return .None }
+        let raw = std.text.from_utf8_slice(f.value.raw_bytes()) ?? return .None
+        out.insert(move key,move raw)
+    }
+    .Some(move out)
+}
+
+priv fn merge_json(base: str,left: str,right: str) -> Option<str> {
+    let .Some(a) = object_fields(base) else { return .None }
+    let .Some(b) = object_fields(left) else { return .None }
+    let .Some(c) = object_fields(right) else { return .None }
+    let keys: Vec<str> = []
+    let lhs = b.keys_view()
+    let rhs = c.keys_view()
+    for i in 0..lhs.len { keys.push(lhs[i].clone()) }
+    for i in 0..rhs.len { if b.lookup(rhs[i]) is .None { keys.push(rhs[i].clone()) } }
+    keys.sort()
+    let w = std.json.Writer.with_capacity(base.len())
+    w.begin_object()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let old = a.lookup(k)
+        let l = b.lookup(k)
+        let r = c.lookup(k)
+        let value = if l == r || old == r { l } else if old == l { r } else { return .None }
+        if value is .Some(v) { w.field_raw(k,v) ?? return .None }
+    }
+    w.end_object()
+    .Some(w.finish())
+}
+
+pub fn merge_file(base: str, left: str, right: str) -> Option<str> {
+    if left == right || right == base { return .Some(left.clone()) }
+    if left == base { return .Some(right.clone()) }
+    if base.len() < 2 || base.byte(1) != 58 || base.starts_with("b:") { return .None }
+    let tag = base[0..2].clone()
+    if !left.starts_with(tag) || !right.starts_with(tag) { return .None }
+    let a = base[2..].clone()
+    let b = left[2..].clone()
+    let c = right[2..].clone()
+    if tag == "j:" {
+        if merge_json(a,b,c) is .Some(json) { return .Some("j:$json") }
+    }
+    let .Some(result) = merge(a,b,c) else { return .None }
+    if tag == "j:" { let _ = std.json.Doc.parse(result) ?? return .None }
+    .Some("$tag$result")
+}

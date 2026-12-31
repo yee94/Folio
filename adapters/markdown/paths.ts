@@ -15,6 +15,7 @@ export function normalizeExtensions(extensions?: readonly string[]): string[] {
 }
 
 export function isSelectedFileName(fileName: string, extensions: readonly string[]): boolean {
+  if (extensions.includes('*')) return !excludedFile(fileName);
   const lower = fileName.toLowerCase();
   for (const ext of extensions) {
     if (lower.endsWith(ext) && lower.length > ext.length) {
@@ -22,6 +23,10 @@ export function isSelectedFileName(fileName: string, extensions: readonly string
     }
   }
   return false;
+}
+
+export function excludedFile(name: string): boolean {
+  return name.startsWith('.') || /(?:\.folio(?:-invite)?|\.db|\.sqlite3?|-(?:wal|shm|journal))$/i.test(name);
 }
 
 export function isHiddenSegment(segment: string): boolean {
@@ -90,6 +95,9 @@ export function validateMarkdownKey(
     }
     if (isHiddenSegment(seg)) {
       throw new MarkdownAdapterError("UNSELECTED_PATH", `Hidden dot-prefixed path is unselected: ${key}`, { key });
+    }
+    if (extensions.includes('*') && (excludedFile(seg) || /:|[. ]$/.test(seg))) {
+      throw new MarkdownAdapterError('UNSELECTED_PATH', 'Reserved file or directory', {key});
     }
     if (Buffer.byteLength(seg, "utf8") > MAX_SEGMENT_BYTES) {
       throw new MarkdownAdapterError("INVALID_KEY", `Path segment exceeds ${MAX_SEGMENT_BYTES} bytes: ${key}`, { key });
@@ -406,7 +414,7 @@ export function buildConflictKey(
   const base = slashIdx >= 0 ? key.slice(slashIdx + 1) : key;
 
   const lower = base.toLowerCase();
-  let matchedExt = ".md";
+  let matchedExt = extensions.includes('*') ? path.posix.extname(base) : '.md';
   for (const ext of extensions) {
     if (lower.endsWith(ext) && base.length > ext.length) {
       matchedExt = base.slice(base.length - ext.length);

@@ -46,6 +46,11 @@ priv fn json_config(c: ftypes.Config, adapter: str, invite: bool) -> str fails {
     w.begin_object()
     w.field_str("scope", c.scope)
     w.field_str("adapter", adapter)
+    if !c.owner.is_empty() {
+        w.field_str("owner", c.owner)
+        w.field_str("certificate", c.certificate)
+        if !invite { w.field_str("exchange", c.exchange); w.field_str("peer",c.peer) }
+    }
     if adapter == "sqlite" { w.field_raw("tables", c.tables) ?? fail bad("invalid_tables") }
     w.field_str("key", c.key)
     w.field_str("token", c.token)
@@ -94,12 +99,18 @@ priv fn config(path: str, adapter: str) -> ftypes.Config needs { std.sys.Fs } fa
     if mode != "peer" && mode != "hosted" && mode != "journal" { fail bad("unknown_mode") }
     let writers = std.json.decode<Vec<str>>(raw(field(root, "writers")?)?) ?? fail bad("invalid_writers")
     for i in 0..writers.len() { check_hex(writers[i])? }
-    ftypes.Config {
+    let c = ftypes.Config {
+        files: adapter == "file", owner: text(root,"owner") ?? "", certificate: text(root,"certificate") ?? "", exchange: text(root,"exchange") ?? "", peer: text(root,"peer") ?? "",
         scope: text(root, "scope")?, path: text(root, "path")?, tables: move tables,
         public_key: move public_key, private_key: move private_key, writers: move writers,
         key: text(root, "key")?, token: text(root, "token")?, mode: move mode,
         url: text(root, "url") ?? ""
     }
+    if !c.owner.is_empty() && c.owner != c.public_key {
+        let proof = std.enc.hex_decode_vec(c.certificate) ?? fail bad("invalid_membership")
+        fwire.verify_grant(c,c.public_key,proof)?
+    }
+    c
 }
 
 priv fn outside(root: str, file: str) needs { std.sys.Fs } fails { ftypes.Failure } {

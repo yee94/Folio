@@ -19,4 +19,6 @@ node_modules/
 **/build/
 __pycache__/
 *.folio/
+.folio/
+*.folio-invite
 *.json.lock

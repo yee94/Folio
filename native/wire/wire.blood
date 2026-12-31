@@ -30,6 +30,7 @@ priv fn kind_to_byte(kind: str) -> u8 fails { ftypes.Failure } {
         "journal" => 0u8
         "snapshot" => 1u8
         "manifest" => 2u8
+        "peer" => 3u8
         _ => fail bad("invalid_kind")
     }
 }
@@ -39,6 +40,7 @@ priv fn byte_to_kind(b: u8) -> str fails { ftypes.Failure } {
         0u8 => "journal"
         1u8 => "snapshot"
         2u8 => "manifest"
+        3u8 => "peer"
         _ => fail bad("invalid_kind")
     }
 }
@@ -169,7 +171,30 @@ pub fn public_key(private_key: str) -> str fails { ftypes.Failure } {
     std.enc.hex_32(pub_bytes)
 }
 
-/// Compresses, signs, and AEAD-encrypts a Folio packet into the wire format compatible with sdk/wire.ts.
+priv fn grant_message(scope: str, member: str) -> str {
+    "folio:space-writer:v1:$scope:$member"
+}
+
+pub fn grant(c: ftypes.Config, member: str) -> str fails { ftypes.Failure } {
+    if c.owner.is_empty() || c.public_key != c.owner { fail bad("owner_required") }
+    let pk = normalize_hex32(member, "invalid_public_key")?
+    let seed = parse_hex32(c.private_key, "invalid_private_key")?
+    defer std.crypto.Wipe.wipe_in_place(mut seed)
+    let sig = std.crypto.ed25519_sign_bytes(seed, grant_message(c.scope, pk))
+    std.enc.hex_str(sig)
+}
+
+pub fn verify_grant(c: ftypes.Config, member: str, sig: [u8]) fails { ftypes.Failure } {
+    let root = parse_hex32(c.owner, "invalid_owner")?
+    if sig.len != 64 { fail bad("invalid_membership") }
+    match std.crypto.ed25519_verify_bytes(root, grant_message(c.scope,member), sig) {
+        .Valid => ()
+        .Invalid => fail bad("untrusted_writer")
+    }
+}
+
+/// Legacy v1 packets retain their original wire format. Member packets carry
+/// the owner's signature inside the encrypted envelope, before the compressed body.
 pub fn pack(c: ftypes.Config, kind: str, packet_json: str) -> std.bytes.Bytes needs { std.sys.Random } fails { ftypes.Failure } {
     validate_scope(c.scope)?
     let kind_byte = kind_to_byte(kind)?
@@ -241,9 +266,15 @@ pub fn pack(c: ftypes.Config, kind: str, packet_json: str) -> std.bytes.Bytes ne
     // Inner envelope: [0x01][writerPub: 32B][sig: 64B][payload: body]
     let inner = std.bytes.Bytes.with_capacity(BATCH_HEADER_LEN + body.len())
     defer inner.zeroize()
-    inner.push_byte(BATCH_ENVELOPE_VERSION)
+    let member = !c.owner.is_empty() && c.owner != c.public_key
+    inner.push_byte(if member { 2u8 } else { BATCH_ENVELOPE_VERSION })
     inner.push_bytes(derived_pub_bytes)
     inner.push_bytes(sig)
+    if member {
+        let proof = std.enc.hex_decode_vec(c.certificate) ?? fail bad("invalid_membership")
+        verify_grant(c, writer_pub_hex, proof)?
+        inner.push_bytes(proof)
+    }
     inner.push_bytes(body.view_of())
 
     // Draw 16-byte salt + 12-byte IV from OS CSPRNG.
@@ -442,7 +473,8 @@ pub fn unpack(c: ftypes.Config, wire: [u8]) -> str fails { ftypes.Failure } {
         fail bad("invalid_batch_envelope")
     }
     let inner_view = inner.view_of()
-    if inner_view[0] != BATCH_ENVELOPE_VERSION {
+    let certified = inner_view[0] == 2 && !c.owner.is_empty()
+    if !certified && inner_view[0] != BATCH_ENVELOPE_VERSION {
         fail bad("unsupported_batch_version")
     }
 
@@ -450,10 +482,16 @@ pub fn unpack(c: ftypes.Config, wire: [u8]) -> str fails { ftypes.Failure } {
     let writer_pub_bytes = copy_slice_32(writer_pub_slice)
     let writer_pub_hex = std.enc.hex_32(writer_pub_bytes)
     let sig_slice = inner_view[33..BATCH_HEADER_LEN]
-    let payload_slice = inner_view[BATCH_HEADER_LEN..inner_view.len()]
+    let offset = if certified { BATCH_HEADER_LEN + 64 } else { BATCH_HEADER_LEN }
+    if inner.len() < offset { fail bad("invalid_batch_envelope") }
+    let payload_slice = inner_view[offset..inner_view.len()]
 
     // Check trusted writer authorization BEFORE signature verification & decompression.
-    if !trusted.contains(writer_pub_hex) {
+    if certified {
+        verify_grant(c,writer_pub_hex,inner_view[BATCH_HEADER_LEN..offset])?
+    } else if !c.owner.is_empty() {
+        if writer_pub_hex != c.owner { fail bad("untrusted_writer") }
+    } else if !trusted.contains(writer_pub_hex) {
         fail bad("untrusted_writer")
     }
 
@@ -525,6 +563,7 @@ pub fn unpack(c: ftypes.Config, wire: [u8]) -> str fails { ftypes.Failure } {
         "journal" => validate_journal_packet(p, actor, c.scope)?
         "manifest" => validate_manifest_packet(p)?
         "snapshot" => validate_snapshot_packet(p, c.scope)?
+        "peer" if !c.owner.is_empty() => ()
         _ => fail bad("invalid_kind")
     }
 

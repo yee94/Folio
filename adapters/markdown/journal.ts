@@ -222,6 +222,7 @@ export function fsyncDirBestEffort(dirPath: string): void {
 export function readRegularFileUtf8Strict(
   fullPath: string,
   key: string,
+  encode?: (bytes: Buffer, key: string) => string,
 ): { content: string; stat: fs.Stats } {
   const openFlags = fs.constants.O_RDONLY | NOFOLLOW_FLAG;
   let fd: number;
@@ -249,7 +250,7 @@ export function readRegularFileUtf8Strict(
     const buf = readAllFromFdSync(fd, stat.size);
     let content: string;
     try {
-      content = utf8Decoder.decode(buf);
+      content = encode ? encode(buf, key) : utf8Decoder.decode(buf);
     } catch (err) {
       throw new MarkdownAdapterError("INVALID_UTF8", `File is not valid UTF-8: ${key}`, {
         key,
@@ -272,7 +273,7 @@ export function readRegularFileUtf8Strict(
 
 export function writeTempFileSync(
   tmpPath: string,
-  content: string,
+  content: string | Buffer,
   mode = 0o644,
 ): void {
   const flags =
@@ -283,7 +284,7 @@ export function writeTempFileSync(
   let fd: number | null = null;
   try {
     fd = fs.openSync(tmpPath, flags, mode);
-    const buf = Buffer.from(content, "utf8");
+    const buf = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
     let offset = 0;
     while (offset < buf.length) {
       offset += fs.writeSync(fd, buf, offset, buf.length - offset);
@@ -312,7 +313,7 @@ export function writeTempFileSync(
 export function atomicWriteFileSync(
   parentDir: string,
   targetPath: string,
-  content: string,
+  content: string | Buffer,
   options?: {
     tmpPath?: string;
     mode?: number;

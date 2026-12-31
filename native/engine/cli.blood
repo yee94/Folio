@@ -1,6 +1,10 @@
 namespace fengine
 
 priv fn usage(adapter: str) -> str {
+    if adapter != "markdown" {
+        let extra = if adapter == "sqlite" { " [--tables NAME,... | --all-tables]" } else { "" }
+        return "folio-$adapter\n  init SOURCE$extra [--exchange DIR | --peer HOST:PORT | --hosted URL | --journal URL]\n  request SOURCE\n  invite SOURCE MEMBER_PUBLIC_KEY OUTPUT.folio-invite\n  join SOURCE INVITE [--exchange DIR | --peer HOST:PORT | --hosted URL | --journal URL]\n  status|public|devices|capture SOURCE\n  sync SOURCE [EXCHANGE_DIRECTORY|--server|--peer HOST:PORT] [--snapshot | --bootstrap HASH] [--progress | --progress-items]\n  conflicts SOURCE [--values]\n  resolve SOURCE --keep KEY BRANCH\n  listen SOURCE HOST:PORT [--once]\n  watch SOURCE [--listen PORT | --peer HOST:PORT]\n  provision SOURCE ADMIN_TOKEN_FILE [LOCAL_ADMIN_URL]\n  capabilities"
+    }
     let location = if adapter == "markdown" { "DIRECTORY" } else { "DATABASE TABLES_JSON" }
     "folio-$adapter\n  init CONFIG SPACE $location [--join INVITATION] [--hosted URL | --journal URL]\n  public CONFIG\n  invite CONFIG PRIVATE_FILE\n  trust CONFIG PEER_PUBLIC_JSON\n  status|capture CONFIG\n  conflicts CONFIG [--values]\n  resolve CONFIG DECISION_JSON\n  sync CONFIG EXCHANGE_DIRECTORY|--server [--snapshot | --bootstrap HASH] [--progress | --progress-items]\n  provision CONFIG ADMIN_TOKEN_FILE [LOCAL_ADMIN_URL]\n  capabilities\n"
 }
@@ -9,6 +13,7 @@ priv fn execute(mut p: Progress, args: Vec<str>, adapter: str) -> (str, u8) need
     if args.is_empty() || args[0] == "help" || args[0] == "--help" { return (usage(adapter), 0) }
     let cmd = args[0]
     if cmd == "capabilities" {
+        if adapter != "markdown" { return ("{\"version\":2,\"adapter\":\"$adapter\",\"runtime\":\"blood\",\"progressVersion\":1,\"commands\":[\"init\",\"request\",\"devices\",\"listen\",\"watch\",\"public\",\"invite\",\"join\",\"status\",\"capture\",\"conflicts\",\"resolve\",\"sync\",\"provision\"]}",0) }
         return ("{\"version\":1,\"adapter\":\"$adapter\",\"runtime\":\"blood\",\"progressVersion\":1,\"commands\":[\"init\",\"public\",\"invite\",\"trust\",\"status\",\"capture\",\"conflicts\",\"resolve\",\"sync\",\"provision\"]}", 0)
     }
     if args.len() < 2 || args[1].is_empty() { fail bad("config_required") }
@@ -46,10 +51,11 @@ priv fn execute(mut p: Progress, args: Vec<str>, adapter: str) -> (str, u8) need
         "status" | "capture" | "conflicts" if args.len() == 2 => ()
         "conflicts" if args.len() == 3 && args[2] == "--values" => ()
         "resolve" if args.len() == 3 => ()
+        "resolve" if args.len() == 5 && args[2] == "--keep" => ()
         "sync" if args.len() == 3 || args.len() == 4 && args[3] == "--snapshot" || args.len() == 5 && args[3] == "--bootstrap" => {
             if args[2].is_empty() { fail bad("destination_required") }
             if args[2] == "--server" && c.mode == "peer" { fail bad("destination_forbidden") }
-            if args[2] != "--server" && adapter == "markdown" {
+            if args[2] != "--server" && adapter != "sqlite" {
                 let target = args[2]
                 if exists(target)? { outside(c.path, std.path.join(target, c.scope))? } else { outside(c.path, target)? }
             }
@@ -63,14 +69,15 @@ priv fn execute(mut p: Progress, args: Vec<str>, adapter: str) -> (str, u8) need
     let count = capture(mut p, mut r, c)?
     p.completed += 1
     if cmd == "sync" { return exchange(mut p, mut r, c, args, count)? }
-    if cmd == "resolve" { resolve_choice(mut p, mut r, c, args[2])? }
+    if cmd == "resolve" && args.len() == 5 { keep_branch(mut p, mut r, c,args[3],args[4])? }
+    else if cmd == "resolve" { resolve_choice(mut p, mut r, c, args[2])? }
     (status(r, c, count, 0, 0, 0, "")?, 0)
 }
 
-pub fn run(args: Vec<str>, adapter: str) -> u8 needs { Observer, std.sys.Clock, Adapter, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+pub fn run(args: Vec<str>, adapter: str) -> u8 needs { Observer, std.sys.Clock, std.sys.Net, std.sys.Dns, Adapter, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env } {
     let input = args.clone()
     let p = Progress { adapter: adapter.clone() }
-    if input.len() >= 4 && input[0] == "sync" {
+    if input.len() >= 2 && input[0] == "sync" {
         let last = input[input.len()-1].clone()
         if last == "--progress" || last == "--progress-items" {
             let _ = input.pop() ?? return 1
@@ -79,15 +86,15 @@ pub fn run(args: Vec<str>, adapter: str) -> u8 needs { Observer, std.sys.Clock, 
             p.started = std.sys.Clock.now()
             let nonce = std.sys.Random.bytes(16) ?? Vec.new<u8>()
             p.run_id = if nonce.is_empty() { "${p.started}" } else { std.enc.hex_str(nonce) }
-            if input[2] == "--server" { p.transport = "http" }
-            if input.len() > 3 {
-                p.strategy = if input[3] == "--snapshot" { "snapshot" } else { "bootstrap" }
+            if input.contains("--server") { p.transport = "http" }
+            if input.contains("--snapshot") || input.contains("--bootstrap") {
+                p.strategy = if input.contains("--snapshot") { "snapshot" } else { "bootstrap" }
                 p.stages += 1
             }
             emit(mut p, "running", Detail {})
         }
     }
-    let result: Result<(str, u8), ftypes.Failure> = try { execute(mut p, input, adapter)? }
+    let result: Result<(str, u8), ftypes.Failure> = try { dispatch_command(mut p, input, adapter)? }
     match move result {
         .Ok(pair) => {
             let (message, code) = move pair

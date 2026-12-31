@@ -1,0 +1,170 @@
+namespace fengine
+
+priv fn safe_dir(path: str) needs { std.sys.Fs } fails { ftypes.Failure } {
+    if !exists(path)? { std.sys.Fs.create_dir_mode(path,448) ?? fail bad("create_directory_failed") }
+    let st = std.sys.Fs.lstat(path) ?? fail bad("stat_failed")
+    if st.kind != .Dir { fail bad("unsafe_metadata_directory") }
+}
+
+priv fn space_path(source: str, files: bool) -> str needs { std.sys.Fs } fails { ftypes.Failure } {
+    let st = std.sys.Fs.lstat(source) ?? fail bad("target_missing")
+    if files && st.kind != .Dir || !files && st.kind != .File { fail bad("invalid_source") }
+    std.sys.Fs.resolve(source) ?? fail bad("target_missing")
+}
+
+priv fn create_space(args: Vec<str>, adapter: str, path: str, file: str) -> str needs { Adapter, std.sys.Fs, std.sys.Random } fails { ftypes.Failure } {
+    if exists(file)? || exists("$file.folio")? { fail bad("space_exists") }
+    let files = adapter == "file"
+    let joining = args[0] == "join"
+    if joining && args.len() < 3 { fail bad("invitation_required") }
+    let tables = "[]"
+    let mode = "peer"
+    let url = ""
+    let target = ""
+    let peer = ""
+    let selection = ""
+    let i: u64 = if joining { 3 } else { 2 }
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--all-tables" && !files && !joining { i += 1; continue }
+        if i+1 >= args.len() || args[i+1].is_empty() { fail bad("invalid_init_option") }
+        let value = args[i+1]
+        match flag {
+            "--tables" if !files && !joining && selection.is_empty() => selection = value.clone()
+            "--hosted" | "--journal" if url.is_empty() && target.is_empty() && peer.is_empty() => {
+                mode = if flag == "--hosted" { "hosted" } else { "journal" }
+                url = value.clone()
+            }
+            "--peer" if url.is_empty() && target.is_empty() && peer.is_empty() => peer = value.clone()
+            "--exchange" if url.is_empty() && target.is_empty() && peer.is_empty() => {
+                if files { outside(path,std.path.join(value,"check"))? }
+                target = std.sys.Fs.resolve(value) ?? fail bad("exchange_directory_required")
+            }
+            _ => fail bad("invalid_init_option")
+        }
+        i += 2
+    }
+    let pending = "$file.pending"
+    let seed = if joining { read(pending)? } else { fwire.fresh()? }
+    let pk = fwire.public_key(seed)?
+    let owner = pk.clone()
+    let scope = fwire.fresh()?
+    let key = fwire.fresh()?
+    let token = fwire.fresh()?
+    let proof = ""
+    if joining {
+        let d = parse(read(args[2])?)?
+        let root = d.root()
+        tables = validate_source(root,adapter)?
+        scope = text(root,"scope")?
+        key = text(root,"key")?
+        token = text(root,"token")?
+        owner = text(root,"owner")?
+        proof = text(root,"certificate")?
+        if text(field(root,"identity")?,"publicKey")? != pk || owner == pk { fail bad("wrong_device") }
+    } else if !files { tables = Adapter.tables(path,selection)? }
+    let c = ftypes.Config { scope: move scope, path: path.clone(), files: files, tables: move tables,
+        key: move key, token: move token, public_key: move pk, private_key: move seed, writers: [],
+        owner: move owner, certificate: move proof, mode: move mode, url: move url, peer: move peer, exchange: move target }
+    if joining {
+        let sig = std.enc.hex_decode_vec(c.certificate) ?? fail bad("invalid_membership")
+        fwire.verify_grant(c,c.public_key,sig)?
+    }
+    let _ = Adapter.scan(c)?
+    persist(file,json_config(c,adapter,false)?,true)?
+    if joining { std.sys.Fs.remove(pending) ?? fail bad("pending_cleanup_failed") }
+    public_json(c)
+}
+
+priv fn space_command(mut p: Progress, args: Vec<str>, adapter: str) -> (str,u8) needs { Observer, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Stdio, Adapter, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
+    let files = adapter == "file"
+    let cmd = args[0]
+    let path = space_path(args[1],files)?
+    let dir = if files { std.path.join(path,".folio") } else { "$path.folio" }
+    if !exists(dir)? && cmd != "init" && cmd != "request" { fail bad("space_missing") }
+    safe_dir(dir)?
+    let file = std.path.join(dir,"space")
+    if cmd == "init" || cmd == "join" || cmd == "request" || cmd == "invite" {
+        let .Some(lock) = std.sys.Fs.try_lock_path("$file.lock") ?? fail bad("lock_failed") else { fail bad("busy") }
+        defer std.sys.Fs.Lock.release(move lock)
+        if cmd == "invite" { return (invite_member(args,adapter,path,file)?,0) }
+        if cmd == "init" || cmd == "join" { return (create_space(args,adapter,path,file)?,0) }
+        if args.len() != 2 { fail bad("invalid_arguments") }
+        if exists(file)? { fail bad("space_exists") }
+        let pending = "$file.pending"
+        if !exists(pending)? { persist(pending,fwire.fresh()?,true)? }
+        return (fwire.public_key(read(pending)?)?,0)
+    }
+    let c = config(file,adapter)?
+    if c.path != path || c.owner.is_empty() { fail bad("space_binding_mismatch") }
+    if cmd == "devices" && args.len() == 2 {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("owner",c.owner)
+        w.field_str("local",c.public_key)
+        if c.owner == c.public_key { w.field("issued",c.writers) }
+        w.end_object()
+        return (w.finish(),0)
+    }
+    if cmd == "trust" { fail bad("use_space_invitation") }
+    if cmd == "listen" && (args.len() == 3 || args.len() == 4 && args[3] == "--once") {
+        return direct(mut p,c,file,args[2],true,args.len() == 4)?
+    }
+    if cmd == "watch" && args.len() == 4 && args[2] == "--listen" {
+        let endpoint = if args[3].contains(":") { args[3].clone() } else { "127.0.0.1:${args[3]}" }
+        return direct(mut p,c,file,endpoint,true,false)?
+    }
+    if cmd == "watch" {
+        let round = args.clone()
+        round[0] = "sync"
+        while exists(file)? {
+            let code = run(round,adapter)
+            std.sys.Clock.sleep(std.time.millis(if code == 0 { 2000 } else { 5000 }))
+        }
+        fail bad("space_missing")
+    }
+    if cmd == "sync" && args.len() == 4 && args[2] == "--peer" { return direct(mut p,c,file,args[3],false,false)? }
+    if cmd == "sync" && args.len() == 2 && !c.peer.is_empty() { return direct(mut p,c,file,c.peer,false,false)? }
+    let input: Vec<str> = [cmd.clone(),file.clone()]
+    if cmd == "sync" && (args.len() == 2 || args[2] == "--snapshot" || args[2] == "--bootstrap") {
+        if c.mode != "peer" { input.push("--server"); p.transport = "http" }
+        else if !c.exchange.is_empty() { input.push(c.exchange.clone()) }
+        else { fail bad("destination_required") }
+    }
+    for i in 2..args.len() { input.push(args[i].clone()) }
+    execute(mut p,input,adapter)?
+}
+
+priv fn invite_member(args: Vec<str>,adapter: str,path: str,file: str) -> str needs { std.sys.Fs,std.sys.Random } fails { ftypes.Failure } {
+    if args.len() != 4 { fail bad("expected_device_public_key_and_invite_file") }
+    if adapter == "file" { outside(path,args[3])? }
+    if !args[3].ends_with(".folio-invite") { fail bad("use_folio_invite_extension") }
+    let c = config(file,adapter)?
+    if c.path != path { fail bad("space_binding_mismatch") }
+    let member = args[2]
+    check_hex(member)?
+    if member == c.owner { fail bad("cannot_invite_owner") }
+    let proof = fwire.grant(c,member)?
+    if !c.writers.contains(member) {
+        c.writers.push(member.clone())
+        persist(file,json_config(c,adapter,false)?,false)?
+    }
+    c.certificate = move proof
+    c.public_key = member.clone()
+    persist(args[3],json_config(c,adapter,true)?,true)?
+    public_json(c)
+}
+
+priv fn dispatch_command(mut p: Progress, args: Vec<str>, adapter: str) -> (str,u8) needs { Observer, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Stdio, Adapter, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "capabilities" || adapter == "markdown" { return execute(mut p,args,adapter)? }
+    if adapter == "sqlite" {
+        if args.len() < 2 { fail bad("database_required") }
+        if args[1].ends_with(".json") || args[0] == "init" && args.len() >= 5 && !args[2].starts_with("--") { return execute(mut p,args,adapter)? }
+    }
+    if args.len() == 1 || args[1].starts_with("--") {
+        let input: Vec<str> = [args[0].clone(),"."]
+        for i in 1..args.len() { input.push(args[i].clone()) }
+        return space_command(mut p,input,adapter)?
+    }
+    space_command(mut p,args,adapter)?
+}

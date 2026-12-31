@@ -1,6 +1,7 @@
 namespace sqlite_cli
 
 priv layer Rows: fengine.Adapter needs { folio_sql.Sqlite } {
+    fn tables(path: str, selection: str) -> str fails { ftypes.Failure } { folio_sql.discover(path, selection)? }
     fn scan(c: ftypes.Config) -> Vec<ftypes.Item> fails { ftypes.Failure } { folio_sql.scan(c)? }
     fn apply(c: ftypes.Config, changes: Vec<ftypes.Change>) fails { ftypes.Failure } { folio_sql.apply(c, changes)? }
     fn merge(base: str, left: str, right: str) -> Option<str> { folio_sql.merge(base, left, right) }

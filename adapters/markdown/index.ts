@@ -12,6 +12,7 @@ import {
   detectCaseInsensitiveFs,
   ensureSafeParentDirs,
   extractIcloudPlaceholderTarget,
+  excludedFile,
   findActualEntryName,
   hasExactDiskCasing,
   isHiddenSegment,
@@ -286,7 +287,7 @@ function statToTrackedDoc(
 }
 
 export class MarkdownAdapter implements Adapter {
-  readonly adapterKind = 'markdown';
+  readonly adapterKind: 'file' | 'markdown';
   private readonly directory: string;
   private readonly extensions: string[];
   private readonly customStateDir?: string;
@@ -306,12 +307,16 @@ export class MarkdownAdapter implements Adapter {
     warnings: [],
   };
 
-  constructor(directory: string, options?: MarkdownAdapterOptions) {
+  constructor(directory: string, options?: MarkdownAdapterOptions, private readonly codec?: {
+    encode(bytes: Buffer, key: string): string;
+    decode(value: string): Buffer;
+  }) {
+    this.adapterKind = codec ? 'file' : 'markdown';
     if (typeof directory !== "string" || directory.trim().length === 0) {
       throw new MarkdownAdapterError("ROOT_UNAVAILABLE", "Markdown directory must be a non-empty path");
     }
     this.directory = directory;
-    this.extensions = normalizeExtensions(options?.extensions);
+    this.extensions = codec ? ['*'] : normalizeExtensions(options?.extensions);
     this.customStateDir = options?.stateDir;
     this.detectDatalessPlaceholders = options?.detectDatalessPlaceholders ?? true;
     this.isCloudPlaceholderHook = options?.isCloudPlaceholder;
@@ -334,7 +339,7 @@ export class MarkdownAdapter implements Adapter {
     const canonicalRoot = resolveCanonicalRoot(this.directory);
     const stateDir = this.customStateDir
       ? path.resolve(this.customStateDir)
-      : path.join(canonicalRoot, STATE_DIR_NAME);
+      : path.join(canonicalRoot, this.codec ? '.folio-file' : STATE_DIR_NAME);
     const expectedInsideRoot = this.customStateDir ? undefined : canonicalRoot;
     if (this.cachedCaseInsensitive === null) {
       this.cachedCaseInsensitive = detectCaseInsensitiveFs(canonicalRoot);
@@ -439,7 +444,7 @@ export class MarkdownAdapter implements Adapter {
     const { fullPath, targetStat } = assertSafeSegments(canonicalRoot, segments, op.conflictKey);
 
     if (targetStat) {
-      const existing = readRegularFileUtf8Strict(fullPath, op.conflictKey);
+      const existing = readRegularFileUtf8Strict(fullPath, op.conflictKey, this.codec?.encode);
       if (sha256Utf8(existing.content) === op.targetHash) {
         // Conflict copy already atomically committed before crash
         const existingDoc = state.documents[op.conflictKey];
@@ -457,7 +462,7 @@ export class MarkdownAdapter implements Adapter {
     }
 
     const parentDir = ensureSafeParentDirs(canonicalRoot, segments, op.conflictKey);
-    atomicWriteFileSync(parentDir, fullPath, op.content);
+    atomicWriteFileSync(parentDir, fullPath, this.codec?.decode(op.content) ?? op.content);
     const st = fs.lstatSync(fullPath);
     state.documents[op.conflictKey] = statToTrackedDoc(
       op.conflictKey,
@@ -491,7 +496,7 @@ export class MarkdownAdapter implements Adapter {
       if (targetStat && actualName === expectedBase) {
         if (op.backupTmpPath) unlinkIfRegularFile(op.backupTmpPath);
         delete state.documents[op.caseRenameFrom];
-        const disk = readRegularFileUtf8Strict(fullPath, op.key);
+        const disk = readRegularFileUtf8Strict(fullPath, op.key, this.codec?.encode);
         if (sha256Utf8(disk.content) === op.targetHash) {
           state.documents[op.key] = statToTrackedDoc(op.key, op.docId, op.targetContent, op.targetHash, disk.stat);
           report.confirmedAlreadyApplied++;
@@ -512,7 +517,7 @@ export class MarkdownAdapter implements Adapter {
             }
           } catch {}
         }
-        atomicWriteFileSync(safeParent, fullPath, op.targetContent);
+        atomicWriteFileSync(safeParent, fullPath, this.codec?.decode(op.targetContent) ?? op.targetContent);
         unlinkIfRegularFile(backupPath);
         fsyncDirBestEffort(safeParent);
 
@@ -525,7 +530,7 @@ export class MarkdownAdapter implements Adapter {
     }
 
     if (targetStat) {
-      const disk = readRegularFileUtf8Strict(fullPath, op.key);
+      const disk = readRegularFileUtf8Strict(fullPath, op.key, this.codec?.encode);
       const diskHash = sha256Utf8(disk.content);
 
       // Post-rename crash: target already matches desired hash -> confirm without rewriting!
@@ -538,7 +543,7 @@ export class MarkdownAdapter implements Adapter {
       // Pre-rename crash: file still matches expected pre-apply hash -> replay atomic write
       if (op.expectedBeforeHash !== null && diskHash === op.expectedBeforeHash) {
         const safeParent = ensureSafeParentDirs(canonicalRoot, segments, op.key);
-        atomicWriteFileSync(safeParent, fullPath, op.targetContent);
+        atomicWriteFileSync(safeParent, fullPath, this.codec?.decode(op.targetContent) ?? op.targetContent);
         const st = fs.lstatSync(fullPath);
         state.documents[op.key] = statToTrackedDoc(op.key, op.docId, op.targetContent, op.targetHash, st);
         report.replayedOps++;
@@ -549,12 +554,12 @@ export class MarkdownAdapter implements Adapter {
       const safeParent = ensureSafeParentDirs(canonicalRoot, segments, op.key);
       const merged =
         op.expectedBeforeContent !== null
-          ? mergeThreeWay(op.expectedBeforeContent, disk.content, op.targetContent)
+          ? this.merge(op.expectedBeforeContent, disk.content, op.targetContent)
           : null;
 
       if (merged !== null) {
         const mergedHash = sha256Utf8(merged);
-        atomicWriteFileSync(safeParent, fullPath, merged);
+        atomicWriteFileSync(safeParent, fullPath, this.codec?.decode(merged) ?? merged);
         const st = fs.lstatSync(fullPath);
         state.documents[op.key] = statToTrackedDoc(op.key, op.docId, merged, mergedHash, st);
         report.replayedOps++;
@@ -566,10 +571,10 @@ export class MarkdownAdapter implements Adapter {
       const conflictSegs = validateMarkdownKey(conflictKey, this.extensions);
       const { fullPath: conflictFullPath } = assertSafeSegments(canonicalRoot, conflictSegs, conflictKey);
       const conflictParent = ensureSafeParentDirs(canonicalRoot, conflictSegs, conflictKey);
-      atomicWriteFileSync(conflictParent, conflictFullPath, disk.content);
+      atomicWriteFileSync(conflictParent, conflictFullPath, this.codec?.decode(disk.content) ?? disk.content);
       const conflictStat = fs.lstatSync(conflictFullPath);
 
-      atomicWriteFileSync(safeParent, fullPath, op.targetContent);
+      atomicWriteFileSync(safeParent, fullPath, this.codec?.decode(op.targetContent) ?? op.targetContent);
       const targetNewStat = fs.lstatSync(fullPath);
 
       const record: ConflictRecord = {
@@ -604,7 +609,7 @@ export class MarkdownAdapter implements Adapter {
 
     // Target file does not exist yet: replay atomic write
     const safeParent = ensureSafeParentDirs(canonicalRoot, segments, op.key);
-    atomicWriteFileSync(safeParent, fullPath, op.targetContent);
+    atomicWriteFileSync(safeParent, fullPath, this.codec?.decode(op.targetContent) ?? op.targetContent);
     const st = fs.lstatSync(fullPath);
     state.documents[op.key] = statToTrackedDoc(op.key, op.docId, op.targetContent, op.targetHash, st);
     report.replayedOps++;
@@ -647,7 +652,7 @@ export class MarkdownAdapter implements Adapter {
       (this.detectDatalessPlaceholders && isDatalessPlaceholder(targetStat));
 
     if (!placeholder) {
-      const disk = readRegularFileUtf8Strict(fullPath, op.key);
+      const disk = readRegularFileUtf8Strict(fullPath, op.key, this.codec?.encode);
       const diskHash = sha256Utf8(disk.content);
 
       if (op.expectedBeforeHash !== null && diskHash !== op.expectedBeforeHash && !op.recoveryRecord) {
@@ -735,7 +740,7 @@ export class MarkdownAdapter implements Adapter {
           continue;
         }
 
-        if (isHiddenSegment(name)) {
+        if (isHiddenSegment(name) || (this.codec && excludedFile(name))) {
           continue;
         }
 
@@ -802,7 +807,7 @@ export class MarkdownAdapter implements Adapter {
           const buf = readAllFromFdSync(fd, fstat.size);
           let content: string;
           try {
-            content = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+            content = this.codec ? this.codec.encode(buf, relKey) : new TextDecoder("utf-8", { fatal: true }).decode(buf);
           } catch (err) {
             throw new MarkdownAdapterError("INVALID_UTF8", `Markdown file contains invalid UTF-8: ${relKey}`, {
               key: relKey,
@@ -990,6 +995,7 @@ export class MarkdownAdapter implements Adapter {
           { key: change.key },
         );
       }
+      if (change.value !== null) this.codec?.decode(change.value);
       effective.set(change.key, change.value);
     }
 
@@ -1092,7 +1098,7 @@ export class MarkdownAdapter implements Adapter {
         diskSnapshots.set(key, snap);
         return snap;
       }
-      const { content, stat } = readRegularFileUtf8Strict(info.fullPath, key);
+      const { content, stat } = readRegularFileUtf8Strict(info.fullPath, key, this.codec?.encode);
       const snap: DiskSnapshot = { exists: true, isPlaceholder: false, content, hash: sha256Utf8(content), stat };
       diskSnapshots.set(key, snap);
       return snap;
@@ -1212,7 +1218,7 @@ export class MarkdownAdapter implements Adapter {
           if (oldDisk.content === rawTargetValue) {
             finalContent = rawTargetValue;
           } else {
-            const merged = mergeThreeWay(oldBaseline.content, oldDisk.content, rawTargetValue);
+            const merged = this.merge(oldBaseline.content, oldDisk.content, rawTargetValue);
             if (merged !== null) {
               finalContent = merged;
             } else {
@@ -1273,7 +1279,7 @@ export class MarkdownAdapter implements Adapter {
       if (disk.exists && !disk.isPlaceholder && disk.content !== null && disk.hash !== null) {
         if (baseline && disk.hash !== baseline.sha256) {
           // File was modified externally since last scan/apply!
-          const merged = mergeThreeWay(baseline.content, disk.content, rawTargetValue);
+          const merged = this.merge(baseline.content, disk.content, rawTargetValue);
           if (merged !== null) {
             finalContent = merged;
           } else {
@@ -1370,7 +1376,7 @@ export class MarkdownAdapter implements Adapter {
           const segs = validateMarkdownKey(op.conflictKey, this.extensions);
           const parentDir = ensureSafeParentDirs(canonicalRoot, segs, op.conflictKey);
           const fullPath = path.join(canonicalRoot, ...segs);
-          atomicWriteFileSync(parentDir, fullPath, op.content, {
+          atomicWriteFileSync(parentDir, fullPath, this.codec?.decode(op.content) ?? op.content, {
             tmpPath: op.tmpPath,
             onAfterTempWrite: () => this.onCrashHook?.("after-temp-write", op.conflictKey),
           });
@@ -1394,7 +1400,7 @@ export class MarkdownAdapter implements Adapter {
             const oldFullPath = path.join(canonicalRoot, ...oldSegs);
             const backupPath = op.backupTmpPath ?? makeTempPath(parentDir);
 
-            writeTempFileSync(op.tmpPath, op.targetContent, 0o644);
+            writeTempFileSync(op.tmpPath, this.codec?.decode(op.targetContent) ?? op.targetContent, 0o644);
             this.onCrashHook?.("after-temp-write", op.key);
 
             let movedOld = false;
@@ -1424,7 +1430,7 @@ export class MarkdownAdapter implements Adapter {
               st,
             );
           } else {
-            atomicWriteFileSync(parentDir, fullPath, op.targetContent, {
+            atomicWriteFileSync(parentDir, fullPath, this.codec?.decode(op.targetContent) ?? op.targetContent, {
               tmpPath: op.tmpPath,
               onAfterTempWrite: () => this.onCrashHook?.("after-temp-write", op.key),
             });
@@ -1542,7 +1548,7 @@ export class MarkdownAdapter implements Adapter {
     const { fullPath } = assertSafeSegments(canonicalRoot, segments, destKey);
     const parentDir = ensureSafeParentDirs(canonicalRoot, segments, destKey);
 
-    atomicWriteFileSync(parentDir, fullPath, record.content);
+    atomicWriteFileSync(parentDir, fullPath, this.codec?.decode(record.content) ?? record.content);
     const st = fs.lstatSync(fullPath);
 
     state.documents[destKey] = statToTrackedDoc(

@@ -1,5 +1,5 @@
-Folio RC5 开放同步进度事件 v1。两个原生 CLI 在 `sync` 末尾添加 `--progress` 后，stderr 逐行输出 JSON，stdout 保留原有结果。TypeScript SDK 使用 `onProgress` 回调。事件包含阶段、当前动作、完成量、累计字节、总体估计百分比、预计剩余时间、存储模式和传输方式。
+Folio RC6 新增独立 Blood 程序 `folio-file`。目录中的 UTF-8 和带 BOM 的 UTF-16 文本支持三方合并，UTF-8 JSON 支持顶层属性合并。图片等二进制文件逐字节保存，并发修改产生的不同版本会单独归档。旧 `folio-markdown` 仍只扫描 Markdown。
 
-文件相对路径和 SQLite 记录键默认隐藏。仅在受信任的界面使用 `--progress-items` 或 `includeItems: true`。进度按阶段估算，估时不可用时 `etaMs` 为 `null`。该功能在客户端运行，无需升级服务或迁移数据卷。
+`folio-file` 和 `folio-sqlite` 支持按目录或数据库路径创建空间、使用设备公钥申请加入、由空间所有者签发邀请。新设备之间无需逐对 trust。支持 `listen`、`sync --peer` 和 `watch`，可在可信局域网或已有 Tandem 网络使用。邀请包含密钥，使用可信加密渠道交付。新旧空间不能混用凭证。请在副本上验证后再迁移。
 
-Markdown 和 SQLite CLI 仍可独立下载。TypeScript 参考宿主保留 Bun。请先在数据副本上试用，Blood 0.0.28 的标准加密库尚未经生产安全审计，整体 100 倍性能门槛尚未达标。
+每个监听端口当前对应一个空间。在线撤销、自动密钥轮换和超大文件流式恢复尚未提供。未压缩批次和快照上限为 64 MiB，二进制编码会增加体积。Blood 0.0.28 的标准加密库尚未经生产安全审计，整体 100 倍性能门槛尚未达标。

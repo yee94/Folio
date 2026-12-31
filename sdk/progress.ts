@@ -32,7 +32,7 @@ export interface SyncProgress {
   adapter: string;
   mode: string;
   strategy: "incremental" | "snapshot" | "bootstrap" | "bootstrap+snapshot";
-  transport: "directory" | "http" | "custom";
+  transport: "directory" | "http" | "peer" | "custom";
   done: number;
   total: number | null;
   percent: number;

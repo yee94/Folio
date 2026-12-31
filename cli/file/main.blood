@@ -1,0 +1,12 @@
+namespace file_cli
+
+priv layer Files: fengine.Adapter needs { std.sys.Fs } {
+    fn tables(path: str, selection: str) -> str fails { ftypes.Failure } { "[]" }
+    fn scan(c: ftypes.Config) -> Vec<ftypes.Item> fails { ftypes.Failure } { folio_file.scan(c)? }
+    fn apply(c: ftypes.Config, changes: Vec<ftypes.Change>) fails { ftypes.Failure } { folio_file.apply(c, changes)? }
+    fn merge(base: str, left: str, right: str) -> Option<str> { folio_file.merge_file(base, left, right) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, fengine.JsonLines, Files } { fengine.run(std.os.args(), "file") }
+}

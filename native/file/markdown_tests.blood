@@ -1,4 +1,4 @@
-namespace folio_md
+namespace folio_file
 
 priv fn make_config(path: str) -> ftypes.Config {
     ftypes.Config {

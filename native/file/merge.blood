@@ -1,4 +1,4 @@
-namespace folio_md
+namespace folio_file
 
 priv const MAX_MYERS_D: i64 = 8192
 

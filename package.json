@@ -1,10 +1,12 @@
 {
   "name": "@yee94/folio",
-  "version": "0.1.0-rc.5",
+  "version": "0.1.0-rc.6",
   "private": true,
   "type": "module",
   "exports": {
     ".": "./sdk/index.ts",
+    "./file": "./adapters/file/index.ts",
+    "./space": "./sdk/space.ts",
     "./markdown": "./adapters/markdown/index.ts",
     "./sqlite": "./adapters/sqlite/index.ts"
   },

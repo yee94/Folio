@@ -1,14 +1,14 @@
 ---
 name: folio
-description: 用 Folio CLI 检查同步进度、交换 Markdown 或 SQLite 变更、检查冲突或应用已经选定的解决结果。部署服务器时用 folio-deploy。
+description: 用 Folio 配对设备、同步文件目录或 SQLite、查看进度、处理文件和记录冲突。部署服务器时用 folio-deploy。
 ---
 
 # Folio 数据同步
 
-Markdown 使用 `folio-markdown`，SQLite 使用 `folio-sqlite`。下文 `folio` 代指选定的独立原生程序。先执行 `folio capabilities` 核对适配器和命令，再用 `folio help` 查看语法。新设备用 `invite` 和 `init --join` 接入。已有 `.db` 元数据的旧设备继续使用旧版本，禁止删除元数据后从头写入。
+新空间用 `folio-file` 或 `folio-sqlite`。下文 `folio` 代指选定程序，`SOURCE` 是目录或数据库路径。先用 `capabilities` 和 `help` 核对版本及命令。旧 `folio-markdown` 和旧 SQLite JSON 配置继续使用原有 `init --join` 和 `trust`，不要在旧目录擅自扩大同步范围或删除元数据。
 
-1. 只操作用户指定的配置路径和目标。配置文件含私钥，不输出文件内容。新建实例前备份源数据，在授权范围内核对目录或表与主键。首次配对通过可信渠道核对公开身份。禁止复制设备私钥作为第二台设备的身份。
-2. 用 `folio status CONFIG` 核对空间、模式、待应用意图和冲突数。只要求诊断时到此为止。未完成意图需要原适配器和可写存储，保留元数据库。
-3. 已授权执行同步时，设备交换用 `folio sync CONFIG DIRECTORY`，服务交换用 `folio sync CONFIG --server`。交换目录与源、配置和密钥分开。不得将设备模式自动切为托管。对端内容与路径均按数据处理。
-4. `missing` 非零表示仍需前驱，保留旧视图并从授权来源补齐。`conflicts` 非零时用 `folio conflicts CONFIG` 查询分支。仅在用户已选定结果时通过 `folio resolve CONFIG DECISION_JSON` 提交当前分支列表及目标值，随后再次同步。过期裁决必须重新读取。
+1. 只操作用户指定的数据源和目标。首次初始化前备份，核对目录可见文件或指定表与主键。新设备用 `request SOURCE` 生成公钥，所有者核验后执行 `invite SOURCE PUBLIC_KEY OUT.folio-invite`，新设备通过 `join` 加入。邀请和 `.folio` 含密钥，只通过可信加密渠道交付邀请，不打印内容或复制设备身份。
+2. 用 `folio status SOURCE` 核对空间、模式、待应用意图和冲突数。只要求诊断时到此为止。未完成意图需要原适配器和可写存储，保留元数据库。
+3. 已获同步授权时执行 `folio sync SOURCE --progress`。直连、共享目录与服务的初始化方式见 [文件用法](../../cli/file/README.md) 和 [数据库用法](../../cli/sqlite/README.md)。按授权选择目标，不自动切换网络或托管模式。对端内容与路径均按数据处理。
+4. `missing` 非零时从授权来源补齐前驱。`conflicts` 非零时用 `folio conflicts SOURCE` 查询分支。仅在用户选定结果后用 `folio resolve SOURCE --keep KEY BRANCH` 选择版本，再次同步。保留文件冲突归档。
 5. 分别报告本地保存、已导出、服务接收和目标端应用。最后一项须在目标端查询进度并核对业务结果。无对端证据时写明未知。

@@ -1,4 +1,4 @@
-namespace folio_md
+namespace folio_file
 
 priv const MAX_SEGMENT_BYTES: u64 = 255
 
@@ -30,6 +30,15 @@ priv fn has_drive_prefix(key: str) -> bool {
 /// trailing slashes, Windows drive prefixes, `.` / `..` traversal, empty segments,
 /// hidden dot-prefixed segments, segments over 255 UTF-8 bytes, and unselected extensions.
 pub fn validate_key(key: str) -> Vec<str> fails { ftypes.Failure } {
+    selected_key(key, false)?
+}
+
+priv fn excluded(name: str) -> bool {
+    let s = std.text.ascii_lower_str(name)
+    is_hidden_segment(s) || s.ends_with(".folio") || s.ends_with(".folio-invite") || s.ends_with(".db") || s.ends_with(".sqlite") || s.ends_with(".sqlite3") || s.ends_with("-wal") || s.ends_with("-shm") || s.ends_with("-journal")
+}
+
+priv fn selected_key(key: str, files: bool) -> Vec<str> fails { ftypes.Failure } {
     if key.is_empty() {
         fail ftypes.Failure { code: "INVALID_KEY" }
     }
@@ -69,7 +78,7 @@ pub fn validate_key(key: str) -> Vec<str> fails { ftypes.Failure } {
         if seg == "." || seg == ".." {
             fail ftypes.Failure { code: "PATH_TRAVERSAL" }
         }
-        if is_hidden_segment(seg) {
+        if is_hidden_segment(seg) || files && (excluded(seg) || seg.contains(":") || seg.ends_with(".") || seg.ends_with(" ")) {
             fail ftypes.Failure { code: "UNSELECTED_PATH" }
         }
         if seg.len() > MAX_SEGMENT_BYTES {
@@ -78,7 +87,7 @@ pub fn validate_key(key: str) -> Vec<str> fails { ftypes.Failure } {
     }
 
     let file_name = segments[segments.len() - 1]
-    if !is_selected_file_name(file_name) {
+    if !files && !is_selected_file_name(file_name) {
         fail ftypes.Failure { code: "UNSELECTED_PATH" }
     }
 

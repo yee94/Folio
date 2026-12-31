@@ -40,6 +40,21 @@ with tempfile.TemporaryDirectory() as td:
             return endpoint(8080)
         for kind in ['markdown','sqlite']:
             exercise(kind,Path('build/folio-'+kind).resolve(),endpoint(8080),[admin,endpoint(8081)],restart)
+        def files(*args):
+            return subprocess.check_output([Path('build/folio-file').resolve(),*args],cwd=td,timeout=40).decode().strip()
+        a,b=Path(td)/'one',Path(td)/'two'
+        a.mkdir()
+        b.mkdir()
+        files('init',a,'--hosted',endpoint(8080))
+        files('provision',a,admin,endpoint(8081))
+        files('invite',a,files('request',b),'key.folio-invite')
+        files('join',b,'key.folio-invite','--hosted',endpoint(8080))
+        photo=secrets.token_bytes(1100000)
+        (b/'photo.png').write_bytes(photo)
+        snapshot=json.loads(files('sync',b,'--snapshot'))['snapshot']
+        files('sync',a,'--bootstrap',snapshot)
+        assert (a/'photo.png').read_bytes()==photo
+        print('file: signed member snapshot and binary restore passed')
     finally:
         subprocess.run(['docker','rm','-f',name],check=False)
         subprocess.run(['docker','volume','rm',name,name+'-keys'],check=False)

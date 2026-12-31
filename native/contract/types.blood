@@ -5,6 +5,11 @@ pub struct Failure { pub code: str }
 pub struct Item { pub key: str, pub value: str }
 pub struct Change { pub key: str, pub value: str, pub deleted: bool }
 pub struct Config {
+    pub files: bool = false
+    pub owner: str = ""
+    pub certificate: str = ""
+    pub exchange: str = ""
+    pub peer: str = ""
     pub scope: str
     pub path: str
     pub tables: str

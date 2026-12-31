@@ -1,0 +1,181 @@
+namespace fengine
+
+// Frames carry opaque journal blocks or signed, encrypted control packets.
+// Each direction and round is bound to fresh challenges from both endpoints.
+priv fn send_bytes(fd: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Net } fails { ftypes.Failure } {
+    let start = std.sys.Clock.now()
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        if std.sys.Clock.now() - start > 60000000000 { fail bad("peer_timeout") }
+        let n = std.sys.Net.send_from(fd,bytes,pos) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0u64
+            _ => fail bad("peer_write_failed")
+        }
+        if n == 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+        pos += n
+    }
+}
+
+priv fn receive_bytes(fd: std.os.Fd, size: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net } fails { ftypes.Failure } {
+    if size == 0 || size > MAX_WIRE { fail bad("peer_frame_size") }
+    let start = std.sys.Clock.now()
+    let out = std.bytes.Bytes.new()
+    while out.len() < size {
+        if std.sys.Clock.now() - start > 60000000000 { fail bad("peer_timeout") }
+        let n = std.sys.Net.recv_upto(fd,mut out,size-out.len()) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(2)); continue }
+            _ => fail bad("peer_read_failed")
+        }
+        if n == 0 { fail bad("peer_closed") }
+    }
+    out
+}
+
+priv fn send_frame(fd: std.os.Fd, body: std.bytes.Bytes) needs { std.sys.Clock,std.sys.Net } fails { ftypes.Failure } {
+    if body.len() > MAX_WIRE { fail bad("peer_frame_size") }
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(body.len().to_u32())
+    send_bytes(fd,head)?
+    send_bytes(fd,body)?
+}
+
+priv fn read_frame(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Clock,std.sys.Net } fails { ftypes.Failure } {
+    let head = receive_bytes(fd,4)?
+    receive_bytes(fd,std.bytes.load_u32_be(head,0).to_u64())?
+}
+
+priv fn announce(fd: std.os.Fd,c: ftypes.Config,challenge: str,ids: Vec<str>) needs { std.sys.Clock,std.sys.Net,std.sys.Random } fails { ftypes.Failure } {
+    let packet = "{\"kind\":\"peer\",\"challenge\":\"$challenge\",\"ids\":${std.json.encode(ids)}}"
+    send_frame(fd,fwire.pack(c,"peer",packet)?)?
+}
+
+priv fn announced(fd: std.os.Fd,c: ftypes.Config,challenge: str) -> Vec<str> needs { std.sys.Clock,std.sys.Net } fails { ftypes.Failure } {
+    let data = read_frame(fd)?
+    let doc = parse(fwire.unpack(c,data)?)?
+    if text(doc.root(),"kind")? != "peer" || text(doc.root(),"challenge")? != challenge { fail bad("peer_authentication_failed") }
+    let ids = std.json.decode<Vec<str>>(raw(field(doc.root(),"ids")?)?) ?? fail bad("invalid_inventory")
+    for i in 0..ids.len() { check_hex(ids[i])? }
+    ids
+}
+
+priv fn send_delta(fd: std.os.Fd,mut p: Progress,r: Replica,c: ftypes.Config,challenge: str) -> u64 needs { Observer,std.sys.Clock,std.sys.Net,std.sys.Fs,std.sys.Random } fails { ftypes.Failure } {
+    let remote = announced(fd,c,"want:$challenge")?
+    let known = std.SecureMap.with_key<str,bool>(r.sip)
+    for i in 0..remote.len() { known.insert(remote[i].clone(),true) }
+    let ids: Vec<str> = []
+    for i in 0..r.book.seen.len() {
+        let id = r.book.seen[i]
+        if known.get_view_str(id) is .Some(_) { continue }
+        check_hex(id)?
+        if !exists("${r.dir}/$id.journal")? { fail bad("peer_requires_snapshot_baseline") }
+        ids.push(id.clone())
+    }
+    stage(mut p,"send",ids.len())
+    announce(fd,c,"offer:$challenge",ids)?
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let data = std.sys.Fs.read_regular_bounded_nofollow("${r.dir}/$id.journal",MAX_WIRE) ?? fail bad("missing_local_block")
+        if fwire.digest(data) != id { fail bad("corrupt_local_block") }
+        emit(mut p,"running",Detail { block: id.clone(), action:"upload" })
+        send_frame(fd,data)?
+        p.bytes_out += data.len()
+        p.done += 1
+    }
+    let _ = announced(fd,c,"ack:$challenge")?
+    p.completed += 1
+    ids.len()
+}
+
+priv fn receive_delta(fd: std.os.Fd,mut p: Progress,mut r: Replica,c: ftypes.Config,challenge: str) -> u64 needs { Observer,Adapter,std.sys.Clock,std.sys.Net,std.sys.Fs,std.sys.Random } fails { ftypes.Failure } {
+    announce(fd,c,"want:$challenge",r.book.seen)?
+    let ids = announced(fd,c,"offer:$challenge")?
+    stage(mut p,"receive",ids.len())
+    for i in 0..ids.len() {
+        let id = ids[i]
+        emit(mut p,"running",Detail { block:id.clone(), action:"download" })
+        let data = read_frame(fd)?
+        if fwire.digest(data) != id || r.book.seen.contains(id) { fail bad("invalid_peer_block") }
+        if !ingest(mut p,mut r,c,id,data)? { fail bad("missing_dependency") }
+        p.done += 1
+        emit(mut p,"running",Detail { block:id.clone(), action:"accepted" })
+    }
+    announce(fd,c,"ack:$challenge",[])?
+    p.completed += 1
+    ids.len()
+}
+
+priv fn session(fd: std.os.Fd,mut p: Progress,c: ftypes.Config,file: str,inbound: bool) -> str needs { Observer,Adapter,std.sys.Clock,std.sys.Net,std.sys.Fs,std.sys.Random } fails { ftypes.Failure } {
+    std.sys.Net.set_nonblocking(fd,true) ?? fail bad("peer_setup_failed")
+    let nonce = fwire.fresh()?
+    let hello = std.bytes.Bytes.new()
+    hello.push_str(nonce)
+    send_bytes(fd,hello)?
+    let theirs = receive_bytes(fd,64)?.to_str() ?? fail bad("invalid_challenge")
+    check_hex(theirs)?
+    let challenge = if inbound { "$theirs:$nonce" } else { "$nonce:$theirs" }
+    if inbound {
+        let _ = announced(fd,c,"client:$challenge")?
+        announce(fd,c,"listener:$challenge",[])?
+    } else {
+        announce(fd,c,"client:$challenge",[])?
+        let _ = announced(fd,c,"listener:$challenge")?
+    }
+    let .Some(lock) = std.sys.Fs.try_lock_path("$file.lock") ?? fail bad("lock_failed") else { fail bad("busy") }
+    defer std.sys.Fs.Lock.release(move lock)
+    let r = load(c,file,p.adapter)?
+    stage(mut p,"scan",0)
+    let captured = capture(mut p,mut r,c)?
+    p.completed += 1
+    stage(mut p,"list",0)
+    p.completed += 1
+    let sent: u64 = 0
+    let received: u64 = 0
+    if inbound {
+        received = receive_delta(fd,mut p,mut r,c,"push:$challenge")?
+        sent = send_delta(fd,mut p,r,c,"pull:$challenge")?
+    } else {
+        sent = send_delta(fd,mut p,r,c,"push:$challenge")?
+        received = receive_delta(fd,mut p,mut r,c,"pull:$challenge")?
+    }
+    stage(mut p,"finalize",0)
+    status(r,c,captured,sent,received,0,"")?
+}
+
+priv fn address(endpoint: str,bind: bool) -> std.sys.SocketAddr needs { std.sys.Dns } fails { ftypes.Failure } {
+    let parts = endpoint.split(":")
+    if parts.len() != 2 || parts[0].is_empty() { fail bad("expected_host_port") }
+    let port = std.text.parse_u64(parts[1]) ?? fail bad("invalid_port")
+    if port > 65535 || port == 0 && !bind { fail bad("invalid_port") }
+    let ip: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(parts[0],port.to_u16())?) } catch { std.Malformed { .. } => .None }
+    if ip is .Some(addr) { return addr }
+    if bind { fail bad("numeric_bind_address_required") }
+    let names = std.sys.Dns.resolve(parts[0]) ?? fail bad("peer_dns_failed")
+    let addrs = std.sys.SocketAddr.from_dns(names,port.to_u16()) ?? fail bad("peer_dns_failed")
+    if addrs.is_empty() { fail bad("peer_dns_failed") }
+    addrs[0]
+}
+
+priv fn direct(mut p: Progress,c: ftypes.Config,file: str,endpoint: str,listen: bool,once: bool) -> (str,u8) needs { Observer,Adapter,std.sys.Clock,std.sys.Net,std.sys.Dns,std.sys.Stdio,std.sys.Fs,std.sys.Random } fails { ftypes.Failure } {
+    if c.mode != "peer" || c.owner.is_empty() { fail bad("peer_space_required") }
+    p.mode = "peer"
+    p.transport = "peer"
+    let addr = address(endpoint,listen)?
+    if !listen {
+        let socket = std.sys.Net.connect(addr,.Some(std.os.Timespec {sec:10,nsec:0})) ?? fail bad("peer_unreachable")
+        defer std.sys.Net.close_quiet(move socket)
+        return (session(socket,mut p,c,file,false)?,0)
+    }
+    let listener = std.sys.Net.listen(addr,std.sys.ListenOptions {reuse_addr:true,reuse_port:false,backlog:16,v6_only:.None}) ?? fail bad("listen_failed")
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? fail bad("listen_failed")
+    std.sys.Stdio.write_out("{\"event\":\"listening\",\"port\":$port}\n") ?? fail bad("stdout_failed")
+    loop {
+        let socket = std.sys.Net.accept(listener) ?? fail bad("accept_failed")
+        defer std.sys.Net.close_quiet(move socket)
+        if once { return (session(socket,mut p,c,file,true)?,0) }
+        let round = Progress { adapter:p.adapter.clone(), mode:"peer", transport:"peer" }
+        let output = session(socket,mut round,c,file,true) ?? "{\"error\":\"peer_session_failed\"}"
+        std.sys.Stdio.write_out("$output\n") ?? fail bad("stdout_failed")
+    }
+    fail bad("listener_closed")
+}

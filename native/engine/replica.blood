@@ -42,6 +42,7 @@ priv fn save(mut r: Replica) needs { std.sys.Fs, std.sys.Random } fails { ftypes
 // changes whose on-disk value is still the old value or the intended result.
 priv fn recover(mut p: Progress, mut r: Replica, c: ftypes.Config) needs { Observer, std.sys.Clock, Adapter, std.sys.Fs, std.sys.Random } fails { ftypes.Failure } {
     if !r.book.pending { return }
+    if c.files { archive_branches(r,c)? }
     let actual = index(Adapter.scan(c)?, r.sip)?
     let before = index(r.book.before, r.sip)?
     let changes = diff(r.book.before, view_items(r.st), r.sip)?
@@ -64,20 +65,58 @@ priv fn recover(mut p: Progress, mut r: Replica, c: ftypes.Config) needs { Obser
     save(mut r)?
 }
 
+// Materialize all distinct concurrent versions outside the scan, before the
+// deterministic primary replaces a local file (including delete vs edit).
+priv fn archive_branches(r: Replica,c: ftypes.Config) needs { Adapter, std.sys.Fs } fails { ftypes.Failure } {
+    let root = std.path.join(r.dir,"conflicts")
+    let heads = r.st.heads.values_view()
+    for i in 0..heads.len() {
+        let tips = heads[i]
+        if !conflict(tips) { continue }
+        safe_dir(root)?
+        for j in 0..tips.len() {
+            let op = tips[j]
+            if op.kind == .Delete { continue }
+            check_hex(op.actor)?
+            let dest = c.clone()
+            dest.path = std.path.join(root,"${op.actor}-${op.seq}")
+            safe_dir(dest.path)?
+            Adapter.apply(dest,[ftypes.Change { key: op.key.clone(), value: op.value.clone(), deleted: false }])?
+        }
+    }
+}
+
+priv fn keep_branch(mut p: Progress, mut r: Replica,c: ftypes.Config,key: str,branch: str) needs { Observer, std.sys.Clock, Adapter, std.sys.Fs, std.sys.Random } fails { ftypes.Failure } {
+    let .Some(tips) = r.st.heads.get_view_str(key) else { fail bad("no_conflict") }
+    if !conflict(tips) { fail bad("no_conflict") }
+    let selected = for i in 0..tips.len() {
+        let op = tips[i]
+        if "${op.actor}:${op.seq}" == branch {
+            break ftypes.Change { key: key.clone(), value: op.value.clone(), deleted: op.kind == .Delete }
+        }
+    } else { fail bad("unknown_branch") }
+    let before = view_items(r.st)
+    queue(mut r,c,[selected],true)?
+    apply_intent(mut p,mut r,c,move before)?
+}
+
 priv fn queue(mut r: Replica, c: ftypes.Config, changes: Vec<ftypes.Change>, resolving: bool) needs { std.sys.Fs, std.sys.Random } fails { ftypes.Failure } {
     if changes.is_empty() { return }
     let ops: Vec<folio.Op> = []
     let deps = r.st.vector.clone()
     let touched = std.SecureMap.with_key<str, bool>(r.sip)
     let history: Vec<Previous> = []
+    let bases = std.json.Writer.with_capacity(64)
+    bases.begin_object()
     for i in 0..changes.len() {
         let ch = changes[i]
         let seq = folio.map_u64_get(deps, r.actor) + 1
         let kind: folio.OpKind = if ch.deleted { .Delete } else if resolving { .Resolve } else { .Put }
         if r.st.heads.get_view_str(ch.key) is .Some(tips) {
             if !resolving && conflict(tips) { fail bad("explicit_resolution_required") }
-            if !resolving && !ch.deleted && tips.len() == 1 && tips[0].kind != .Delete {
+            if !resolving && !ch.deleted && !conflict(tips) && tips.len() > 0 && tips[0].kind != .Delete {
                 history.push(Previous { key: ch.key.clone(), seq: seq, value: tips[0].value.clone() })
+                if c.files { bases.field_str("${r.actor}:$seq",fwire.digest(tips[0].value)) }
             }
         }
         touched.insert(ch.key.clone(), true)
@@ -88,7 +127,9 @@ priv fn queue(mut r: Replica, c: ftypes.Config, changes: Vec<ftypes.Change>, res
         if touched.get_view_str(r.book.previous[i].key) is .None { history.push(r.book.previous[i].clone()) }
     }
     r.book.previous = move history
-    let packet = "{\"kind\":\"journal\",\"ops\":${folio.encode_ops(ops)}}"
+    bases.end_object()
+    let extra = if c.files { ",\"bases\":${bases.finish()}" } else { "" }
+    let packet = "{\"kind\":\"journal\",\"ops\":${folio.encode_ops(ops)}$extra}"
     let bytes = fwire.pack(c, "journal", packet)?
     let hash = fwire.digest(bytes)
     let old = std.mem.replace(mut r.st, folio.State.empty(c.scope, r.sip))
@@ -109,14 +150,21 @@ priv fn capture(mut p: Progress, mut r: Replica, c: ftypes.Config) -> u64 needs 
     changes.len()
 }
 
-priv fn reconcile(mut r: Replica, c: ftypes.Config) needs { std.sys.Fs, Adapter, std.sys.Random } fails { ftypes.Failure } {
+priv fn reconcile(mut r: Replica, c: ftypes.Config, packet: std.json.DocNode, sender: str) needs { std.sys.Fs, Adapter, std.sys.Random } fails { ftypes.Failure } {
     let changes: Vec<ftypes.Change> = []
     for i in 0..r.book.previous.len() {
         let prev = r.book.previous[i]
         let .Some(tips) = r.st.heads.get_view_str(prev.key) else { continue }
         if tips.len() != 2 || !conflict(tips) || tips[0].kind != .Put || tips[1].kind != .Put { continue }
         let local: u64 = if tips[0].actor == r.actor { 0 } else { 1 }
-        if tips[local].actor != r.actor || tips[local].seq != prev.seq || !folio.deps_equivalent(tips[0].deps, tips[1].deps) { continue }
+        if tips[local].actor != r.actor || tips[local].seq != prev.seq { continue }
+        // Other files can advance the vector without changing this file's base.
+        if !folio.deps_equivalent(tips[0].deps, tips[1].deps) {
+            let remote = tips[1-local]
+            if !c.files || remote.actor != sender { continue }
+            let .Some(bases) = packet.get("bases") else { continue }
+            if (text(bases,"$sender:${remote.seq}") ?? "") != fwire.digest(prev.value) { continue }
+        }
         if Adapter.merge(prev.value, tips[0].value, tips[1].value) is .Some(value) {
             changes.push(ftypes.Change { key: prev.key.clone(), value: move value, deleted: false })
         }

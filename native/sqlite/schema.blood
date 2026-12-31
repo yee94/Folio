@@ -1,5 +1,48 @@
 namespace folio_sql
 
+// Discover only ordinary tables. A rowid is not a stable cross-device identity.
+pub fn discover(path: str, selection: str) -> str needs { Sqlite } fails { ftypes.Failure } {
+    let db = db_open_existing(path)?
+    defer db_close_quiet(db)
+    let wanted = selection.split(",")
+    let tables = stmt_prepare(db,"SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND substr(name,1,7)!='sqlite_' ORDER BY name")?
+    defer stmt_finalize_quiet(tables)
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_array()
+    let count: u64 = 0
+    loop {
+        let rc = Sqlite.step(tables)
+        if rc == SQLITE_DONE { break }
+        if rc != SQLITE_ROW { fail sqlite_failure(db,"discover",rc) }
+        let name = stmt_read_text(tables,0)?
+        if !selection.is_empty() && !wanted.contains(name) { continue }
+        let cols: Vec<str> = []
+        let keys: Vec<str> = []
+        let sql = "SELECT name,pk FROM pragma_table_xinfo(?) WHERE hidden=0 ORDER BY CASE WHEN pk=0 THEN 1 ELSE 0 END,pk,cid"
+        let stmt = stmt_prepare(db,sql)?
+        defer stmt_finalize_quiet(stmt)
+        if Sqlite.bind_text(stmt,1,name) != SQLITE_OK { fail make_failure("table_bind_failed") }
+        loop {
+            let step = Sqlite.step(stmt)
+            if step == SQLITE_DONE { break }
+            if step != SQLITE_ROW { fail sqlite_failure(db,"discover_columns",step) }
+            let col = stmt_read_text(stmt,0)?
+            if Sqlite.column_int64(stmt,1) > 0 { keys.push(col.clone()) }
+            cols.push(move col)
+        }
+        if keys.is_empty() { fail make_failure("missing_primary_key: $name") }
+        w.begin_object()
+        w.field_str("name",name)
+        w.field("keys",keys)
+        w.field("columns",cols)
+        w.end_object()
+        count += 1
+    }
+    if count == 0 || !selection.is_empty() && count != wanted.len() { fail make_failure("invalid_table_selection") }
+    w.end_array()
+    w.finish()
+}
+
 priv struct TableSpec {
     name: str
     keys: Vec<str>

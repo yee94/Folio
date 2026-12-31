@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 
-for kind in ('markdown', 'sqlite'):
+for kind in ('file', 'markdown', 'sqlite'):
     doc = Path('cli', kind, 'README.md').read_text()
     recipe, = re.findall(r'```sh\n(.*?)\n```', doc, re.S)
     with tempfile.TemporaryDirectory() as td:

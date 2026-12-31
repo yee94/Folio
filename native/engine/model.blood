@@ -1,6 +1,7 @@
 namespace fengine
 
 pub service Adapter {
+    fn tables(path: str, selection: str) -> str fails { ftypes.Failure }
     fn scan(c: ftypes.Config) -> Vec<ftypes.Item> fails { ftypes.Failure }
     fn apply(c: ftypes.Config, changes: Vec<ftypes.Change>) fails { ftypes.Failure }
     fn merge(base: str, left: str, right: str) -> Option<str>
