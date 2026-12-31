@@ -25,8 +25,8 @@ priv fn build_curl_command(rate: u64, extra_seconds: u64) -> std.sys.Command {
     std.sys.arg(mut cmd, "--globoff")
     std.sys.arg(mut cmd, "--proto")
     std.sys.arg(mut cmd, "=http,https")
-    std.sys.arg(mut cmd, "--proto-redir")
-    std.sys.arg(mut cmd, "-all")
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "0")
     std.sys.arg(mut cmd, "--max-time")
     std.sys.arg(mut cmd, "${60+extra_seconds}")
     if rate > 0 {

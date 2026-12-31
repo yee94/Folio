@@ -103,6 +103,6 @@ Notable differences vs `bun server/cli.ts`:
 
 - Passing raw secrets on the command line (`--admin-token`, `--token`, `--secret`, `--password`) is always rejected with `secret_cli_arg_forbidden`.
 - All `curl` headers, URLs, and JSON bodies are passed over stdin (`curl --config -`) and zeroized in memory immediately after use.
-- Redirects are disabled (`--proto =http,https --proto-redir -all`) and response sizes are bounded (16 MiB cap).
+- Redirects are disabled (`--proto =http,https --max-redirs 0`) and response sizes are bounded (16 MiB cap).
 - `--generate-token-out <file>` creates the file exclusively (`O_CREAT | O_EXCL`, mode `0600`) and never prints the generated raw token to stdout or stderr.
 - On error, `folio-admin` exits with code `1` and writes a single JSON line `{"error":"<code>","message":"<detail>"}` to `stderr`.

@@ -69,15 +69,15 @@ priv fn parse_status_code(bytes: [u8], at: u64) -> Option<u64> {
 }
 
 priv fn build_curl_command() -> std.sys.Command {
-    let cmd = std.sys.command("curl")
+    let cmd = std.sys.command("curl${std.os.EXE_SUFFIX}")
     std.sys.arg(mut cmd, "--disable")
     std.sys.arg(mut cmd, "--silent")
     std.sys.arg(mut cmd, "--show-error")
     std.sys.arg(mut cmd, "--globoff")
     std.sys.arg(mut cmd, "--proto")
     std.sys.arg(mut cmd, "=http,https")
-    std.sys.arg(mut cmd, "--proto-redir")
-    std.sys.arg(mut cmd, "-all")
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "0")
     std.sys.arg(mut cmd, "--max-time")
     std.sys.arg(mut cmd, "60")
     std.sys.arg(mut cmd, "--max-filesize")
