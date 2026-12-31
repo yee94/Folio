@@ -78,7 +78,7 @@ jobs:
         name: Package Intel Mac SDK and verify architecture
         run: |
           bash bindings/scripts/package-desktop.sh macos-x64
-          lipo -verify_arch x86_64 build/bindings/desktop/macos-x64/lib/libfolio.dylib
+          lipo build/bindings/desktop/macos-x64/lib/libfolio.dylib -verify_arch x86_64
           tar -czf dist/folio-sdk-native-darwin-x86_64.tar.gz -C build/bindings/desktop macos-x64
       - if: runner.os == 'Linux'
         name: Verify standalone Bun replication binding
@@ -185,14 +185,16 @@ jobs:
       - run: docker build -f deploy/Dockerfile --build-arg FOLIO_REVISION="$GITHUB_SHA" -t folio-server:ci .
       - run: FOLIO_IMAGE=folio-server:ci FOLIO_SKIP_BUILD=1 bash deploy/smoke.sh
       - if: runner.arch == 'ARM64'
-        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211
-      - if: runner.arch == 'ARM64'
         name: Build and run native ARM64 SDK
         run: |
-          bash bindings/scripts/package-desktop.sh linux-arm64
-          cp build/bindings/desktop/linux-arm64/lib/libfolio.so build/libfolio.so
-          clang -std=c11 -Icore -Ibindings/c bindings/c/folio_consumer.c bindings/c/folio_test.c -Lbuild -lfolio -lpthread -o build/folio-test
-          LD_LIBRARY_PATH="$PWD/build" build/folio-test
+          docker build -f deploy/Dockerfile --target toolchain -t folio-toolchain:ci .
+          docker run --rm -v "$PWD:/src" -w /src folio-toolchain:ci bash -eu -c '
+            export PATH="/opt/blood:$PATH"
+            bash bindings/scripts/package-desktop.sh linux-arm64
+            cp build/bindings/desktop/linux-arm64/lib/libfolio.so build/libfolio.so
+            clang -std=c11 -Icore -Ibindings/c bindings/c/folio_consumer.c bindings/c/folio_test.c -Lbuild -lfolio -lpthread -o build/folio-test
+            LD_LIBRARY_PATH="$PWD/build" build/folio-test
+          '
           tar -czf folio-sdk-native-linux-aarch64.tar.gz -C build/bindings/desktop linux-arm64
       - if: runner.arch == 'ARM64'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
