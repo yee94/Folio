@@ -23,6 +23,8 @@ cmp "$demo/a/picture.bin" "$demo/b/picture.bin"
 
 ## 直连和 Tandem
 
+`folio-file bandwidth ~/Notes 512` 将本机该空间的网络传输限制为 512 KiB/s。省略数值查询，设为 `0` 恢复默认不限速。`init`、`join` 也支持 `--limit-kib N`。非零值为 64–16384 的整数，下一次连接生效。直连双方取较小非零值，HTTP(S) 上传和下载按本地设置限速，目录交换不限制。
+
 在 A 上用 `folio-file init ~/Notes` 创建空间。在 B 上执行 `folio-file request ~/Notes`，再由 A 签发邀请。A 运行 `folio-file listen ~/Notes 127.0.0.1:9090`。B 通过 `folio-file join ~/Notes b.folio-invite --peer macmini.tandem:9090` 保存对端地址。需要 Tandem 已启用系统域名解析，也可用端口映射后的回环地址。局域网直连时 A 绑定具体局域网 IP，B 使用同一地址。仅在可信网络开放监听。
 
 执行 `folio-file sync ~/Notes` 完成一次双向交换，或使用 `folio-file watch ~/Notes` 循环同步。监听端每次接到已验证的连接才扫描目录。可用 `sync ~/Notes --peer HOST:PORT` 临时指定对端。直连传递签名增量，使用快照恢复后缺少历史块的设备不能为新设备提供完整历史，需先从相同基线恢复或选择有完整历史的设备。

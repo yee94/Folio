@@ -5,6 +5,7 @@ pub struct Failure { pub code: str }
 pub struct Item { pub key: str, pub value: str }
 pub struct Change { pub key: str, pub value: str, pub deleted: bool }
 pub struct Config {
+    pub limit_kib: u64 = 0
     pub files: bool = false
     pub owner: str = ""
     pub certificate: str = ""
@@ -22,3 +23,16 @@ pub struct Config {
     pub url: str
 }
 pub struct Block { pub id: str, pub kind: str, pub size: u64 }
+
+pub fn checked_rate(kib: u64) -> u64 fails { Failure } {
+    if kib != 0 && (kib < 64 || kib > 16384) { fail Failure { code: "invalid_limit_kib" } }
+    kib
+}
+
+// Wire bodies are bounded to 65 MiB. Round up so small frames also pay for
+// their share of the link. A zero budget means the limiter is disabled.
+pub fn transfer_ns(size: u64, kib: u64) -> u64 {
+    if kib == 0 { return 0 }
+    let rate = kib * 1024
+    (size * 1000000000 + rate - 1) / rate
+}

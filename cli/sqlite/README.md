@@ -32,6 +32,8 @@ sqlite3 "$demo/b.db" 'SELECT * FROM notes;'
 
 ## 远端与冲突
 
+`folio-sqlite bandwidth runmark.db 1024` 将本机该空间的网络传输限制为 1 MiB/s。省略数值查询，设为 `0` 恢复默认不限速。`init`、`join` 也支持 `--limit-kib N`。非零值为 64–16384 的整数，下一次连接生效。直连双方取较小非零值，HTTP(S) 上传和下载按本地设置限速，目录交换不限制。
+
 完整托管时用 `folio-sqlite provision runmark.db ADMIN_TOKEN_FILE http://127.0.0.1:8081` 在本机开户。用 `sync runmark.db --snapshot` 发布快照，在空库使用 `sync other.db --bootstrap HASH` 恢复。
 
 `conflicts runmark.db` 列出记录键和分支 ID，`resolve runmark.db --keep KEY BRANCH` 选定版本。再次同步传播裁决。遇到 `missing` 非零，先补齐缺失前驱。

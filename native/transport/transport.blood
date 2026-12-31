@@ -2,7 +2,7 @@ namespace ftransport
 
 /// Lists available blocks from the remote server (`target == "--server"`)
 /// or the scope exchange directory (`<target>/<c.scope>`).
-pub fn list(c: ftypes.Config, target: str) -> Vec<ftypes.Block> needs { std.sys.Fs, std.sys.Process } fails { ftypes.Failure } {
+pub fn list(c: ftypes.Config, target: str) -> Vec<ftypes.Block> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ftypes.Failure } {
     if target == "--server" {
         http_list(c)?
     } else {
@@ -13,7 +13,7 @@ pub fn list(c: ftypes.Config, target: str) -> Vec<ftypes.Block> needs { std.sys.
 /// Reads raw block bytes from the remote server (`target == "--server"`)
 /// or the scope exchange directory (`<target>/<c.scope>`).
 /// Caller handles digest verification of returned bytes.
-pub fn get(c: ftypes.Config, target: str, block: ftypes.Block) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Process } fails { ftypes.Failure } {
+pub fn get(c: ftypes.Config, target: str, block: ftypes.Block) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ftypes.Failure } {
     if target == "--server" {
         http_get(c, block)?
     } else {
@@ -23,7 +23,7 @@ pub fn get(c: ftypes.Config, target: str, block: ftypes.Block) -> std.bytes.Byte
 
 /// Writes an immutable content-addressed block to the remote server (`target == "--server"`)
 /// or the scope exchange directory (`<target>/<c.scope>`).
-pub fn put(c: ftypes.Config, target: str, kind: str, id: str, data: [u8]) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
+pub fn put(c: ftypes.Config, target: str, kind: str, id: str, data: [u8]) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
     if target == "--server" {
         http_put(c, kind, id, data)?
     } else {
@@ -33,6 +33,6 @@ pub fn put(c: ftypes.Config, target: str, kind: str, id: str, data: [u8]) needs 
 
 /// Provisions `c.scope` on a local Folio admin endpoint (`POST /v1/spaces`)
 /// using the bearer token stored in `admin_file`.
-pub fn provision(c: ftypes.Config, admin_file: str, admin_url: str) needs { std.sys.Fs, std.sys.Process } fails { ftypes.Failure } {
+pub fn provision(c: ftypes.Config, admin_file: str, admin_url: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ftypes.Failure } {
     http_provision(c, admin_file, admin_url)?
 }

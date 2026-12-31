@@ -5,6 +5,6 @@ Package {
         Dep { name: "folio_types", caps: [] }
         Dep { name: "folio_core", caps: [], allow_ffi: true }
         Dep { name: "folio_wire", caps: [.Random] }
-        Dep { name: "folio_transport", caps: [.Fs, .Process, .Env] }
+        Dep { name: "folio_transport", caps: [.Fs, .Process, .Env, .Clock] }
     ]
 }

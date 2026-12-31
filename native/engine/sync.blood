@@ -3,7 +3,7 @@ namespace fengine
 priv const CHUNK: u64 = 1048576
 priv const MAX_WIRE: u64 = 68157440
 
-priv fn checked_get(c: ftypes.Config, target: str, b: ftypes.Block) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Process } fails { ftypes.Failure } {
+priv fn checked_get(c: ftypes.Config, target: str, b: ftypes.Block) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ftypes.Failure } {
     check_hex(b.id)?
     if b.size == 0 || b.size > MAX_WIRE { fail bad("invalid_size") }
     let wire = ftransport.get(c, target, b)?
@@ -143,6 +143,7 @@ priv fn status(r: Replica, c: ftypes.Config, captured: u64, sent: u64, received:
     w.begin_object()
     w.field_str("scope", c.scope)
     w.field_str("mode", c.mode)
+    w.field_u64("limitKiB", c.limit_kib)
     w.field_str("actor", r.actor)
     w.field_bool("pendingApply", r.book.pending)
     w.field_u64("pending", r.book.outgoing.len() - r.book.sent.len())

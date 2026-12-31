@@ -24,6 +24,7 @@ priv fn create_space(args: Vec<str>, adapter: str, path: str, file: str) -> str 
     let peer = ""
     let selection = ""
     let columns = ""
+    let rate: Option<u64> = .None
     let all = false
     let i: u64 = if joining { 3 } else { 2 }
     while i < args.len() {
@@ -32,6 +33,7 @@ priv fn create_space(args: Vec<str>, adapter: str, path: str, file: str) -> str 
         if i+1 >= args.len() || args[i+1].is_empty() { fail bad("invalid_init_option") }
         let value = args[i+1]
         match flag {
+            "--limit-kib" if rate is .None => rate = .Some(parse_rate(value)?)
             "--tables" if !files && !joining && !all && selection.is_empty() => selection = value.clone()
             "--columns" if !files && !joining && columns.is_empty() => columns = value.clone()
             "--hosted" | "--journal" if url.is_empty() && target.is_empty() && peer.is_empty() => {
@@ -66,7 +68,7 @@ priv fn create_space(args: Vec<str>, adapter: str, path: str, file: str) -> str 
         proof = text(root,"certificate")?
         if text(field(root,"identity")?,"publicKey")? != pk || owner == pk { fail bad("wrong_device") }
     } else if !files { tables = Adapter.tables(path,selection,columns)? }
-    let c = ftypes.Config { scope: move scope, path: path.clone(), files: files, tables: move tables,
+    let c = ftypes.Config { scope: move scope, path: path.clone(), files: files, tables: move tables, limit_kib: rate ?? 0,
         key: move key, token: move token, public_key: move pk, private_key: move seed, issued: [],
         owner: move owner, certificate: move proof, mode: move mode, url: move url, peer: move peer, exchange: move target }
     if joining {
@@ -79,7 +81,7 @@ priv fn create_space(args: Vec<str>, adapter: str, path: str, file: str) -> str 
     public_json(c)
 }
 
-priv fn space_command(mut p: Progress, args: Vec<str>, adapter: str) -> (str,u8) needs { Observer, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Stdio, Adapter, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
+priv fn space_command(mut p: Progress, args: Vec<str>, adapter: str) -> (str,u8) needs { Observer, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Stdio, Adapter, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
     let files = adapter == "file"
     let cmd = args[0]
     let path = space_path(args[1],files)?
@@ -87,9 +89,19 @@ priv fn space_command(mut p: Progress, args: Vec<str>, adapter: str) -> (str,u8)
     if !exists(dir)? && cmd != "init" && cmd != "request" { fail bad("space_missing") }
     safe_dir(dir)?
     let file = std.path.join(dir,"space")
-    if cmd == "init" || cmd == "join" || cmd == "request" || cmd == "invite" {
+    if cmd == "init" || cmd == "join" || cmd == "request" || cmd == "invite" || cmd == "bandwidth" {
         let .Some(lock) = std.sys.Fs.try_lock_path("$file.lock") ?? fail bad("lock_failed") else { fail bad("busy") }
         defer std.sys.Fs.Lock.release(move lock)
+        if cmd == "bandwidth" {
+            if args.len() > 3 { fail bad("invalid_arguments") }
+            let settings = config(file,adapter)?
+            if settings.path != path { fail bad("space_binding_mismatch") }
+            if args.len() == 3 {
+                settings.limit_kib = parse_rate(args[2])?
+                persist(file,json_config(settings,adapter,false)?,false)?
+            }
+            return ("{\"limitKiB\":${settings.limit_kib}}",0)
+        }
         if cmd == "invite" { return (invite_member(args,adapter,path,file)?,0) }
         if cmd == "init" || cmd == "join" { return (create_space(args,adapter,path,file)?,0) }
         if args.len() != 2 { fail bad("invalid_arguments") }
@@ -100,6 +112,7 @@ priv fn space_command(mut p: Progress, args: Vec<str>, adapter: str) -> (str,u8)
     }
     let c = config(file,adapter)?
     if c.path != path || c.owner.is_empty() { fail bad("space_binding_mismatch") }
+    p.limit_kib = c.limit_kib
     if cmd == "devices" && args.len() == 2 {
         let w = std.json.Writer.with_capacity(256)
         w.begin_object()
@@ -157,7 +170,7 @@ priv fn invite_member(args: Vec<str>,adapter: str,path: str,file: str) -> str ne
     public_json(c)
 }
 
-priv fn dispatch_command(mut p: Progress, args: Vec<str>, adapter: str) -> (str,u8) needs { Observer, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Stdio, Adapter, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
+priv fn dispatch_command(mut p: Progress, args: Vec<str>, adapter: str) -> (str,u8) needs { Observer, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Stdio, Adapter, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
     if args.is_empty() || args[0] == "help" || args[0] == "--help" { return (usage(adapter),0) }
     if args[0] == "capabilities" { return (capabilities(adapter),0) }
     if !commands().contains(args[0]) { fail bad("invalid_command") }

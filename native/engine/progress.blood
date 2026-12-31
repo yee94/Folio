@@ -24,6 +24,7 @@ priv struct Progress {
     total: u64 = 0
     bytes_in: u64 = 0
     bytes_out: u64 = 0
+    limit_kib: u64 = 0
 }
 
 priv struct Detail { block: str = "", item: str = "", action: str = "" }
@@ -42,6 +43,7 @@ priv fn emit(mut p: Progress, state: str, detail: Detail) needs { Observer, std.
     w.field_str("stage", p.stage)
     w.field_str("mode", p.mode)
     w.field_str("transport", p.transport)
+    if p.stage != "prepare" { w.field_u64("limitKiB", if p.transport == "directory" { 0 } else { p.limit_kib }) }
     w.field_str("strategy", p.strategy)
     w.field_str("adapter", p.adapter)
     w.field_u64("done", p.done)

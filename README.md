@@ -62,6 +62,27 @@ try { await space.sync() } finally { unsubscribe(); space.close() }
 - 用 `conflicts SOURCE` 查看键和分支 ID。仅在私有终端使用 `--values`。选定后执行 `resolve SOURCE --keep KEY BRANCH`，再次同步传播裁决。
 - 在完整托管或交换目录模式用 `sync SOURCE --snapshot` 发布加密快照。空目标用 `sync SOURCE --bootstrap HASH` 恢复并补齐后续增量。
 
+## 限制同步带宽
+
+默认不限速。每台设备独立设置每个 Space 的网络上限，单位为 KiB/s（1024 字节/秒）。`0` 关闭限速，非零值接受 64 到 16384 的整数。以下示例将笔记限制为 512 KiB/s，数据库限制为 1 MiB/s。
+
+```bash
+folio-file bandwidth ~/Notes 512
+folio-sqlite bandwidth runmark.db 1024
+folio-file bandwidth ~/Notes
+folio-file bandwidth ~/Notes 0
+```
+
+`init` 和 `join` 也接受 `--limit-kib 512`。设置保存在本地，不随邀请或数据传播。更新成功后下一轮同步或下一次接入生效，`watch` 和 `listen` 无需重启。正在同步时修改可能返回 `busy`，可在本轮结束后重试。
+
+直连含 Tandem，双方协商取较小的非零值，上传与下载都按此值发送。HTTP(S) 在本机限制每次传输，连续小块也按实际字节计时。上限针对应用层平均传输速率，短时突发和协议开销会造成差异。多个 Space 并行时速率可以叠加。目录交换按文件系统读写，包括挂载到本地的网络目录，不受此设置限制。
+
+```ts
+await space.setBandwidth(512)
+const { limitKiB } = await space.status()
+await space.setBandwidth(0)
+```
+
 ## GUI 与宿主集成
 
 在 `sync` 命令末尾加 `--progress`，从 stderr 逐行读取 JSON 事件。需要显示文件相对路径或 SQLite 记录键时改用 `--progress-items`。TypeScript 宿主通过 `space.observe(onProgress)` 订阅。[同步进度事件 v1](sdk/progress.md) 列出阶段、总体进度、预计剩余时间、传输方式与终态。

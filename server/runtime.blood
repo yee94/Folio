@@ -706,7 +706,10 @@ priv fn conn_is_timed_out(conn: view Conn, now_ns: u64) -> bool {
     }
     let elapsed = if now_ns >= conn.started_ns { now_ns - conn.started_ns } else { 0 }
     let idle = if now_ns >= conn.last_active_ns { now_ns - conn.last_active_ns } else { 0 }
-    if elapsed >= TOTAL_TIMEOUT_NS { return true }
+    // Only bytes actually transferred earn time at the minimum supported rate.
+    // The independent header and idle deadlines continue to apply.
+    let bytes = conn.body.len() + conn.out_body_pos
+    if elapsed >= TOTAL_TIMEOUT_NS + bytes * 1000000000 / 65536 { return true }
     if idle >= IDLE_TIMEOUT_NS { return true }
     match conn.phase {
         .ReadingHead => elapsed >= HEADER_TIMEOUT_NS

@@ -9,6 +9,23 @@ type Target =
   | { hosted: string }
   | { journal: string };
 type Options = { target?: Target; executable?: string };
+type InitialOptions = Options & { limitKiB?: number };
+
+function rateArgument(limit: number) {
+  if (
+    !Number.isInteger(limit) ||
+    (limit !== 0 && (limit < 64 || limit > 16384))
+  )
+    throw Error("invalid_limit_kib");
+  return String(limit);
+}
+
+function initialArgs(options: InitialOptions) {
+  const args = targetArgs(options.target);
+  if (options.limitKiB !== undefined)
+    args.push("--limit-kib", rateArgument(options.limitKiB));
+  return args;
+}
 type SyncOptions = {
   target?: { peer: string } | { exchange: string };
   includeItems?: boolean;
@@ -18,6 +35,8 @@ type SyncOptions = {
 };
 type Observer = (event: Readonly<SyncProgress>) => void;
 export interface SpaceStatus {
+  /** Local persistent network limit in KiB/s. Zero disables throttling. */
+  limitKiB: number;
   scope: string;
   mode: "hosted" | "journal" | "peer";
   actor: string;
@@ -64,7 +83,10 @@ export class Space {
       },
       async create(
         path: string,
-        options: Options & { tables?: string[]; columns?: string[] } = {},
+        options: InitialOptions & {
+          tables?: string[];
+          columns?: string[];
+        } = {},
       ) {
         const space = open(path, options);
         if (
@@ -84,18 +106,22 @@ export class Space {
         await space.call("init", [
           ...(options.tables ? ["--tables", options.tables.join(",")] : []),
           ...(options.columns ? ["--columns", options.columns.join(",")] : []),
-          ...targetArgs(options.target),
+          ...initialArgs(options),
         ]);
         return space;
       },
       async request(path: string, options?: Options) {
         return open(path, options).call<string>("request");
       },
-      async join(path: string, invitation: string, options: Options = {}) {
+      async join(
+        path: string,
+        invitation: string,
+        options: InitialOptions = {},
+      ) {
         const space = open(path, options);
         await space.call("join", [
           resolve(invitation),
-          ...targetArgs(options.target),
+          ...initialArgs(options),
         ]);
         return space;
       },
@@ -160,6 +186,11 @@ export class Space {
   }
   status() {
     return this.call<SpaceStatus>("status");
+  }
+  async setBandwidth(limitKiB: number) {
+    return this.call<{ limitKiB: number }>("bandwidth", [
+      rateArgument(limitKiB),
+    ]);
   }
   conflicts() {
     return this.call<{ key: string; branches: string[] }[]>("conflicts");

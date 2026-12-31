@@ -29,6 +29,7 @@ CLI 将事件逐行写入 stderr，stdout 保留原有结果 JSON。宿主应同
 | `block`、`item` | 可选的密文块摘要和本轮变更键。只有 `--progress-items` 或 `includeItems: true` 才可见键。文件键是相对路径，SQLite 键包含表名与编码后的主键。主键可能敏感，避免写入公共日志。 |
 | `done`、`total` | 当前阶段完成量和总量，阶段切换后重置。`null` 表示未知或不适用，0 表示没有待处理块。 |
 | `bytesIn`、`bytesOut` | 本轮已验证接收、已成功发送的密文累计字节，包含实际重传，排除复用分块、目录索引和 HTTP 头。 |
+| `limitKiB` | 本次连接生效的平均速率上限（KiB/s），直连取两端较小非零值。`0` 表示未限速，`prepare` 阶段尚未确定。本机持久化配置从 `space.status()` 读取。 |
 | `percent`、`elapsedMs`、`etaMs` | 总体估算百分比、已用毫秒、预计剩余毫秒。`etaMs` 为 `null` 时显示“估算中”或隐藏，不能显示为零。 |
 
 | 阶段顺序 | 正在执行的操作 |

@@ -2,11 +2,11 @@ namespace fengine
 
 priv fn usage(adapter: str) -> str {
     let extra = if adapter == "sqlite" { " [--tables NAME,... [--columns NAME,...] | --all-tables]" } else { "" }
-    "folio-$adapter\n  init SOURCE$extra [--exchange DIR | --peer HOST:PORT | --hosted URL | --journal URL]\n  request SOURCE\n  invite SOURCE MEMBER_PUBLIC_KEY OUTPUT.folio-invite\n  join SOURCE INVITE [--exchange DIR | --peer HOST:PORT | --hosted URL | --journal URL]\n  status|public|devices|capture SOURCE\n  sync SOURCE [EXCHANGE_DIRECTORY|--server|--peer HOST:PORT] [--snapshot | --bootstrap HASH] [--progress | --progress-items]\n  conflicts SOURCE [--values]\n  resolve SOURCE --keep KEY BRANCH\n  listen SOURCE HOST:PORT [--once]\n  watch SOURCE [--listen PORT | --peer HOST:PORT]\n  provision SOURCE ADMIN_TOKEN_FILE [LOCAL_ADMIN_URL]\n  capabilities"
+    "folio-$adapter\n  init SOURCE$extra [--limit-kib N] [--exchange DIR | --peer HOST:PORT | --hosted URL | --journal URL]\n  request SOURCE\n  invite SOURCE MEMBER_PUBLIC_KEY OUTPUT.folio-invite\n  join SOURCE INVITE [--limit-kib N] [--exchange DIR | --peer HOST:PORT | --hosted URL | --journal URL]\n  bandwidth SOURCE [0 | 64..16384] (KiB/s, 0 = unlimited)\n  status|public|devices|capture SOURCE\n  sync SOURCE [EXCHANGE_DIRECTORY|--server|--peer HOST:PORT] [--snapshot | --bootstrap HASH] [--progress | --progress-items]\n  conflicts SOURCE [--values]\n  resolve SOURCE --keep KEY BRANCH\n  listen SOURCE HOST:PORT [--once]\n  watch SOURCE [--listen PORT | --peer HOST:PORT]\n  provision SOURCE ADMIN_TOKEN_FILE [LOCAL_ADMIN_URL]\n  capabilities"
 }
 
 priv fn commands() -> Vec<str> {
-    ["init","request","devices","listen","watch","public","invite","join","status","capture","conflicts","resolve","sync","provision"]
+    ["init","request","bandwidth","devices","listen","watch","public","invite","join","status","capture","conflicts","resolve","sync","provision"]
 }
 
 priv fn capabilities(adapter: str) -> str {
@@ -50,7 +50,7 @@ priv fn execute(mut p: Progress, args: Vec<str>, file: str, c: ftypes.Config) ->
     (status(r, c, count, 0, 0, 0, "")?, 0)
 }
 
-pub fn run(args: Vec<str>, adapter: str) -> u8 needs { Observer, std.sys.Clock, std.sys.Net, std.sys.Dns, Adapter, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+pub fn run(args: Vec<str>, adapter: str) -> u8 needs { Observer, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, Adapter, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env } {
     let input = args.clone()
     let p = Progress { adapter: adapter.clone() }
     if input.len() >= 2 && input[0] == "sync" {

@@ -20,11 +20,15 @@ const options = { executable, target: { exchange } };
 try {
   for (const dir of [a, b, exchange]) mkdirSync(dir);
   const first = await Folio.file.create(a, options);
+  assert.equal((await first.status()).limitKiB, 0);
+  assert.equal((await first.setBandwidth(512)).limitKiB, 512);
+  await assert.rejects(first.setBandwidth(1.25), /invalid_limit_kib/);
+  assert.equal((await first.status()).limitKiB, 512);
   const pk = await Folio.file.request(b, options);
   const ticket = join(temp, "new.folio-invite");
   await first.invite(pk, ticket);
   assert.deepEqual((await first.devices()).issued, [pk]);
-  const other = await Folio.file.join(b, ticket, options);
+  const other = await Folio.file.join(b, ticket, { ...options, limitKiB: 64 });
   writeFileSync(join(a, "photo.png"), Buffer.of(0, 255, 1));
   const stages: string[] = [];
   first.observe((e) => stages.push(e.state));
@@ -36,6 +40,9 @@ try {
   first.close();
   other.close();
   const reopened = await Folio.file.open(b, options);
+  assert.equal((await reopened.status()).limitKiB, 64);
+  await reopened.setBandwidth(0);
+  assert.equal((await reopened.status()).limitKiB, 0);
   assert.equal((await reopened.sync()).received, 0);
   reopened.close();
 
@@ -57,12 +64,15 @@ try {
   };
   const owner = await Folio.sqlite.create(dbPaths[0], {
     ...sql,
+    limitKiB: 1024,
     tables: ["notes"],
     columns: ["id", "title"],
   });
   const sqlTicket = join(temp, "sql.folio-invite");
   await owner.invite(await Folio.sqlite.request(dbPaths[1], sql), sqlTicket);
   const member = await Folio.sqlite.join(dbPaths[1], sqlTicket, sql);
+  assert.equal((await owner.status()).limitKiB, 1024);
+  assert.equal((await member.status()).limitKiB, 0);
   await owner.sync();
   await member.sync();
   owner.close();

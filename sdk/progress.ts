@@ -33,6 +33,8 @@ export interface SyncProgress {
   mode: string;
   strategy: "incremental" | "snapshot" | "bootstrap" | "bootstrap+snapshot";
   transport: "directory" | "http" | "peer" | "custom";
+  /** Effective limit for this session, once negotiated. */
+  limitKiB?: number;
   done: number;
   total: number | null;
   percent: number;

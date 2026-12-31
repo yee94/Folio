@@ -17,7 +17,7 @@ priv fn parse_status_code(bytes: [u8], at: u64) -> Option<u64> {
     if code == 0 { .None } else { .Some(code) }
 }
 
-priv fn build_curl_command() -> std.sys.Command {
+priv fn build_curl_command(rate: u64, extra_seconds: u64) -> std.sys.Command {
     let cmd = std.sys.command("curl")
     std.sys.arg(mut cmd, "--disable")
     std.sys.arg(mut cmd, "--silent")
@@ -28,19 +28,28 @@ priv fn build_curl_command() -> std.sys.Command {
     std.sys.arg(mut cmd, "--proto-redir")
     std.sys.arg(mut cmd, "-all")
     std.sys.arg(mut cmd, "--max-time")
-    std.sys.arg(mut cmd, "60")
+    std.sys.arg(mut cmd, "${60+extra_seconds}")
+    if rate > 0 {
+        std.sys.arg(mut cmd, "--connect-timeout")
+        std.sys.arg(mut cmd, "60")
+        std.sys.arg(mut cmd, "--limit-rate")
+        std.sys.arg(mut cmd, "${rate*1024}")
+    }
     std.sys.arg(mut cmd, "--max-filesize")
     std.sys.arg(mut cmd, "68157440")
     std.sys.arg(mut cmd, "--write-out")
     std.sys.arg(mut cmd, "%{http_code}")
     std.sys.arg(mut cmd, "--config")
     std.sys.arg(mut cmd, "-")
-    std.sys.timeout(mut cmd, HTTP_TIMEOUT_NS)
+    std.sys.timeout(mut cmd, HTTP_TIMEOUT_NS + extra_seconds*1000000000)
     cmd
 }
 
-priv fn run_curl(cfg: [u8], max_body: u64) -> HttpResponse needs { std.sys.Process } fails { ftypes.Failure } {
-    let cmd = build_curl_command()
+priv fn run_curl(cfg: [u8], max_body: u64, limit: u64 = 0, upload: u64 = 0, expected: u64 = 0) -> HttpResponse needs { std.sys.Clock, std.sys.Process } fails { ftypes.Failure } {
+    let rate = ftypes.checked_rate(limit)?
+    let extra = (ftypes.transfer_ns(upload+expected,rate)+999999999)/1000000000
+    let cmd = build_curl_command(rate,extra)
+    let start = std.sys.Clock.now()
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     } catch {
@@ -131,6 +140,13 @@ priv fn run_curl(cfg: [u8], max_body: u64) -> HttpResponse needs { std.sys.Proce
         fail fail_code("response_too_large")
     }
     out.truncate(body_len)
+    // curl meters a single transfer. Charge the final short buffer too, so
+    // consecutive small requests cannot each start with a free burst.
+    if rate > 0 {
+        let elapsed = std.sys.Clock.now()-start
+        let due = ftypes.transfer_ns(upload+body_len,rate)
+        if elapsed < due { std.sys.Clock.sleep(std.time.nanos(due-elapsed)) }
+    }
     HttpResponse { status: status, body: out }
 }
 
@@ -155,7 +171,7 @@ priv fn parse_blocks_json(bytes: [u8]) -> Vec<ftypes.Block> fails { ftypes.Failu
     }
 }
 
-priv fn http_list(c: ftypes.Config) -> Vec<ftypes.Block> needs { std.sys.Process } fails { ftypes.Failure } {
+priv fn http_list(c: ftypes.Config) -> Vec<ftypes.Block> needs { std.sys.Clock, std.sys.Process } fails { ftypes.Failure } {
     if c.url.is_empty() {
         fail fail_code("server_config_required")
     }
@@ -168,14 +184,14 @@ priv fn http_list(c: ftypes.Config) -> Vec<ftypes.Block> needs { std.sys.Process
     push_curl_kv(mut cfg, "request", "GET")
     push_curl_kv(mut cfg, "url", url)
     push_curl_kv(mut cfg, "header", "Authorization: Bearer ${c.token}")
-    let resp = run_curl(cfg.view_of(), HARD_LIMIT)?
+    let resp = run_curl(cfg.view_of(), HARD_LIMIT,c.limit_kib,0,HARD_LIMIT)?
     if resp.status < 200 || resp.status >= 300 {
         fail fail_code("server_${resp.status}")
     }
     parse_blocks_json(resp.body.view_of())?
 }
 
-priv fn http_get(c: ftypes.Config, block: ftypes.Block) -> std.bytes.Bytes needs { std.sys.Process } fails { ftypes.Failure } {
+priv fn http_get(c: ftypes.Config, block: ftypes.Block) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Process } fails { ftypes.Failure } {
     if c.url.is_empty() {
         fail fail_code("server_config_required")
     }
@@ -192,14 +208,14 @@ priv fn http_get(c: ftypes.Config, block: ftypes.Block) -> std.bytes.Bytes needs
     push_curl_kv(mut cfg, "request", "GET")
     push_curl_kv(mut cfg, "url", url)
     push_curl_kv(mut cfg, "header", "Authorization: Bearer ${c.token}")
-    let resp = run_curl(cfg.view_of(), HARD_LIMIT)?
+    let resp = run_curl(cfg.view_of(), HARD_LIMIT,c.limit_kib,0,block.size)?
     if resp.status < 200 || resp.status >= 300 {
         fail fail_code("server_${resp.status}")
     }
     resp.body
 }
 
-priv fn http_put(c: ftypes.Config, kind: str, id: str, data: [u8]) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
+priv fn http_put(c: ftypes.Config, kind: str, id: str, data: [u8]) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
     if c.url.is_empty() {
         fail fail_code("server_config_required")
     }
@@ -227,7 +243,7 @@ priv fn http_put(c: ftypes.Config, kind: str, id: str, data: [u8]) needs { std.s
         push_curl_kv(mut cfg, "header", "Content-Type: application/octet-stream")
         push_curl_kv(mut cfg, "header", "Content-Length: 0")
         push_curl_kv(mut cfg, "header", "Expect:")
-        let resp = run_curl(cfg.view_of(), HARD_LIMIT)?
+        let resp = run_curl(cfg.view_of(), HARD_LIMIT,c.limit_kib)?
         if resp.status < 200 || resp.status >= 300 {
             fail fail_code("server_${resp.status}")
         }
@@ -256,7 +272,7 @@ priv fn http_put(c: ftypes.Config, kind: str, id: str, data: [u8]) needs { std.s
     push_curl_kv(mut cfg, "header", "Content-Type: application/octet-stream")
     push_curl_kv(mut cfg, "header", "Expect:")
     push_curl_kv(mut cfg, "upload-file", tmp_path)
-    let resp = run_curl(cfg.view_of(), HARD_LIMIT)?
+    let resp = run_curl(cfg.view_of(), HARD_LIMIT,c.limit_kib,data.len)?
     if resp.status < 200 || resp.status >= 300 {
         fail fail_code("server_${resp.status}")
     }
@@ -273,7 +289,7 @@ priv fn build_provision_body(scope: str, token: str, mode: str) -> str {
     w.finish()
 }
 
-priv fn http_provision(c: ftypes.Config, admin_file: str, admin_url: str) needs { std.sys.Fs, std.sys.Process } fails { ftypes.Failure } {
+priv fn http_provision(c: ftypes.Config, admin_file: str, admin_url: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ftypes.Failure } {
     if c.url.is_empty() || c.mode == "peer" {
         fail fail_code("server_config_required")
     }

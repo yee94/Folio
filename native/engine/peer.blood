@@ -1,29 +1,62 @@
 namespace fengine
 
+priv struct SocketWait {
+    poll: std.sys.Poller
+    events: Vec<std.sys.PollEvent>
+    registered: bool = false
+}
+
+priv fn wait_ready(fd: std.os.Fd, mut io: SocketWait, writing: bool) needs { std.sys.Poll } fails { ftypes.Failure } {
+    let interest = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let token = std.sys.Token { raw: 1 }
+    if io.registered {
+        std.sys.Poll.modify_fd(mut io.poll,fd.borrow(),token,interest) ?? fail bad("peer_poll_failed")
+    } else {
+        std.sys.Poll.register_fd(mut io.poll,fd.borrow(),token,interest) ?? fail bad("peer_poll_failed")
+        io.registered = true
+    }
+    let n = std.sys.Poll.wait(mut io.poll,mut io.events,.Some(60000000000)) ?? fail bad("peer_poll_failed")
+    if n == 0 && !io.poll.was_interrupted() { fail bad("peer_timeout") }
+}
+
+priv fn close_wait(mut io: SocketWait) needs { std.sys.Poll } { std.sys.Poll.close(mut io.poll) ?? return }
+
 // Frames carry opaque journal blocks or signed, encrypted control packets.
 // Each direction and round is bound to fresh challenges from both endpoints.
-priv fn send_bytes(fd: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Net } fails { ftypes.Failure } {
-    let start = std.sys.Clock.now()
+priv fn send_bytes(fd: std.os.Fd, mut io: SocketWait, bytes: std.bytes.Bytes, rate: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ftypes.Failure } {
+    // Pace against an absolute deadline. Allow at most one quantum of timer
+    // drift and discard accumulated credit after network stalls.
+    let step = if rate < 8192 { rate * 32 } else { 262144 }
+    let deadline = std.sys.Clock.now()
     let pos: u64 = 0
     while pos < bytes.len() {
-        if std.sys.Clock.now() - start > 60000000000 { fail bad("peer_timeout") }
-        let n = std.sys.Net.send_from(fd,bytes,pos) catch {
+        let end = if bytes.len()-pos < step { bytes.len() } else { pos+step }
+        let n: u64 = try {
+            if rate == 0 { std.sys.Net.send_from(fd,bytes,pos)? }
+            else { std.sys.Net.send_vectored2(fd,bytes.view_range(pos,end),bytes.view_range(end,end))? }
+        } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => 0u64
             _ => fail bad("peer_write_failed")
         }
-        if n == 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+        if n == 0 { wait_ready(fd,mut io,true)?; continue }
         pos += n
+        if rate > 0 {
+            deadline += ftypes.transfer_ns(n,rate)
+            let now = std.sys.Clock.now()
+            if now < deadline { std.sys.Clock.sleep(std.time.nanos(deadline-now)) }
+            else { deadline = now }
+        }
     }
 }
 
-priv fn receive_bytes(fd: std.os.Fd, size: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net } fails { ftypes.Failure } {
+priv fn receive_bytes(fd: std.os.Fd, mut io: SocketWait, size: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ftypes.Failure } {
     if size == 0 || size > MAX_WIRE { fail bad("peer_frame_size") }
     let start = std.sys.Clock.now()
     let out = std.bytes.Bytes.new()
     while out.len() < size {
-        if std.sys.Clock.now() - start > 60000000000 { fail bad("peer_timeout") }
+        if std.sys.Clock.now() - start > 60000000000 + ftypes.transfer_ns(out.len(),64) { fail bad("peer_timeout") }
         let n = std.sys.Net.recv_upto(fd,mut out,size-out.len()) catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(2)); continue }
+            std.sys.IoError { kind: .WouldBlock, .. } => { wait_ready(fd,mut io,false)?; continue }
             _ => fail bad("peer_read_failed")
         }
         if n == 0 { fail bad("peer_closed") }
@@ -31,35 +64,35 @@ priv fn receive_bytes(fd: std.os.Fd, size: u64) -> std.bytes.Bytes needs { std.s
     out
 }
 
-priv fn send_frame(fd: std.os.Fd, body: std.bytes.Bytes) needs { std.sys.Clock,std.sys.Net } fails { ftypes.Failure } {
+priv fn send_frame(fd: std.os.Fd, mut io: SocketWait, body: std.bytes.Bytes, rate: u64) needs { std.sys.Clock,std.sys.Net, std.sys.Poll } fails { ftypes.Failure } {
     if body.len() > MAX_WIRE { fail bad("peer_frame_size") }
     let head = std.bytes.Bytes.new()
     head.push_u32_be(body.len().to_u32())
-    send_bytes(fd,head)?
-    send_bytes(fd,body)?
+    send_bytes(fd,mut io,head,0)?
+    send_bytes(fd,mut io,body,rate)?
 }
 
-priv fn read_frame(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Clock,std.sys.Net } fails { ftypes.Failure } {
-    let head = receive_bytes(fd,4)?
-    receive_bytes(fd,std.bytes.load_u32_be(head,0).to_u64())?
+priv fn read_frame(fd: std.os.Fd, mut io: SocketWait) -> std.bytes.Bytes needs { std.sys.Clock,std.sys.Net, std.sys.Poll } fails { ftypes.Failure } {
+    let head = receive_bytes(fd,mut io,4)?
+    receive_bytes(fd,mut io,std.bytes.load_u32_be(head,0).to_u64())?
 }
 
-priv fn announce(fd: std.os.Fd,c: ftypes.Config,challenge: str,ids: Vec<str>) needs { std.sys.Clock,std.sys.Net,std.sys.Random } fails { ftypes.Failure } {
-    let packet = "{\"kind\":\"peer\",\"challenge\":\"$challenge\",\"ids\":${std.json.encode(ids)}}"
-    send_frame(fd,fwire.pack(c,"peer",packet)?)?
+priv fn announce(fd: std.os.Fd, mut io: SocketWait,c: ftypes.Config,challenge: str,ids: Vec<str>) needs { std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random } fails { ftypes.Failure } {
+    let packet = "{\"kind\":\"peer\",\"challenge\":\"$challenge\",\"limitKiB\":${c.limit_kib},\"ids\":${std.json.encode(ids)}}"
+    send_frame(fd,mut io,fwire.pack(c,"peer",packet)?,c.limit_kib)?
 }
 
-priv fn announced(fd: std.os.Fd,c: ftypes.Config,challenge: str) -> Vec<str> needs { std.sys.Clock,std.sys.Net } fails { ftypes.Failure } {
-    let data = read_frame(fd)?
+priv fn control(fd: std.os.Fd, mut io: SocketWait,c: ftypes.Config,challenge: str) -> (Vec<str>,u64) needs { std.sys.Clock,std.sys.Net, std.sys.Poll } fails { ftypes.Failure } {
+    let data = read_frame(fd,mut io)?
     let doc = parse(fwire.unpack(c,data)?)?
     if text(doc.root(),"kind")? != "peer" || text(doc.root(),"challenge")? != challenge { fail bad("peer_authentication_failed") }
     let ids = std.json.decode<Vec<str>>(raw(field(doc.root(),"ids")?)?) ?? fail bad("invalid_inventory")
     for i in 0..ids.len() { check_hex(ids[i])? }
-    ids
+    (move ids,rate_field(doc.root())?)
 }
 
-priv fn send_delta(fd: std.os.Fd,mut p: Progress,r: Replica,c: ftypes.Config,challenge: str) -> u64 needs { Observer,std.sys.Clock,std.sys.Net,std.sys.Fs,std.sys.Random } fails { ftypes.Failure } {
-    let remote = announced(fd,c,"want:$challenge")?
+priv fn send_delta(fd: std.os.Fd, mut io: SocketWait,mut p: Progress,r: Replica,c: ftypes.Config,challenge: str) -> u64 needs { Observer,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Fs,std.sys.Random } fails { ftypes.Failure } {
+    let (remote,_) = control(fd,mut io,c,"want:$challenge")?
     let known = std.SecureMap.with_key<str,bool>(r.sip)
     for i in 0..remote.len() { known.insert(remote[i].clone(),true) }
     let ids: Vec<str> = []
@@ -71,55 +104,56 @@ priv fn send_delta(fd: std.os.Fd,mut p: Progress,r: Replica,c: ftypes.Config,cha
         ids.push(id.clone())
     }
     stage(mut p,"send",ids.len())
-    announce(fd,c,"offer:$challenge",ids)?
+    announce(fd,mut io,c,"offer:$challenge",ids)?
     for i in 0..ids.len() {
         let id = ids[i]
         let data = std.sys.Fs.read_regular_bounded_nofollow("${r.dir}/$id.journal",MAX_WIRE) ?? fail bad("missing_local_block")
         if fwire.digest(data) != id { fail bad("corrupt_local_block") }
         emit(mut p,"running",Detail { block: id.clone(), action:"upload" })
-        send_frame(fd,data)?
+        send_frame(fd,mut io,data,c.limit_kib)?
         p.bytes_out += data.len()
         p.done += 1
     }
-    let _ = announced(fd,c,"ack:$challenge")?
+    let _ = control(fd,mut io,c,"ack:$challenge")?
     p.completed += 1
     ids.len()
 }
 
-priv fn receive_delta(fd: std.os.Fd,mut p: Progress,mut r: Replica,c: ftypes.Config,challenge: str) -> u64 needs { Observer,Adapter,std.sys.Clock,std.sys.Net,std.sys.Fs,std.sys.Random } fails { ftypes.Failure } {
-    announce(fd,c,"want:$challenge",r.book.seen)?
-    let ids = announced(fd,c,"offer:$challenge")?
+priv fn receive_delta(fd: std.os.Fd, mut io: SocketWait,mut p: Progress,mut r: Replica,c: ftypes.Config,challenge: str) -> u64 needs { Observer,Adapter,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Fs,std.sys.Random } fails { ftypes.Failure } {
+    announce(fd,mut io,c,"want:$challenge",r.book.seen)?
+    let (ids,_) = control(fd,mut io,c,"offer:$challenge")?
     stage(mut p,"receive",ids.len())
     for i in 0..ids.len() {
         let id = ids[i]
         emit(mut p,"running",Detail { block:id.clone(), action:"download" })
-        let data = read_frame(fd)?
+        let data = read_frame(fd,mut io)?
         if fwire.digest(data) != id || r.book.seen.contains(id) { fail bad("invalid_peer_block") }
         if !ingest(mut p,mut r,c,id,data)? { fail bad("missing_dependency") }
         p.done += 1
         emit(mut p,"running",Detail { block:id.clone(), action:"accepted" })
     }
-    announce(fd,c,"ack:$challenge",[])?
+    announce(fd,mut io,c,"ack:$challenge",[])?
     p.completed += 1
     ids.len()
 }
 
-priv fn session(fd: std.os.Fd,mut p: Progress,c: ftypes.Config,file: str,inbound: bool) -> str needs { Observer,Adapter,std.sys.Clock,std.sys.Net,std.sys.Fs,std.sys.Random } fails { ftypes.Failure } {
+priv fn session(fd: std.os.Fd,mut p: Progress,c: ftypes.Config,file: str,inbound: bool) -> str needs { Observer,Adapter,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Fs,std.sys.Random } fails { ftypes.Failure } {
     std.sys.Net.set_nonblocking(fd,true) ?? fail bad("peer_setup_failed")
+    let io = SocketWait { poll:std.sys.Poll.open() ?? fail bad("peer_poll_failed"), events:Vec.with_capacity(std.sys.POLL_BATCH) }
+    defer close_wait(mut io)
     let nonce = fwire.fresh()?
     let hello = std.bytes.Bytes.new()
     hello.push_str(nonce)
-    send_bytes(fd,hello)?
-    let theirs = receive_bytes(fd,64)?.to_str() ?? fail bad("invalid_challenge")
+    send_bytes(fd,mut io,hello,0)?
+    let theirs = receive_bytes(fd,mut io,64)?.to_str() ?? fail bad("invalid_challenge")
     check_hex(theirs)?
     let challenge = if inbound { "$theirs:$nonce" } else { "$nonce:$theirs" }
-    if inbound {
-        let _ = announced(fd,c,"client:$challenge")?
-        announce(fd,c,"listener:$challenge",[])?
-    } else {
-        announce(fd,c,"client:$challenge",[])?
-        let _ = announced(fd,c,"listener:$challenge")?
-    }
+    if !inbound { announce(fd,mut io,c,"client:$challenge",[])? }
+    let (_,remote) = control(fd,mut io,c,if inbound { "client:$challenge" } else { "listener:$challenge" })?
+    let link = c.clone()
+    if remote > 0 && (c.limit_kib == 0 || remote < c.limit_kib) { link.limit_kib = remote }
+    p.limit_kib = link.limit_kib
+    if inbound { announce(fd,mut io,link,"listener:$challenge",[])? }
     let .Some(lock) = std.sys.Fs.try_lock_path("$file.lock") ?? fail bad("lock_failed") else { fail bad("busy") }
     defer std.sys.Fs.Lock.release(move lock)
     let r = load(c,file,p.adapter)?
@@ -131,11 +165,11 @@ priv fn session(fd: std.os.Fd,mut p: Progress,c: ftypes.Config,file: str,inbound
     let sent: u64 = 0
     let received: u64 = 0
     if inbound {
-        received = receive_delta(fd,mut p,mut r,c,"push:$challenge")?
-        sent = send_delta(fd,mut p,r,c,"pull:$challenge")?
+        received = receive_delta(fd,mut io,mut p,mut r,link,"push:$challenge")?
+        sent = send_delta(fd,mut io,mut p,r,link,"pull:$challenge")?
     } else {
-        sent = send_delta(fd,mut p,r,c,"push:$challenge")?
-        received = receive_delta(fd,mut p,mut r,c,"pull:$challenge")?
+        sent = send_delta(fd,mut io,mut p,r,link,"push:$challenge")?
+        received = receive_delta(fd,mut io,mut p,mut r,link,"pull:$challenge")?
     }
     stage(mut p,"finalize",0)
     status(r,c,captured,sent,received,0,"")?
@@ -155,7 +189,7 @@ priv fn address(endpoint: str,bind: bool) -> std.sys.SocketAddr needs { std.sys.
     addrs[0]
 }
 
-priv fn direct(mut p: Progress,c: ftypes.Config,file: str,endpoint: str,listen: bool,once: bool) -> (str,u8) needs { Observer,Adapter,std.sys.Clock,std.sys.Net,std.sys.Dns,std.sys.Stdio,std.sys.Fs,std.sys.Random } fails { ftypes.Failure } {
+priv fn direct(mut p: Progress,c: ftypes.Config,file: str,endpoint: str,listen: bool,once: bool) -> (str,u8) needs { Observer,Adapter,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Dns,std.sys.Stdio,std.sys.Fs,std.sys.Random } fails { ftypes.Failure } {
     if c.mode != "peer" || c.owner.is_empty() { fail bad("peer_space_required") }
     p.mode = "peer"
     p.transport = "peer"
@@ -172,9 +206,11 @@ priv fn direct(mut p: Progress,c: ftypes.Config,file: str,endpoint: str,listen: 
     loop {
         let socket = std.sys.Net.accept(listener) ?? fail bad("accept_failed")
         defer std.sys.Net.close_quiet(move socket)
-        if once { return (session(socket,mut p,c,file,true)?,0) }
         let round = Progress { adapter:p.adapter.clone(), mode:"peer", transport:"peer" }
-        let output = session(socket,mut round,c,file,true) ?? "{\"error\":\"peer_session_failed\"}"
+        let current = config(file,p.adapter)?
+        if current.scope != c.scope || current.path != c.path { fail bad("space_binding_mismatch") }
+        if once { return (session(socket,mut p,current,file,true)?,0) }
+        let output = session(socket,mut round,current,file,true) ?? "{\"error\":\"peer_session_failed\"}"
         std.sys.Stdio.write_out("$output\n") ?? fail bad("stdout_failed")
     }
     fail bad("listener_closed")

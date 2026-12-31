@@ -18,18 +18,18 @@
 
 ```bash
 # 标准单架构构建
-docker build -f deploy/Dockerfile -t folio-server:0.1.0-rc.7 .
+docker build -f deploy/Dockerfile -t folio-server:0.1.0-rc.8 .
 
 # 本机使用 Colima 时显式指定 --context colima（不修改全局 Docker 配置）
-docker --context colima build -f deploy/Dockerfile -t folio-server:0.1.0-rc.7 .
+docker --context colima build -f deploy/Dockerfile -t folio-server:0.1.0-rc.8 .
 
 # 双架构发布构建（CI / Buildx 环境，默认推送到私有仓库或导出归档）
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   -f deploy/Dockerfile \
-  --build-arg FOLIO_VERSION=0.1.0-rc.7 \
+  --build-arg FOLIO_VERSION=0.1.0-rc.8 \
   --build-arg FOLIO_REVISION="$(git rev-parse --short HEAD)" \
-  -t ghcr.io/yee94/folio-server:0.1.0-rc.7 \
+  -t ghcr.io/yee94/folio-server:0.1.0-rc.8 \
   .
 ```
 
@@ -39,10 +39,10 @@ docker buildx build \
 
 ```bash
 # 在可拉取镜像的机器导出
-docker save ghcr.io/yee94/folio-server:0.1.0-rc.7 | gzip > folio-server-0.1.0-rc.7.tar.gz
+docker save ghcr.io/yee94/folio-server:0.1.0-rc.8 | gzip > folio-server-0.1.0-rc.8.tar.gz
 
 # 在目标主机导入
-gunzip -c folio-server-0.1.0-rc.7.tar.gz | docker load
+gunzip -c folio-server-0.1.0-rc.8.tar.gz | docker load
 ```
 
 ## 3. 启动与日常运行（Docker Compose）
@@ -121,6 +121,8 @@ rm -f deploy/folio-admin.secret
 ```
 
 ## 5. 两种网络接入示例
+
+客户端可按 Space 对 HTTP(S) 上传和下载限速。反向代理需允许限速下的长请求，例如 64 KiB/s 传输 8 MiB 至少需要 128 秒。服务按已收发字节延长整个请求的时间预算，请求头与空闲超时仍然生效。这里没有为服务器所有租户设置共享带宽上限。
 
 公网与私网复用同一服务实例、同一账号与同一密文存储。更换访问地址时客户端应先核对同一服务指纹，私网不可达时不得静默回退公网。
 

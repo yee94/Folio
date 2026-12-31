@@ -60,6 +60,7 @@ priv fn json_config(c: ftypes.Config, adapter: str, invite: bool) -> str fails {
     w.end_object()
     if !invite {
         w.field_str("mode", c.mode)
+        w.field_u64("limitKiB", c.limit_kib)
         w.field_str("url", c.url)
         w.field_str("path", c.path)
         w.field("issued", c.issued)
@@ -99,8 +100,10 @@ priv fn config(path: str, adapter: str) -> ftypes.Config needs { std.sys.Fs } fa
     let mode = text(root, "mode")?
     if mode != "peer" && mode != "hosted" && mode != "journal" { fail bad("unknown_mode") }
     let issued = std.json.decode<Vec<str>>(raw(field(root, "issued")?)?) ?? fail bad("invalid_issued_devices")
+    let limit = rate_field(root)?
     for i in 0..issued.len() { check_hex(issued[i])? }
     let c = ftypes.Config {
+        limit_kib: limit,
         files: adapter == "file", owner: text(root,"owner")?, certificate: text(root,"certificate")?, exchange: text(root,"exchange") ?? "", peer: text(root,"peer") ?? "",
         scope: text(root, "scope")?, path: text(root, "path")?, tables: move tables,
         public_key: move public_key, private_key: move private_key, issued: move issued,
@@ -113,6 +116,17 @@ priv fn config(path: str, adapter: str) -> ftypes.Config needs { std.sys.Fs } fa
         fwire.verify_grant(c,c.public_key,proof)?
     }
     c
+}
+
+priv fn rate_field(root: std.json.DocNode) -> u64 fails { ftypes.Failure } {
+    let .Some(value) = root.get("limitKiB") else { return 0 }
+    let .Some(rate) = value.as_u64() else { fail bad("invalid_limit_kib") }
+    ftypes.checked_rate(rate)?
+}
+
+priv fn parse_rate(value: str) -> u64 fails { ftypes.Failure } {
+    let rate = std.text.parse_u64(value) ?? fail bad("invalid_limit_kib")
+    ftypes.checked_rate(rate)?
 }
 
 priv fn outside(root: str, file: str) needs { std.sys.Fs } fails { ftypes.Failure } {
