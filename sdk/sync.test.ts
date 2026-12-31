@@ -7,7 +7,7 @@ import {
   type SyncProgress,
 } from "./sync";
 import { digest } from "./wire";
-import type { Replica } from "./index";
+import type { Replica } from "./replica";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

@@ -1,17 +1,13 @@
 {
   "name": "@yee94/folio",
-  "version": "0.1.0-rc.6",
+  "version": "0.1.0-rc.7",
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./sdk/index.ts",
-    "./file": "./adapters/file/index.ts",
-    "./space": "./sdk/space.ts",
-    "./markdown": "./adapters/markdown/index.ts",
-    "./sqlite": "./adapters/sqlite/index.ts"
+    ".": "./sdk/index.ts"
   },
   "scripts": {
     "build": "bash core/build.sh",
-    "check": "bun run build && bash scripts/build-server.sh && bun test --timeout 30000 core/ crypto/ sdk/ adapters/ integration/"
+    "check": "bun run build && bash scripts/build-server.sh && bash scripts/build-cli.sh && bun test --timeout 30000 core/ crypto/ sdk/ adapters/ integration/ && bun scripts/test-space-sdk.ts && python3 scripts/package-cli.py"
   }
 }

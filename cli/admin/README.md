@@ -97,7 +97,7 @@ Notable differences vs `bun server/cli.ts`:
 - **Local audit actor**: Operations in `--dir` mode are audited by the loopback `folio-server` as root admin (`root` / `admin:root`) rather than `cli:local`.
 - **Failed `--generate-token-out` cleanup**: If `space create` or `space update` fails after generating a new token file, `folio-admin` removes the newly created token file so a retry does not hit an existing-file conflict.
 - **Boolean flags**: `--help`, `--admin-token-stdin`, and `--purge` never consume a following positional argument, so flags may appear before or after command names.
-- **Runtime dependency**: Requires system `curl` on `PATH` (same as `folio-sqlite` / `folio-markdown` HTTP transport); local `--dir` mode also requires the native `folio-server` binary.
+- **Runtime dependency**: Requires system `curl` on `PATH` (same as `folio-sqlite` / `folio-file` HTTP transport); local `--dir` mode also requires the native `folio-server` binary.
 
 ## Security Guarantees
 

@@ -1,8 +1,8 @@
 import {
-  MarkdownAdapter,
-  type MarkdownAdapterOptions,
+  DirectoryAdapter,
+  type DirectoryAdapterOptions,
   mergeThreeWay,
-} from "../markdown";
+} from "./directory";
 
 // The tags are shared with native/file/content.blood. Preserve BOMs, bytes
 // and line endings across scans, crash recovery, snapshots and writes.
@@ -51,10 +51,10 @@ const codec = {
   },
 };
 
-export class FileAdapter extends MarkdownAdapter {
+export class FileAdapter extends DirectoryAdapter {
   constructor(
     directory: string,
-    options?: Omit<MarkdownAdapterOptions, "extensions">,
+    options?: Omit<DirectoryAdapterOptions, "extensions">,
   ) {
     super(directory, options, codec);
   }

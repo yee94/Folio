@@ -2,18 +2,18 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { Adapter } from "../../sdk/types.ts";
+import type { Adapter } from "../../../sdk/types.ts";
 import {
-  MarkdownAdapter,
-  MarkdownAdapterError,
+  DirectoryAdapter,
+  DirectoryAdapterError,
   buildConflictKey,
   isDatalessPlaceholderStat,
-  validateMarkdownKey,
+  validateFileKey,
 } from "./index.ts";
 
 const tempDirs: string[] = [];
 
-function makeTempDir(prefix = "folio-md-test-"): string {
+function makeTempDir(prefix = "folio-file-test-"): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
@@ -34,15 +34,15 @@ function exists(root: string, relPosix: string): boolean {
   return fs.existsSync(path.join(root, ...relPosix.split("/")));
 }
 
-function expectAdapterError(fn: () => unknown, expectedCode: string): MarkdownAdapterError {
+function expectAdapterError(fn: () => unknown, expectedCode: string): DirectoryAdapterError {
   try {
     fn();
   } catch (err) {
-    expect(err).toBeInstanceOf(MarkdownAdapterError);
-    expect((err as MarkdownAdapterError).code).toBe(expectedCode);
-    return err as MarkdownAdapterError;
+    expect(err).toBeInstanceOf(DirectoryAdapterError);
+    expect((err as DirectoryAdapterError).code).toBe(expectedCode);
+    return err as DirectoryAdapterError;
   }
-  throw new Error(`Expected MarkdownAdapterError(${expectedCode}), but no error was thrown`);
+  throw new Error(`Expected DirectoryAdapterError(${expectedCode}), but no error was thrown`);
 }
 
 afterEach(() => {
@@ -73,14 +73,14 @@ afterEach(() => {
   }
 });
 
-describe("MarkdownAdapter contract compliance", () => {
+describe("DirectoryAdapter contract compliance", () => {
   test("satisfies Adapter interface with relative POSIX keys and UTF-8 content", () => {
     const dir = makeTempDir();
     writeFile(dir, "README.md", "# Hello\n\n世界 🚀\n");
     writeFile(dir, "nested/sub/note.markdown", "nested content\n");
     writeFile(dir, "UPPER.MD", "uppercase extension\n");
 
-    const adapter: Adapter = new MarkdownAdapter(dir);
+    const adapter: Adapter = new DirectoryAdapter(dir);
     const scanned = adapter.scan();
 
     expect(Object.keys(scanned)).toEqual(["README.md", "UPPER.MD", "nested/sub/note.markdown"]);
@@ -120,7 +120,7 @@ describe("MarkdownAdapter contract compliance", () => {
     writeFile(dir, ".git/README.md", "git internal");
     writeFile(dir, ".obsidian/workspace.md", "obsidian config");
 
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir, { extensions: [".md"] });
     expect(adapter.scan()).toEqual({ "doc.md": "hello\n" });
 
     // Deleting a markdown file in notes/ must not touch notes/todo.txt
@@ -144,7 +144,7 @@ describe("MarkdownAdapter contract compliance", () => {
 
   test("coalesces duplicate keys in a single apply batch (last write wins) and suppresses no-op writes", () => {
     const dir = makeTempDir();
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir);
 
     adapter.apply([
       { key: "a.md", value: "first\n" },
@@ -170,7 +170,7 @@ describe("MarkdownAdapter contract compliance", () => {
     writeFile(dir, "empty.md", "");
     writeFile(dir, "large.md", large);
 
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir);
     expect(adapter.scan()).toEqual({
       "empty.md": "",
       "large.md": large,
@@ -188,17 +188,17 @@ describe("MarkdownAdapter contract compliance", () => {
 
   test("supports custom extensions and external stateDir", () => {
     const dir = makeTempDir();
-    const stateDir = makeTempDir("folio-md-state-");
+    const stateDir = makeTempDir("folio-file-state-");
     writeFile(dir, "page.mdx", "# MDX\n");
     writeFile(dir, "skip.md", "ignored\n");
 
-    const adapter = new MarkdownAdapter(dir, {
+    const adapter = new DirectoryAdapter(dir, {
       extensions: [".mdx"],
       stateDir,
     });
 
     expect(adapter.scan()).toEqual({ "page.mdx": "# MDX\n" });
-    expect(fs.existsSync(path.join(dir, ".folio-md"))).toBe(false);
+    expect(fs.existsSync(path.join(dir, ".folio-file"))).toBe(false);
     expect(fs.existsSync(path.join(stateDir, "state.json"))).toBe(true);
   });
 });
@@ -219,22 +219,22 @@ describe("Symlink, path traversal, UTF-8, and scan error protections", () => {
     }
 
     if (createdSymlink) {
-      const adapterLink = new MarkdownAdapter(symlinkRoot);
+      const adapterLink = new DirectoryAdapter(symlinkRoot);
       expectAdapterError(() => adapterLink.scan(), "SYMLINK_FORBIDDEN");
       expectAdapterError(() => adapterLink.apply([{ key: "a.md", value: "x" }]), "SYMLINK_FORBIDDEN");
     }
 
-    const missingAdapter = new MarkdownAdapter(path.join(parent, "does-not-exist"));
+    const missingAdapter = new DirectoryAdapter(path.join(parent, "does-not-exist"));
     expectAdapterError(() => missingAdapter.scan(), "ROOT_UNAVAILABLE");
 
     const filePath = writeFile(parent, "regular.txt", "hi");
-    const fileAdapter = new MarkdownAdapter(filePath);
+    const fileAdapter = new DirectoryAdapter(filePath);
     expectAdapterError(() => fileAdapter.scan(), "ROOT_UNAVAILABLE");
   });
 
   test("rejects traversal, absolute, backslash, drive-letter, control-char, and oversized keys atomically", () => {
     const dir = makeTempDir();
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir);
 
     const invalidKeys: Array<[string, string]> = [
       ["", "INVALID_KEY"],
@@ -251,12 +251,12 @@ describe("Symlink, path traversal, UTF-8, and scan error protections", () => {
       [`${"a".repeat(260)}.md`, "INVALID_KEY"],
       [".env.md", "UNSELECTED_PATH"],
       ["dir/.secret/a.md", "UNSELECTED_PATH"],
-      ["note.txt", "UNSELECTED_PATH"],
+      ["local.db", "UNSELECTED_PATH"],
       [".md", "UNSELECTED_PATH"],
     ];
 
     for (const [badKey, code] of invalidKeys) {
-      expectAdapterError(() => validateMarkdownKey(badKey), code);
+      expectAdapterError(() => validateFileKey(badKey), code);
       // Batch validation must reject BEFORE applying any valid sibling change
       expectAdapterError(
         () =>
@@ -288,7 +288,7 @@ describe("Symlink, path traversal, UTF-8, and scan error protections", () => {
       throw err;
     }
 
-    const adapter = new MarkdownAdapter(root);
+    const adapter = new DirectoryAdapter(root);
     const scanned = adapter.scan();
 
     expect(scanned).toEqual({ "normal.md": "ok\n" });
@@ -314,7 +314,7 @@ describe("Symlink, path traversal, UTF-8, and scan error protections", () => {
 
   test("rejects file-vs-directory path conflicts in batch and on disk", () => {
     const dir = makeTempDir();
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir);
 
     expectAdapterError(
       () =>
@@ -345,7 +345,7 @@ describe("Symlink, path traversal, UTF-8, and scan error protections", () => {
     writeFile(dir, "good.md", "good\n");
     writeFile(dir, "corrupt.md", new Uint8Array([0xff, 0xfe, 0xfd]));
 
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir);
     expectAdapterError(() => adapter.scan(), "INVALID_UTF8");
   });
 
@@ -358,7 +358,7 @@ describe("Symlink, path traversal, UTF-8, and scan error protections", () => {
     writeFile(dir, "restricted/a.md", "hello\n");
     fs.chmodSync(sub, 0o000);
 
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir);
     expectAdapterError(() => adapter.scan(), "SCAN_IO_ERROR");
   });
 });
@@ -367,7 +367,7 @@ describe("External edit protection, T09 conflicts, renames, and deletion safety"
   test("auto-merges non-overlapping external edits on apply without losing local changes", () => {
     const dir = makeTempDir();
     writeFile(dir, "note.md", "# Header\n\nPara 1\n\nPara 2\n\nPara 3\n");
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir);
     adapter.scan();
 
     // External editor modifies Para 1 while remote modifies Para 3
@@ -385,7 +385,7 @@ describe("External edit protection, T09 conflicts, renames, and deletion safety"
   test("creates deterministic conflict copy on overlapping external edit (same-paragraph rewrite)", () => {
     const dir = makeTempDir();
     writeFile(dir, "doc.md", "# Title\n\nOriginal paragraph\n");
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir);
     adapter.scan();
 
     const localEdit = "# Title\n\nLocal rewrite\n";
@@ -406,7 +406,7 @@ describe("External edit protection, T09 conflicts, renames, and deletion safety"
 
   test("same-name concurrent creation preserves both copies deterministically", () => {
     const dir = makeTempDir();
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir);
     adapter.scan(); // baseline: empty
 
     const localContent = "# Local new note\n";
@@ -426,7 +426,7 @@ describe("External edit protection, T09 conflicts, renames, and deletion safety"
     writeFile(dir, "alpha.md", "unique alpha body\n");
     writeFile(dir, "beta.md", "unique beta body\n");
     const hasNonZeroInode = fs.lstatSync(path.join(dir, "alpha.md")).ino > 0;
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir);
     adapter.scan();
 
     const alphaId = adapter.getDocId("alpha.md");
@@ -467,7 +467,7 @@ describe("External edit protection, T09 conflicts, renames, and deletion safety"
     const dir = makeTempDir();
     const base = "# Spec\n\nSection A\n\nSection B\n\nSection C\n";
     writeFile(dir, "draft.md", base);
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir);
     adapter.scan();
     const docId = adapter.getDocId("draft.md");
 
@@ -493,7 +493,7 @@ describe("External edit protection, T09 conflicts, renames, and deletion safety"
     const dir = makeTempDir();
     const base = "line 1\nline 2\nline 3\nline 4\n";
     writeFile(dir, "old.md", base);
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir);
     adapter.scan();
 
     const local = "line 1 (local)\nline 2\nline 3\nline 4\n";
@@ -515,7 +515,7 @@ describe("External edit protection, T09 conflicts, renames, and deletion safety"
   test("case-only rename on case-insensitive FS preserves file with exact target casing", () => {
     const dir = makeTempDir();
     writeFile(dir, "notes/readme.md", "# Title\n\nBody\n");
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir);
     adapter.scan();
     const docId = adapter.getDocId("notes/readme.md");
 
@@ -537,7 +537,7 @@ describe("External edit protection, T09 conflicts, renames, and deletion safety"
   test("delete vs concurrent external edit hides main path and saves full edit to durable recovery", () => {
     const dir = makeTempDir();
     writeFile(dir, "journal/day1.md", "initial draft\n");
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir);
     adapter.scan();
 
     // Local user adds valuable notes offline
@@ -552,7 +552,7 @@ describe("External edit protection, T09 conflicts, renames, and deletion safety"
     expect(fs.existsSync(path.join(dir, "journal"))).toBe(false);
 
     // Local edit is durably recoverable across restart
-    const adapter2 = new MarkdownAdapter(dir);
+    const adapter2 = new DirectoryAdapter(dir);
     const recovered = adapter2.listRecovered();
     expect(recovered).toHaveLength(1);
     expect(recovered[0]!.key).toBe("journal/day1.md");
@@ -573,7 +573,7 @@ describe("External edit protection, T09 conflicts, renames, and deletion safety"
     writeFile(dir, "hook-doc.md", "hook baseline\n");
 
     let hookEvicted = false;
-    const adapter = new MarkdownAdapter(dir, {
+    const adapter = new DirectoryAdapter(dir, {
       isCloudPlaceholder: (key) => hookEvicted && key === "hook-doc.md",
     });
     adapter.scan();
@@ -617,10 +617,10 @@ describe("Crash recovery, write-ahead intent journal, and state resilience", () 
   test("recovers cleanly after crash right after writing intent (before temp write)", () => {
     const dir = makeTempDir();
     writeFile(dir, "a.md", "v1\n");
-    const init = new MarkdownAdapter(dir);
+    const init = new DirectoryAdapter(dir);
     init.scan();
 
-    const crashing = new MarkdownAdapter(dir, {
+    const crashing = new DirectoryAdapter(dir, {
       onCrashHook: (phase) => {
         if (phase === "after-intent") throw new Error("SIMULATED_CRASH_AFTER_INTENT");
       },
@@ -631,7 +631,7 @@ describe("Crash recovery, write-ahead intent journal, and state resilience", () 
     // File not yet updated on disk, intent exists
     expect(readFile(dir, "a.md")).toBe("v1\n");
 
-    const restarted = new MarkdownAdapter(dir);
+    const restarted = new DirectoryAdapter(dir);
     const report = restarted.recover();
     expect(report.recovered).toBe(true);
     expect(report.replayedOps).toBe(1);
@@ -642,9 +642,9 @@ describe("Crash recovery, write-ahead intent journal, and state resilience", () 
   test("recovers cleanly after crash right after temp write (before atomic rename) and cleans temp file", () => {
     const dir = makeTempDir();
     writeFile(dir, "doc.md", "old\n");
-    new MarkdownAdapter(dir).scan();
+    new DirectoryAdapter(dir).scan();
 
-    const crashing = new MarkdownAdapter(dir, {
+    const crashing = new DirectoryAdapter(dir, {
       onCrashHook: (phase) => {
         if (phase === "after-temp-write") throw new Error("SIMULATED_CRASH_AFTER_TEMP");
       },
@@ -656,7 +656,7 @@ describe("Crash recovery, write-ahead intent journal, and state resilience", () 
     // Temp file exists before recovery
     expect(fs.readdirSync(dir).some((n) => n.startsWith(".folio-tmp-"))).toBe(true);
 
-    const restarted = new MarkdownAdapter(dir);
+    const restarted = new DirectoryAdapter(dir);
     const scanned = restarted.scan();
     expect(scanned).toEqual({ "doc.md": "new\n" });
     expect(restarted.getLastScanReport().recoveredFromIntent).toBe(true);
@@ -667,9 +667,9 @@ describe("Crash recovery, write-ahead intent journal, and state resilience", () 
   test("recovers cleanly after crash right after atomic rename (before state confirmation) without rewriting", () => {
     const dir = makeTempDir();
     writeFile(dir, "doc.md", "v1\n");
-    new MarkdownAdapter(dir).scan();
+    new DirectoryAdapter(dir).scan();
 
-    const crashing = new MarkdownAdapter(dir, {
+    const crashing = new DirectoryAdapter(dir, {
       onCrashHook: (phase) => {
         if (phase === "after-rename") throw new Error("SIMULATED_CRASH_AFTER_RENAME");
       },
@@ -681,7 +681,7 @@ describe("Crash recovery, write-ahead intent journal, and state resilience", () 
     expect(readFile(dir, "doc.md")).toBe("v2\n");
     const statBeforeRecover = fs.lstatSync(path.join(dir, "doc.md"));
 
-    const restarted = new MarkdownAdapter(dir);
+    const restarted = new DirectoryAdapter(dir);
     const report = restarted.recover();
     expect(report.recovered).toBe(true);
     expect(report.confirmedAlreadyApplied).toBe(1);
@@ -697,9 +697,9 @@ describe("Crash recovery, write-ahead intent journal, and state resilience", () 
     // 1. Mergeable post-crash edit
     const dir1 = makeTempDir();
     writeFile(dir1, "doc.md", "line1\nline2\nline3\n");
-    new MarkdownAdapter(dir1).scan();
+    new DirectoryAdapter(dir1).scan();
 
-    const crash1 = new MarkdownAdapter(dir1, {
+    const crash1 = new DirectoryAdapter(dir1, {
       onCrashHook: (phase) => {
         if (phase === "after-intent") throw new Error("CRASH");
       },
@@ -709,16 +709,16 @@ describe("Crash recovery, write-ahead intent journal, and state resilience", () 
     // External editor edits line1 while crashed
     writeFile(dir1, "doc.md", "line1 (local)\nline2\nline3\n");
 
-    const rec1 = new MarkdownAdapter(dir1);
+    const rec1 = new DirectoryAdapter(dir1);
     rec1.recover();
     expect(readFile(dir1, "doc.md")).toBe("line1 (local)\nline2\nline3 (remote)\n");
 
     // 2. Conflicting post-crash edit
     const dir2 = makeTempDir();
     writeFile(dir2, "doc.md", "same\n");
-    new MarkdownAdapter(dir2).scan();
+    new DirectoryAdapter(dir2).scan();
 
-    const crash2 = new MarkdownAdapter(dir2, {
+    const crash2 = new DirectoryAdapter(dir2, {
       onCrashHook: (phase) => {
         if (phase === "after-intent") throw new Error("CRASH");
       },
@@ -726,7 +726,7 @@ describe("Crash recovery, write-ahead intent journal, and state resilience", () 
     expect(() => crash2.apply([{ key: "doc.md", value: "remote\n" }])).toThrow("CRASH");
     writeFile(dir2, "doc.md", "local\n");
 
-    const rec2 = new MarkdownAdapter(dir2);
+    const rec2 = new DirectoryAdapter(dir2);
     const report2 = rec2.recover();
     expect(report2.conflictsCreated).toBe(1);
     expect(readFile(dir2, "doc.md")).toBe("remote\n");
@@ -736,7 +736,7 @@ describe("Crash recovery, write-ahead intent journal, and state resilience", () 
   test("recovers from corrupt state.json using backup and quarantines corrupt intent.json", () => {
     const dir = makeTempDir();
     writeFile(dir, "a.md", "v1\n");
-    const adapter = new MarkdownAdapter(dir);
+    const adapter = new DirectoryAdapter(dir);
     adapter.scan();
     const originalDocId = adapter.getDocId("a.md");
 
@@ -744,10 +744,10 @@ describe("Crash recovery, write-ahead intent journal, and state resilience", () 
     adapter.apply([{ key: "a.md", value: "v2\n" }]);
 
     // Corrupt primary state.json and write corrupt intent.json
-    fs.writeFileSync(path.join(dir, ".folio-md", "state.json"), "{corrupt json");
-    fs.writeFileSync(path.join(dir, ".folio-md", "intent.json"), "{bad intent");
+    fs.writeFileSync(path.join(dir, ".folio-file", "state.json"), "{corrupt json");
+    fs.writeFileSync(path.join(dir, ".folio-file", "intent.json"), "{bad intent");
 
-    const restarted = new MarkdownAdapter(dir);
+    const restarted = new DirectoryAdapter(dir);
     const report = restarted.recover();
     expect(report.restoredStateFromBackup).toBe(true);
     expect(report.corruptedIntentQuarantined).toBeDefined();

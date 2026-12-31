@@ -10,7 +10,7 @@ import {
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { digest, limit } from "./wire";
-import type { Replica } from "./index";
+import type { Replica } from "./replica";
 import { Progress, type SyncOptions } from "./progress";
 export type { SyncOptions, SyncProgress } from "./progress";
 

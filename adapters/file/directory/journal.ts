@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { MarkdownAdapterError } from "./errors.ts";
+import { DirectoryAdapterError } from "./errors.ts";
 import { isPathWithinRoot } from "./paths.ts";
 
 export interface TrackedDocument {
@@ -92,7 +92,7 @@ export interface WriteIntent {
   ops: IntentOp[];
 }
 
-export const STATE_DIR_NAME = ".folio-md";
+export const STATE_DIR_NAME = ".folio-file";
 export const STATE_FILE_NAME = "state.json";
 export const STATE_BACKUP_NAME = "state.json.bak";
 export const INTENT_FILE_NAME = "intent.json";
@@ -231,12 +231,12 @@ export function readRegularFileUtf8Strict(
   } catch (err: unknown) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === "ELOOP") {
-      throw new MarkdownAdapterError("SYMLINK_FORBIDDEN", `Refusing to follow symlink file: ${key}`, {
+      throw new DirectoryAdapterError("SYMLINK_FORBIDDEN", `Refusing to follow symlink file: ${key}`, {
         key,
         cause: err,
       });
     }
-    throw new MarkdownAdapterError("SCAN_IO_ERROR", `Failed to open file: ${key}`, {
+    throw new DirectoryAdapterError("SCAN_IO_ERROR", `Failed to open file: ${key}`, {
       key,
       cause: err,
     });
@@ -245,22 +245,22 @@ export function readRegularFileUtf8Strict(
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) {
-      throw new MarkdownAdapterError("PATH_CONFLICT", `Path is not a regular file: ${key}`, { key });
+      throw new DirectoryAdapterError("PATH_CONFLICT", `Path is not a regular file: ${key}`, { key });
     }
     const buf = readAllFromFdSync(fd, stat.size);
     let content: string;
     try {
       content = encode ? encode(buf, key) : utf8Decoder.decode(buf);
     } catch (err) {
-      throw new MarkdownAdapterError("INVALID_UTF8", `File is not valid UTF-8: ${key}`, {
+      throw new DirectoryAdapterError("INVALID_UTF8", `File is not valid UTF-8: ${key}`, {
         key,
         cause: err,
       });
     }
     return { content, stat };
   } catch (err) {
-    if (err instanceof MarkdownAdapterError) throw err;
-    throw new MarkdownAdapterError("SCAN_IO_ERROR", `Failed to read file: ${key}`, {
+    if (err instanceof DirectoryAdapterError) throw err;
+    throw new DirectoryAdapterError("SCAN_IO_ERROR", `Failed to read file: ${key}`, {
       key,
       cause: err,
     });
@@ -332,7 +332,7 @@ export function atomicWriteFileSync(
     try {
       const st = fs.lstatSync(tmpPath);
       if (st.isSymbolicLink()) {
-        throw new MarkdownAdapterError(
+        throw new DirectoryAdapterError(
           "SYMLINK_FORBIDDEN",
           `Temp file path is a symlink: ${tmpPath}`,
         );
@@ -341,7 +341,7 @@ export function atomicWriteFileSync(
         fs.unlinkSync(tmpPath);
       }
     } catch (err: unknown) {
-      if (err instanceof MarkdownAdapterError) throw err;
+      if (err instanceof DirectoryAdapterError) throw err;
       if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
     }
   }
@@ -364,7 +364,7 @@ export function ensureSafeStateDir(stateDir: string, expectedInsideRoot?: string
     st = fs.lstatSync(stateDir);
   } catch (err: unknown) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-      throw new MarkdownAdapterError("APPLY_IO_ERROR", `Unable to inspect state dir: ${stateDir}`, {
+      throw new DirectoryAdapterError("APPLY_IO_ERROR", `Unable to inspect state dir: ${stateDir}`, {
         cause: err,
       });
     }
@@ -376,13 +376,13 @@ export function ensureSafeStateDir(stateDir: string, expectedInsideRoot?: string
   }
 
   if (st.isSymbolicLink()) {
-    throw new MarkdownAdapterError(
+    throw new DirectoryAdapterError(
       "SYMLINK_FORBIDDEN",
       `Adapter state directory must not be a symlink: ${stateDir}`,
     );
   }
   if (!st.isDirectory()) {
-    throw new MarkdownAdapterError(
+    throw new DirectoryAdapterError(
       "PATH_CONFLICT",
       `Adapter state path exists and is not a directory: ${stateDir}`,
     );
@@ -390,7 +390,7 @@ export function ensureSafeStateDir(stateDir: string, expectedInsideRoot?: string
 
   const realStateDir = fs.realpathSync(stateDir);
   if (expectedInsideRoot && !isPathWithinRoot(expectedInsideRoot, realStateDir)) {
-    throw new MarkdownAdapterError(
+    throw new DirectoryAdapterError(
       "PATH_TRAVERSAL",
       `Adapter state directory escapes root: ${stateDir}`,
     );
@@ -404,19 +404,19 @@ export function inspectSafeStateDirIfExists(stateDir: string, expectedInsideRoot
     st = fs.lstatSync(stateDir);
   } catch (err: unknown) {
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
-    throw new MarkdownAdapterError("SCAN_IO_ERROR", `Unable to inspect state dir: ${stateDir}`, {
+    throw new DirectoryAdapterError("SCAN_IO_ERROR", `Unable to inspect state dir: ${stateDir}`, {
       cause: err,
     });
   }
 
   if (st.isSymbolicLink()) {
-    throw new MarkdownAdapterError(
+    throw new DirectoryAdapterError(
       "SYMLINK_FORBIDDEN",
       `Adapter state directory must not be a symlink: ${stateDir}`,
     );
   }
   if (!st.isDirectory()) {
-    throw new MarkdownAdapterError(
+    throw new DirectoryAdapterError(
       "PATH_CONFLICT",
       `Adapter state path exists and is not a directory: ${stateDir}`,
     );
@@ -424,7 +424,7 @@ export function inspectSafeStateDirIfExists(stateDir: string, expectedInsideRoot
 
   const realStateDir = fs.realpathSync(stateDir);
   if (expectedInsideRoot && !isPathWithinRoot(expectedInsideRoot, realStateDir)) {
-    throw new MarkdownAdapterError(
+    throw new DirectoryAdapterError(
       "PATH_TRAVERSAL",
       `Adapter state directory escapes root: ${stateDir}`,
     );
@@ -495,7 +495,7 @@ export function loadPersistedState(
       throw err;
     }
     if (st.isSymbolicLink()) {
-      throw new MarkdownAdapterError("SYMLINK_FORBIDDEN", `State file must not be a symlink: ${filePath}`);
+      throw new DirectoryAdapterError("SYMLINK_FORBIDDEN", `State file must not be a symlink: ${filePath}`);
     }
     const { content } = readRegularFileUtf8Strict(filePath, path.basename(filePath));
     return { exists: true, state: parseStateJson(content) };
@@ -511,7 +511,7 @@ export function loadPersistedState(
       primaryCorrupt = true;
     }
   } catch (err) {
-    if (err instanceof MarkdownAdapterError && err.code === "SYMLINK_FORBIDDEN") throw err;
+    if (err instanceof DirectoryAdapterError && err.code === "SYMLINK_FORBIDDEN") throw err;
     primaryCorrupt = true;
   }
 
@@ -521,7 +521,7 @@ export function loadPersistedState(
       return { state: backup.state, restoredFromBackup: true, stateCorrupted: primaryCorrupt };
     }
   } catch (err) {
-    if (err instanceof MarkdownAdapterError && err.code === "SYMLINK_FORBIDDEN") throw err;
+    if (err instanceof DirectoryAdapterError && err.code === "SYMLINK_FORBIDDEN") throw err;
   }
 
   return { state: createEmptyState(), restoredFromBackup: false, stateCorrupted: primaryCorrupt };
@@ -540,7 +540,7 @@ export function savePersistedState(
   try {
     const st = fs.lstatSync(statePath);
     if (st.isSymbolicLink()) {
-      throw new MarkdownAdapterError("SYMLINK_FORBIDDEN", `State file must not be a symlink: ${statePath}`);
+      throw new DirectoryAdapterError("SYMLINK_FORBIDDEN", `State file must not be a symlink: ${statePath}`);
     }
     if (st.isFile()) {
       const prevRaw = fs.readFileSync(statePath, "utf8");
@@ -549,7 +549,7 @@ export function savePersistedState(
       }
     }
   } catch (err: unknown) {
-    if (err instanceof MarkdownAdapterError) throw err;
+    if (err instanceof DirectoryAdapterError) throw err;
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
   }
 
@@ -633,13 +633,13 @@ export function readIntentSync(
     st = fs.lstatSync(intentPath);
   } catch (err: unknown) {
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return { intent: null };
-    throw new MarkdownAdapterError("RECOVERY_ERROR", `Failed to inspect intent journal: ${intentPath}`, {
+    throw new DirectoryAdapterError("RECOVERY_ERROR", `Failed to inspect intent journal: ${intentPath}`, {
       cause: err,
     });
   }
 
   if (st.isSymbolicLink()) {
-    throw new MarkdownAdapterError("SYMLINK_FORBIDDEN", `Intent file must not be a symlink: ${intentPath}`);
+    throw new DirectoryAdapterError("SYMLINK_FORBIDDEN", `Intent file must not be a symlink: ${intentPath}`);
   }
 
   try {
@@ -674,14 +674,14 @@ export function clearIntentSync(stateDir: string, expectedInsideRoot?: string): 
   try {
     const st = fs.lstatSync(intentPath);
     if (st.isSymbolicLink()) {
-      throw new MarkdownAdapterError("SYMLINK_FORBIDDEN", `Intent file must not be a symlink: ${intentPath}`);
+      throw new DirectoryAdapterError("SYMLINK_FORBIDDEN", `Intent file must not be a symlink: ${intentPath}`);
     }
     if (st.isFile()) {
       fs.unlinkSync(intentPath);
       fsyncDirBestEffort(realDir);
     }
   } catch (err: unknown) {
-    if (err instanceof MarkdownAdapterError) throw err;
+    if (err instanceof DirectoryAdapterError) throw err;
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
   }
 }

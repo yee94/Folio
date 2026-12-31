@@ -3,7 +3,7 @@ name: folio
 services:
   folio:
     # Pin an explicit version tag or @sha256 digest in production; never rely on :latest.
-    image: ${FOLIO_IMAGE:-ghcr.io/yee94/folio-server:0.1.0-rc.6}
+    image: ${FOLIO_IMAGE:-ghcr.io/yee94/folio-server:0.1.0-rc.7}
     restart: unless-stopped
     init: true
     # Publish sync port on loopback only by default.

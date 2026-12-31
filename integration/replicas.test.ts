@@ -10,10 +10,10 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
-import { Replica, generateIdentity, generateKey, type Adapter } from "../sdk";
+import { Replica, generateIdentity, generateKey, type Adapter } from "../sdk/replica";
 import { directory, sync, type SyncProgress } from "../sdk/sync";
 import { SQLiteAdapter } from "../adapters/sqlite";
-import { MarkdownAdapter } from "../adapters/markdown";
+import { FileAdapter } from "../adapters/file";
 import { startServer } from "./native-server";
 import { digest } from "../sdk/wire";
 import { remote } from "../sdk/sync";
@@ -93,7 +93,7 @@ function setup() {
   function notes(i: number) {
     const p = join(root, "notes" + i);
     mkdirSync(p, { recursive: true });
-    return new MarkdownAdapter(p);
+    return new FileAdapter(p);
   }
   return { root, create, notes, exchange: directory(join(root, "exchange")) };
 }
@@ -112,7 +112,7 @@ test("progress is ordered, optional, private and isolated from observers", async
   expect(JSON.stringify(events)).not.toContain("private.md");
   expect(events.at(-1)).toMatchObject({
     state: "completed",
-    adapter: "markdown",
+    adapter: "file",
     percent: 100,
     transport: "directory",
   });
@@ -154,12 +154,12 @@ test("Markdown two devices: independent edits merge, overlapping edits require e
   const [conflict] = a.conflicts();
   expect(readFileSync(file(0), "utf8")).toBe(readFileSync(file(1), "utf8"));
   expect(conflict.ops.map((o) => o.value).sort()).toEqual([
-    "left\n",
-    "right\n",
+    "t:left\n",
+    "t:right\n",
   ]);
   expect(conflict.branches).toEqual(b.conflicts()[0].branches);
   expect(() => a.resolve(conflict.key, [], "oops")).toThrow("stale_conflict");
-  a.resolve(conflict.key, conflict.branches, "both\n");
+  a.resolve(conflict.key, conflict.branches, "t:both\n");
   await sync(a, exchange);
   await sync(b, exchange);
   b.close();
@@ -267,7 +267,7 @@ test("Interrupted adapter write resumes from durable intent without reapplying r
   b.close();
   const again = create(1, target);
   expect(again.receive(data)).toBe(false);
-  expect(target.scan()["a.md"]).toBe("survive");
+  expect(target.scan()["a.md"]).toBe("t:survive");
 });
 test("Hosted HTTP: authenticated upload, stop both sender and server, restart, fresh client recovers", async () => {
   const { create, notes, root } = setup(),
@@ -308,7 +308,7 @@ test("Hosted HTTP: authenticated upload, stop both sender and server, restart, f
   ).rejects.toThrow();
   const target = remote(server.url, "qa", token);
   await sync(b, target, { bootstrap: result.snapshot });
-  expect(notes(1).scan()["private.md"]).toBe("only clients should see this!");
+  expect(notes(1).scan()["private.md"]).toBe("t:only clients should see this!");
   for (const block of await target.list())
     expect(Buffer.from(await target.get(block)).includes("only clients")).toBe(
       false,

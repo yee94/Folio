@@ -23,6 +23,13 @@ def check(exe, kind):
             return json.loads(proc.stdout)
 
         (root/'exchange').mkdir()
+        caps = run('capabilities')
+        assert caps['version'] == 3 and 'trust' not in caps['commands']
+        run('trust','a','device.pub',error='invalid_command')
+        config = root/'legacy.json'
+        config.write_text('{"adapter":"sqlite"}')
+        run('status','legacy.json',error='invalid_source' if kind=='file' else 'space_missing')
+        assert not (root/'legacy.json.folio').exists()
         def direct(listener,client):
             with subprocess.Popen([exe,'listen',listener,'127.0.0.1:0','--once'],cwd=root,
                                   env={**os.environ,'PATH':''}, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
@@ -44,7 +51,12 @@ def check(exe, kind):
                 db.executescript('CREATE TABLE records(k TEXT, id INTEGER, data BLOB, PRIMARY KEY(id,k)); CREATE TABLE local(secret TEXT);')
                 db.close()
         opts = ['--tables', 'records'] if kind == 'sqlite' else []
+        if kind=='sqlite':
+            run('init','a','--tables','records','--columns','id,data',error='missing_key_column')
+            run('init','a','--tables','records','--columns','id,k,absent',error='invalid_column_selection')
+        run('init','a','--join','old.secret',error='invalid_init_option')
         run('init','a','--exchange','exchange',*opts)
+        run('resolve','a','decision.json',error='invalid_arguments')
         for device in 'bcde':
             public = run('request',device)
             invitation = device+'.folio-invite'

@@ -5,7 +5,7 @@ description: 用 Folio 配对设备、同步文件目录或 SQLite、查看进�
 
 # Folio 数据同步
 
-新空间用 `folio-file` 或 `folio-sqlite`。下文 `folio` 代指选定程序，`SOURCE` 是目录或数据库路径。先用 `capabilities` 和 `help` 核对版本及命令。旧 `folio-markdown` 和旧 SQLite JSON 配置继续使用原有 `init --join` 和 `trust`，不要在旧目录擅自扩大同步范围或删除元数据。
+新空间用 `folio-file` 或 `folio-sqlite`。下文 `folio` 代指选定程序，`SOURCE` 是目录或数据库路径。先用 `capabilities` 和 `help` 核对版本及命令。遇到不支持的旧空间格式时保留原数据与元数据，报告错误。
 
 1. 只操作用户指定的数据源和目标。首次初始化前备份，核对目录可见文件或指定表与主键。新设备用 `request SOURCE` 生成公钥，所有者核验后执行 `invite SOURCE PUBLIC_KEY OUT.folio-invite`，新设备通过 `join` 加入。邀请和 `.folio` 含密钥，只通过可信加密渠道交付邀请，不打印内容或复制设备身份。
 2. 用 `folio status SOURCE` 核对空间、模式、待应用意图和冲突数。只要求诊断时到此为止。未完成意图需要原适配器和可写存储，保留元数据库。

@@ -1,7 +1,9 @@
 namespace folio_sql
 
 // Discover only ordinary tables. A rowid is not a stable cross-device identity.
-pub fn discover(path: str, selection: str) -> str needs { Sqlite } fails { ftypes.Failure } {
+pub fn discover(path: str, selection: str, columns: str) -> str needs { Sqlite } fails { ftypes.Failure } {
+    let selected = columns.split(",")
+    if !columns.is_empty() && (selection.is_empty() || selection.contains(",")) { fail make_failure("columns_require_one_table") }
     let db = db_open_existing(path)?
     defer db_close_quiet(db)
     let wanted = selection.split(",")
@@ -28,9 +30,11 @@ pub fn discover(path: str, selection: str) -> str needs { Sqlite } fails { ftype
             if step != SQLITE_ROW { fail sqlite_failure(db,"discover_columns",step) }
             let col = stmt_read_text(stmt,0)?
             if Sqlite.column_int64(stmt,1) > 0 { keys.push(col.clone()) }
-            cols.push(move col)
+            if columns.is_empty() || selected.contains(col) { cols.push(move col) }
         }
         if keys.is_empty() { fail make_failure("missing_primary_key: $name") }
+        if !columns.is_empty() && cols.len() != selected.len() { fail make_failure("invalid_column_selection") }
+        for i in 0..keys.len() { if !cols.contains(keys[i]) { fail make_failure("missing_key_column") } }
         w.begin_object()
         w.field_str("name",name)
         w.field("keys",keys)

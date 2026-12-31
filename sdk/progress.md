@@ -3,18 +3,17 @@
 每次 `sync` 产生一条独立事件流。GUI 可以订阅 SDK 回调，也可以启动原生 CLI 子进程。两种入口共用字段和状态。事件只发给本地宿主，服务端不接收文件名、记录键或同步进度。目录空间使用 `adapter=file`。直连时 `transport=peer`，发起端先上传再下载。`prepare` 阶段尚未加载持久化的连接设置，以后续事件为准。
 
 ```ts
-import { sync, type SyncProgress } from './sync'
+import { Folio, type SyncProgress } from '@yee94/folio'
 
+const space = await Folio.file.open('/Users/me/Notes')
 const latest = new Map<string, SyncProgress>()
-await sync(replica, transport, {
-  onProgress(event) { latest.set(event.runId, event) },
-  includeItems: false,
-})
+const unsubscribe = space.observe(event => latest.set(event.runId, event))
+try { await space.sync() } finally { unsubscribe(); space.close() }
 ```
 
 ```bash
-folio-markdown sync notes.json --server --progress
-folio-sqlite sync records.json ./exchange --snapshot --progress-items
+folio-file sync ~/Notes --server --progress
+folio-sqlite sync records.db ./exchange --snapshot --progress-items
 ```
 
 CLI 将事件逐行写入 stderr，stdout 保留原有结果 JSON。宿主应同时读取两个流，避免管道写满。`capabilities` 中的 `progressVersion` 为 1 时支持该选项。Blood 宿主可以为 `fengine.run` 提供自定义 `fengine.Observer`，替换默认的 `fengine.JsonLines`。SDK 回调同步触发，不等待异步结果，回调异常不影响同步。只在回调中更新缓存或入队，不要在回调里重入同一个 Replica。
@@ -24,10 +23,10 @@ CLI 将事件逐行写入 stderr，stdout 保留原有结果 JSON。宿主应同
 | 字段 | 界面用法 |
 | --- | --- |
 | `version`、`runId`、`seq` | 版本 1。按运行 ID 分组，序号从 1 递增。每次重试启动新一轮同步。 |
-| `adapter`、`mode` | 适配器为 `markdown`、`sqlite` 或 `custom`。策略模式为 `hosted`、`journal`、`peer`，准备失败时可能是 `unknown` 或 `local`。 |
+| `adapter`、`mode` | 适配器为 `file` 或 `sqlite`。策略模式为 `hosted`、`journal`、`peer`，准备失败时可能是 `unknown` 或 `local`。 |
 | `transport`、`strategy` | `directory` 表示交换目录，`http` 包含 HTTPS，`custom` 表示自定义传输。`incremental` 增量、`bootstrap` 从快照恢复后追增量、`snapshot` 交换增量后发布快照。SDK 还可组合 `bootstrap+snapshot`。 |
 | `stage`、`action` | 当前阶段与可选动作，见下表。阶段切换时清空旧条目。 |
-| `block`、`item` | 可选的密文块摘要和本轮变更键。只有 `--progress-items` 或 `includeItems: true` 才可见键。Markdown 键是相对路径，SQLite 键包含表名与编码后的主键。主键可能敏感，避免写入公共日志。 |
+| `block`、`item` | 可选的密文块摘要和本轮变更键。只有 `--progress-items` 或 `includeItems: true` 才可见键。文件键是相对路径，SQLite 键包含表名与编码后的主键。主键可能敏感，避免写入公共日志。 |
 | `done`、`total` | 当前阶段完成量和总量，阶段切换后重置。`null` 表示未知或不适用，0 表示没有待处理块。 |
 | `bytesIn`、`bytesOut` | 本轮已验证接收、已成功发送的密文累计字节，包含实际重传，排除复用分块、目录索引和 HTTP 头。 |
 | `percent`、`elapsedMs`、`etaMs` | 总体估算百分比、已用毫秒、预计剩余毫秒。`etaMs` 为 `null` 时显示“估算中”或隐藏，不能显示为零。 |

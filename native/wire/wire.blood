@@ -193,7 +193,7 @@ pub fn verify_grant(c: ftypes.Config, member: str, sig: [u8]) fails { ftypes.Fai
     }
 }
 
-/// Legacy v1 packets retain their original wire format. Member packets carry
+/// Owner packets are verified directly. Member packets carry
 /// the owner's signature inside the encrypted envelope, before the compressed body.
 pub fn pack(c: ftypes.Config, kind: str, packet_json: str) -> std.bytes.Bytes needs { std.sys.Random } fails { ftypes.Failure } {
     validate_scope(c.scope)?
@@ -266,7 +266,7 @@ pub fn pack(c: ftypes.Config, kind: str, packet_json: str) -> std.bytes.Bytes ne
     // Inner envelope: [0x01][writerPub: 32B][sig: 64B][payload: body]
     let inner = std.bytes.Bytes.with_capacity(BATCH_HEADER_LEN + body.len())
     defer inner.zeroize()
-    let member = !c.owner.is_empty() && c.owner != c.public_key
+    let member = c.owner != c.public_key
     inner.push_byte(if member { 2u8 } else { BATCH_ENVELOPE_VERSION })
     inner.push_bytes(derived_pub_bytes)
     inner.push_bytes(sig)
@@ -419,15 +419,7 @@ pub fn unpack(c: ftypes.Config, wire: [u8]) -> str fails { ftypes.Failure } {
     let master_key = parse_hex32(c.key, "invalid_key")?
     defer std.crypto.Wipe.wipe_in_place(mut master_key)
 
-    // Collect trusted writer public keys: [c.public_key (if non-empty), ...c.writers].
-    let trusted: Vec<str> = Vec.with_capacity(1 + c.writers.len())
-    if !c.public_key.is_empty() {
-        trusted.push(normalize_hex32(c.public_key, "invalid_public_key")?)
-    }
-    for i in 0..c.writers.len() {
-        trusted.push(normalize_hex32(c.writers[i], "invalid_public_key")?)
-    }
-
+    let _ = normalize_hex32(c.owner, "invalid_owner")?
     let aead_wire = wire[1..wire.len()]
     if aead_wire.len() < AEAD_OVERHEAD {
         fail bad("invalid_ciphertext")
@@ -473,7 +465,7 @@ pub fn unpack(c: ftypes.Config, wire: [u8]) -> str fails { ftypes.Failure } {
         fail bad("invalid_batch_envelope")
     }
     let inner_view = inner.view_of()
-    let certified = inner_view[0] == 2 && !c.owner.is_empty()
+    let certified = inner_view[0] == 2
     if !certified && inner_view[0] != BATCH_ENVELOPE_VERSION {
         fail bad("unsupported_batch_version")
     }
@@ -489,9 +481,7 @@ pub fn unpack(c: ftypes.Config, wire: [u8]) -> str fails { ftypes.Failure } {
     // Check trusted writer authorization BEFORE signature verification & decompression.
     if certified {
         verify_grant(c,writer_pub_hex,inner_view[BATCH_HEADER_LEN..offset])?
-    } else if !c.owner.is_empty() {
-        if writer_pub_hex != c.owner { fail bad("untrusted_writer") }
-    } else if !trusted.contains(writer_pub_hex) {
+    } else if writer_pub_hex != c.owner {
         fail bad("untrusted_writer")
     }
 
@@ -563,7 +553,7 @@ pub fn unpack(c: ftypes.Config, wire: [u8]) -> str fails { ftypes.Failure } {
         "journal" => validate_journal_packet(p, actor, c.scope)?
         "manifest" => validate_manifest_packet(p)?
         "snapshot" => validate_snapshot_packet(p, c.scope)?
-        "peer" if !c.owner.is_empty() => ()
+        "peer" => ()
         _ => fail bad("invalid_kind")
     }
 

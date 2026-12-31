@@ -9,7 +9,7 @@ priv fn make_config(path: str) -> ftypes.Config {
         token: ""
         public_key: ""
         private_key: ""
-        writers: []
+        issued: []
         mode: "peer"
         url: ""
     }
@@ -99,7 +99,7 @@ priv fn apply_edits_to_lines(base_lines: Vec<str>, edits: Vec<LineEdit>) -> str 
 
 test "scan and apply contract compliance with POSIX keys and UTF-8" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let tmp = std.r#test.TempDir.with_prefix("folio-md-basic")?
+        let tmp = std.r#test.TempDir.with_prefix("folio-file-basic")?
         let root = tmp.path()
         defer { std.r#test.TempDir.close_quiet(move tmp) }
 
@@ -111,16 +111,16 @@ test "scan and apply contract compliance with POSIX keys and UTF-8" {
         let items = scan(cfg)?
         assert items.len() == 3
         assert items[0].key == "README.md"
-        assert items[0].value == "# Hello\n\n世界 🚀\n"
+        assert items[0].value == "t:# Hello\n\n世界 🚀\n"
         assert items[1].key == "UPPER.MD"
-        assert items[1].value == "uppercase extension\n"
+        assert items[1].value == "t:uppercase extension\n"
         assert items[2].key == "nested/sub/note.markdown"
-        assert items[2].value == "nested content\n"
+        assert items[2].value == "t:nested content\n"
 
         apply(
             cfg,
             [
-                ftypes.Change { key: "notes/new.md", value: "created\n", deleted: false }
+                ftypes.Change { key: "notes/new.md", value: "t:created\n", deleted: false }
                 ftypes.Change { key: "UPPER.MD", value: "", deleted: true }
             ],
         )?
@@ -130,14 +130,14 @@ test "scan and apply contract compliance with POSIX keys and UTF-8" {
         assert after[0].key == "README.md"
         assert after[1].key == "nested/sub/note.markdown"
         assert after[2].key == "notes/new.md"
-        assert after[2].value == "created\n"
+        assert after[2].value == "t:created\n"
         assert !file_exists(root, "UPPER.MD")?
     }
 }
 
 test "unselected files and hidden directories are never read modified or erased" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let tmp = std.r#test.TempDir.with_prefix("folio-md-unselected")?
+        let tmp = std.r#test.TempDir.with_prefix("folio-file-unselected")?
         let root = tmp.path()
         defer { std.r#test.TempDir.close_quiet(move tmp) }
 
@@ -151,9 +151,9 @@ test "unselected files and hidden directories are never read modified or erased"
 
         let cfg = make_config(root)
         let items = scan(cfg)?
-        assert items.len() == 1
-        assert items[0].key == "doc.md"
-        assert items[0].value == "hello\n"
+        assert items.len() == 4
+        assert find_item(items,"doc.md") == .Some("t:hello\n")
+        assert find_item(items,"notes/todo.txt") == .Some("t:keep txt")
 
         // Deleting a markdown file in notes/ must keep notes/todo.txt intact
         write_text_file(root, "notes/temp.md", "temp")?
@@ -166,7 +166,7 @@ test "unselected files and hidden directories are never read modified or erased"
         assert read_text_file(root, ".obsidian/workspace.md")? == "obsidian config"
 
         // Deleting the only file in an empty subdir cleans up empty parent dirs
-        apply(cfg, [ftypes.Change { key: "deep/empty/a.md", value: "x\n", deleted: false }])?
+        apply(cfg, [ftypes.Change { key: "deep/empty/a.md", value: "t:x\n", deleted: false }])?
         assert file_exists(root, "deep/empty/a.md")?
         apply(cfg, [ftypes.Change { key: "deep/empty/a.md", value: "", deleted: true }])?
         assert !file_exists(root, "deep/empty/a.md")?
@@ -175,8 +175,8 @@ test "unselected files and hidden directories are never read modified or erased"
         assert std.sys.Fs.exists(root)?
 
         // Applying to unselected paths must fail with UNSELECTED_PATH without mutation
-        assert apply_error_code(cfg, [ftypes.Change { key: "data.json", value: "", deleted: true }]) == .Some("UNSELECTED_PATH")
-        assert apply_error_code(cfg, [ftypes.Change { key: ".hidden.md", value: "overwrite", deleted: false }]) == .Some("UNSELECTED_PATH")
+        assert apply_error_code(cfg, [ftypes.Change { key: "data.sqlite", value: "", deleted: true }]) == .Some("UNSELECTED_PATH")
+        assert apply_error_code(cfg, [ftypes.Change { key: ".hidden.md", value: "t:overwrite", deleted: false }]) == .Some("UNSELECTED_PATH")
         assert apply_error_code(cfg, [ftypes.Change { key: ".git/README.md", value: "", deleted: true }]) == .Some("UNSELECTED_PATH")
         assert read_text_file(root, "data.json")? == "{\"keep\":true}"
     }
@@ -184,7 +184,7 @@ test "unselected files and hidden directories are never read modified or erased"
 
 test "coalesces duplicate keys last-write-wins and suppresses no-op writes" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let tmp = std.r#test.TempDir.with_prefix("folio-md-coalesce")?
+        let tmp = std.r#test.TempDir.with_prefix("folio-file-coalesce")?
         let root = tmp.path()
         defer { std.r#test.TempDir.close_quiet(move tmp) }
 
@@ -193,9 +193,9 @@ test "coalesces duplicate keys last-write-wins and suppresses no-op writes" {
         apply(
             cfg,
             [
-                ftypes.Change { key: "a.md", value: "first\n", deleted: false }
-                ftypes.Change { key: "a.md", value: "second\n", deleted: false }
-                ftypes.Change { key: "b.md", value: "temp\n", deleted: false }
+                ftypes.Change { key: "a.md", value: "t:first\n", deleted: false }
+                ftypes.Change { key: "a.md", value: "t:second\n", deleted: false }
+                ftypes.Change { key: "b.md", value: "t:temp\n", deleted: false }
                 ftypes.Change { key: "b.md", value: "", deleted: true }
             ],
         )?
@@ -203,13 +203,13 @@ test "coalesces duplicate keys last-write-wins and suppresses no-op writes" {
         let items = scan(cfg)?
         assert items.len() == 1
         assert items[0].key == "a.md"
-        assert items[0].value == "second\n"
+        assert items[0].value == "t:second\n"
         assert !file_exists(root, "b.md")?
 
         // Re-applying identical content suppresses rewrite (inode and modified stay identical)
         let a_path = join_host(root, "a.md")
         let st_before = std.sys.Fs.lstat(a_path)?
-        apply(cfg, [ftypes.Change { key: "a.md", value: "second\n", deleted: false }])?
+        apply(cfg, [ftypes.Change { key: "a.md", value: "t:second\n", deleted: false }])?
         let st_after = std.sys.Fs.lstat(a_path)?
         assert st_after.inode == st_before.inode
         assert st_after.modified == st_before.modified
@@ -221,7 +221,7 @@ test "coalesces duplicate keys last-write-wins and suppresses no-op writes" {
 
 test "handles empty files and large multi-chunk UTF-8 files" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let tmp = std.r#test.TempDir.with_prefix("folio-md-large")?
+        let tmp = std.r#test.TempDir.with_prefix("folio-file-large")?
         let root = tmp.path()
         defer { std.r#test.TempDir.close_quiet(move tmp) }
 
@@ -237,21 +237,21 @@ test "handles empty files and large multi-chunk UTF-8 files" {
         apply(
             cfg,
             [
-                ftypes.Change { key: "empty.md", value: "", deleted: false }
-                ftypes.Change { key: "large.md", value: large.clone(), deleted: false }
+                ftypes.Change { key: "empty.md", value: "t:", deleted: false }
+                ftypes.Change { key: "large.md", value: "t:$large", deleted: false }
             ],
         )?
 
         let items = scan(cfg)?
         assert items.len() == 2
-        assert find_item(items, "empty.md") == .Some("")
-        assert find_item(items, "large.md") == .Some(large)
+        assert find_item(items, "empty.md") == .Some("t:")
+        assert find_item(items, "large.md") == .Some("t:$large")
     }
 }
 
 test "rejects missing file or symlink root directory" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let tmp = std.r#test.TempDir.with_prefix("folio-md-root")?
+        let tmp = std.r#test.TempDir.with_prefix("folio-file-root")?
         let parent = tmp.path()
         defer { std.r#test.TempDir.close_quiet(move tmp) }
 
@@ -276,7 +276,7 @@ test "rejects missing file or symlink root directory" {
             assert scan_error_code(make_config(link_root)) == .Some("SYMLINK_FORBIDDEN")
             assert apply_error_code(
                 make_config(link_root),
-                [ftypes.Change { key: "a.md", value: "x", deleted: false }],
+                [ftypes.Change { key: "a.md", value: "t:x", deleted: false }],
             ) == .Some("SYMLINK_FORBIDDEN")
         }
     }
@@ -284,7 +284,7 @@ test "rejects missing file or symlink root directory" {
 
 test "rejects traversal absolute backslash drive control oversized and unselected keys atomically" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let tmp = std.r#test.TempDir.with_prefix("folio-md-keys")?
+        let tmp = std.r#test.TempDir.with_prefix("folio-file-keys")?
         let root = tmp.path()
         defer { std.r#test.TempDir.close_quiet(move tmp) }
 
@@ -306,7 +306,7 @@ test "rejects traversal absolute backslash drive control oversized and unselecte
             (move long_seg, "INVALID_KEY")
             (".env.md", "UNSELECTED_PATH")
             ("dir/.secret/a.md", "UNSELECTED_PATH")
-            ("note.txt", "UNSELECTED_PATH")
+            ("data.sqlite", "UNSELECTED_PATH")
             (".md", "UNSELECTED_PATH")
             (".markdown", "UNSELECTED_PATH")
         ]
@@ -318,8 +318,8 @@ test "rejects traversal absolute backslash drive control oversized and unselecte
             let err = apply_error_code(
                 cfg,
                 [
-                    ftypes.Change { key: "valid.md", value: "should not be written", deleted: false }
-                    ftypes.Change { key: bad_key.clone(), value: "bad", deleted: false }
+                    ftypes.Change { key: "valid.md", value: "t:should not be written", deleted: false }
+                    ftypes.Change { key: bad_key.clone(), value: "t:bad", deleted: false }
                 ],
             )
             assert err == .Some(expected_code.clone())
@@ -330,11 +330,11 @@ test "rejects traversal absolute backslash drive control oversized and unselecte
 
 test "scan skips symlinks and apply refuses to overwrite delete or traverse symlinks" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let tmp_root = std.r#test.TempDir.with_prefix("folio-md-sym-root")?
+        let tmp_root = std.r#test.TempDir.with_prefix("folio-file-sym-root")?
         let root = tmp_root.path()
         defer { std.r#test.TempDir.close_quiet(move tmp_root) }
 
-        let tmp_out = std.r#test.TempDir.with_prefix("folio-md-sym-out")?
+        let tmp_out = std.r#test.TempDir.with_prefix("folio-file-sym-out")?
         let outside = tmp_out.path()
         defer { std.r#test.TempDir.close_quiet(move tmp_out) }
 
@@ -357,11 +357,11 @@ test "scan skips symlinks and apply refuses to overwrite delete or traverse syml
             let items = scan(cfg)?
             assert items.len() == 1
             assert items[0].key == "normal.md"
-            assert items[0].value == "ok\n"
+            assert items[0].value == "t:ok\n"
 
             assert apply_error_code(
                 cfg,
-                [ftypes.Change { key: "link-file.md", value: "pwned", deleted: false }],
+                [ftypes.Change { key: "link-file.md", value: "t:pwned", deleted: false }],
             ) == .Some("SYMLINK_FORBIDDEN")
             assert apply_error_code(
                 cfg,
@@ -369,7 +369,7 @@ test "scan skips symlinks and apply refuses to overwrite delete or traverse syml
             ) == .Some("SYMLINK_FORBIDDEN")
             assert apply_error_code(
                 cfg,
-                [ftypes.Change { key: "link-dir/escape.md", value: "pwned", deleted: false }],
+                [ftypes.Change { key: "link-dir/escape.md", value: "t:pwned", deleted: false }],
             ) == .Some("SYMLINK_FORBIDDEN")
 
             assert read_text_file(outside, "secret.md")? == "TOP SECRET"
@@ -380,7 +380,7 @@ test "scan skips symlinks and apply refuses to overwrite delete or traverse syml
 
 test "rejects file-vs-directory path conflicts in batch and on disk" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let tmp = std.r#test.TempDir.with_prefix("folio-md-conflict")?
+        let tmp = std.r#test.TempDir.with_prefix("folio-file-conflict")?
         let root = tmp.path()
         defer { std.r#test.TempDir.close_quiet(move tmp) }
 
@@ -389,8 +389,8 @@ test "rejects file-vs-directory path conflicts in batch and on disk" {
         assert apply_error_code(
             cfg,
             [
-                ftypes.Change { key: "sub.md", value: "file", deleted: false }
-                ftypes.Change { key: "sub.md/child.md", value: "child", deleted: false }
+                ftypes.Change { key: "sub.md", value: "t:file", deleted: false }
+                ftypes.Change { key: "sub.md/child.md", value: "t:child", deleted: false }
             ],
         ) == .Some("PATH_CONFLICT")
         assert !file_exists(root, "sub.md")?
@@ -399,21 +399,21 @@ test "rejects file-vs-directory path conflicts in batch and on disk" {
         std.sys.Fs.create_dir(join_host(root, "folder.md"))?
         assert apply_error_code(
             cfg,
-            [ftypes.Change { key: "folder.md", value: "file", deleted: false }],
+            [ftypes.Change { key: "folder.md", value: "t:file", deleted: false }],
         ) == .Some("PATH_CONFLICT")
 
         // Existing regular file at parent directory path
         write_text_file(root, "parent", "not a dir")?
         assert apply_error_code(
             cfg,
-            [ftypes.Change { key: "parent/child.md", value: "file", deleted: false }],
+            [ftypes.Change { key: "parent/child.md", value: "t:file", deleted: false }],
         ) == .Some("PATH_CONFLICT")
     }
 }
 
-test "scan fails INVALID_UTF8 on corrupt markdown file instead of omitting it" {
+test "invalid UTF-8 is captured losslessly even with a text extension" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let tmp = std.r#test.TempDir.with_prefix("folio-md-utf8")?
+        let tmp = std.r#test.TempDir.with_prefix("folio-file-utf8")?
         let root = tmp.path()
         defer { std.r#test.TempDir.close_quiet(move tmp) }
 
@@ -421,13 +421,13 @@ test "scan fails INVALID_UTF8 on corrupt markdown file instead of omitting it" {
         write_raw_file(root, "corrupt.md", [0xffu8, 0xfeu8, 0xfdu8])?
 
         let cfg = make_config(root)
-        assert scan_error_code(cfg) == .Some("INVALID_UTF8")
+        assert find_item(scan(cfg)?,"corrupt.md") == .Some("b://79")
     }
 }
 
 test "case-only rename and case collision handling on case-insensitive FS" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let tmp = std.r#test.TempDir.with_prefix("folio-md-case")?
+        let tmp = std.r#test.TempDir.with_prefix("folio-file-case")?
         let root = tmp.path()
         defer { std.r#test.TempDir.close_quiet(move tmp) }
 
@@ -440,7 +440,7 @@ test "case-only rename and case collision handling on case-insensitive FS" {
             cfg,
             [
                 ftypes.Change { key: "notes/readme.md", value: "", deleted: true }
-                ftypes.Change { key: "notes/README.md", value: "# Title\n\nUpdated\n", deleted: false }
+                ftypes.Change { key: "notes/README.md", value: "t:# Title\n\nUpdated\n", deleted: false }
             ],
         )?
 
@@ -450,20 +450,20 @@ test "case-only rename and case collision handling on case-insensitive FS" {
         let items = scan(cfg)?
         assert items.len() == 1
         assert items[0].key == "notes/README.md"
-        assert items[0].value == "# Title\n\nUpdated\n"
+        assert items[0].value == "t:# Title\n\nUpdated\n"
 
         // On case-insensitive FS, conflicting case in batch or against disk must fail CASE_COLLISION
         if detect_case_insensitive_fs(root) {
             assert apply_error_code(
                 cfg,
                 [
-                    ftypes.Change { key: "dup.md", value: "a", deleted: false }
-                    ftypes.Change { key: "DUP.md", value: "b", deleted: false }
+                    ftypes.Change { key: "dup.md", value: "t:a", deleted: false }
+                    ftypes.Change { key: "DUP.md", value: "t:b", deleted: false }
                 ],
             ) == .Some("CASE_COLLISION")
             assert apply_error_code(
                 cfg,
-                [ftypes.Change { key: "notes/readme.md", value: "conflict", deleted: false }],
+                [ftypes.Change { key: "notes/readme.md", value: "t:conflict", deleted: false }],
             ) == .Some("CASE_COLLISION")
         }
     }
@@ -476,16 +476,16 @@ test "works cleanly under virtual MemFs layer" {
         apply(
             cfg,
             [
-                ftypes.Change { key: "a.md", value: "alpha\n", deleted: false }
-                ftypes.Change { key: "sub/b.markdown", value: "beta\n", deleted: false }
+                ftypes.Change { key: "a.md", value: "t:alpha\n", deleted: false }
+                ftypes.Change { key: "sub/b.markdown", value: "t:beta\n", deleted: false }
             ],
         )?
         let items = scan(cfg)?
         assert items.len() == 2
         assert items[0].key == "a.md"
-        assert items[0].value == "alpha\n"
+        assert items[0].value == "t:alpha\n"
         assert items[1].key == "sub/b.markdown"
-        assert items[1].value == "beta\n"
+        assert items[1].value == "t:beta\n"
 
         // Empty batch is a validated no-op
         apply(cfg, [])?
@@ -496,14 +496,14 @@ test "works cleanly under virtual MemFs layer" {
             cfg,
             [
                 ftypes.Change { key: "sub/b.markdown", value: "", deleted: true }
-                ftypes.Change { key: "archive/b.md", value: "beta updated\n", deleted: false }
+                ftypes.Change { key: "archive/b.md", value: "t:beta updated\n", deleted: false }
             ],
         )?
         let moved = scan(cfg)?
         assert moved.len() == 2
         assert moved[0].key == "a.md"
         assert moved[1].key == "archive/b.md"
-        assert moved[1].value == "beta updated\n"
+        assert moved[1].value == "t:beta updated\n"
         let root_entries = std.sys.Fs.list("/vault")?
         for i in 0..root_entries.len() {
             assert !root_entries[i].name.starts_with(".folio-tmp-")

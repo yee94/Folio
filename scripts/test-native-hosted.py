@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import tempfile
 from test_native import exercise
@@ -14,6 +15,12 @@ def docker(*args, stdin=None):
 
 def endpoint(port):
     return 'http://' + docker('port',name,str(port)+'/tcp').splitlines()[0]
+
+
+def local_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0))
+        return sock.getsockname()[1]
 
 
 def wait_ready():
@@ -32,13 +39,13 @@ with tempfile.TemporaryDirectory() as td:
                'umask 077; cat >/keys/admin; chown 1000:1000 /keys/admin',stdin=admin.read_text())
         docker('run','-d','--name',name,'-v',name+':/data','-v',name+'-keys:/keys:ro',
                '-e','FOLIO_ADMIN_TOKEN_FILE=/keys/admin','-e','FOLIO_ADMIN_HOST=0.0.0.0','-e','FOLIO_ADMIN_PORT=8081',
-               '-p','127.0.0.1::8080','-p','127.0.0.1::8081',image)
+               '-p',f'127.0.0.1:{local_port()}:8080','-p','127.0.0.1::8081',image)
         fingerprint=wait_ready()
         def restart():
             docker('restart',name)
             assert wait_ready()==fingerprint
             return endpoint(8080)
-        for kind in ['markdown','sqlite']:
+        for kind in ['file','sqlite']:
             exercise(kind,Path('build/folio-'+kind).resolve(),endpoint(8080),[admin,endpoint(8081)],restart)
         def files(*args):
             return subprocess.check_output([Path('build/folio-file').resolve(),*args],cwd=td,timeout=40).decode().strip()

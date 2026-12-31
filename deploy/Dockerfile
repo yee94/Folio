@@ -26,7 +26,7 @@ RUN sed -i 's/^    members:.*/    members: ["native\/contract", "native\/sqlite"
     && /opt/blood/blood build fadmin.main --release -o /out/folio-admin
 
 FROM debian:trixie-slim
-ARG FOLIO_VERSION=0.1.0-rc.6
+ARG FOLIO_VERSION=0.1.0-rc.7
 ARG FOLIO_REVISION=unknown
 LABEL org.opencontainers.image.source="https://github.com/yee94/Folio" \
       org.opencontainers.image.version="${FOLIO_VERSION}" \

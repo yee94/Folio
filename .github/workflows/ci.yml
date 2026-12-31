@@ -39,7 +39,6 @@ jobs:
       - name: Build and test each Blood CLI independently
         run: |
           bash scripts/build-cli.sh file
-          bash scripts/build-cli.sh markdown
           bash scripts/build-cli.sh sqlite
           python3 scripts/package-cli.py
           bun scripts/test-space-sdk.ts
@@ -101,7 +100,7 @@ jobs:
       - name: Standalone Windows CLIs
         shell: pwsh
         run: |
-          foreach ($kind in 'file','markdown','sqlite') {
+          foreach ($kind in 'file','sqlite') {
             & "$env:RUNNER_TEMP/blood/bin/blood.exe" build "${kind}_cli.main" --release -o "build/folio-$kind.exe"
             if ($LASTEXITCODE) { throw "Build failed for $kind" }
           }
@@ -116,6 +115,8 @@ jobs:
           try {
             bun test --timeout 30000 integration/
             if ($LASTEXITCODE) { throw 'Installed package verification failed' }
+            bun scripts/test-space-sdk.ts
+            if ($LASTEXITCODE) { throw 'Space SDK verification failed' }
           } finally { Pop-Location }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -175,7 +176,7 @@ jobs:
           test -s Folio.aar
           test -s folio-apple-arm64.tar.gz
           if test -d dist; then mv dist/folio-*.tar.gz .; fi
-          for kind in file markdown sqlite host; do
+          for kind in file sqlite host; do
             for target in linux-x86_64 darwin-arm64 windows-x86_64; do
               test -s "folio-$kind-$target.tar.gz"
             done

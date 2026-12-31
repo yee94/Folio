@@ -9,7 +9,6 @@ priv struct Replica {
 }
 
 priv fn load(c: ftypes.Config, file: str, adapter: str) -> Replica needs { std.sys.Random, std.sys.Fs } fails { ftypes.Failure } {
-    if exists("$file.db")? { fail bad("existing_bun_metadata_use_new_device_invitation") }
     let dir = "$file.folio"
     let actor = fwire.digest(c.public_key)
     let sip = std.crypto.SipKey.random() ?? fail bad("random_failed")
@@ -177,20 +176,4 @@ priv fn apply_intent(mut p: Progress, mut r: Replica, c: ftypes.Config, move bef
     r.book.before = move before
     save(mut r)?
     recover(mut p, mut r, c)?
-}
-
-priv fn resolve_choice(mut p: Progress, mut r: Replica, c: ftypes.Config, path: str) needs { Observer, std.sys.Clock, std.sys.Fs, Adapter, std.sys.Random } fails { ftypes.Failure } {
-    let d = parse(read(path)?)?
-    let root = d.root()
-    let key = text(root, "key")?
-    let expected = std.json.decode<Vec<str>>(raw(field(root, "branches")?)?) ?? fail bad("invalid_branches")
-    expected.sort()
-    let .Some(tips) = r.st.heads.get_view_str(key) else { fail bad("stale_conflict") }
-    if !conflict(tips) || expected != branches(tips) { fail bad("stale_conflict") }
-    let deleted = field(root, "value")?.is_null()
-    let value = if deleted { "" } else { text(root, "value")? }
-    let before = view_items(r.st)
-    let changes: Vec<ftypes.Change> = [ftypes.Change { key: move key, value: move value, deleted: deleted }]
-    queue(mut r, c, changes, true)?
-    apply_intent(mut p, mut r, c, move before)?
 }

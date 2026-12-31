@@ -64,7 +64,7 @@ export class Space {
       },
       async create(
         path: string,
-        options: Options & { tables?: string[] } = {},
+        options: Options & { tables?: string[]; columns?: string[] } = {},
       ) {
         const space = open(path, options);
         if (
@@ -74,8 +74,16 @@ export class Space {
             options.tables.some((t) => !t || t.includes(",")))
         )
           throw Error("invalid_table_selection");
+        if (
+          options.columns &&
+          (options.tables?.length !== 1 ||
+            !options.columns.length ||
+            options.columns.some((c) => !c || c.includes(",")))
+        )
+          throw Error("invalid_column_selection");
         await space.call("init", [
           ...(options.tables ? ["--tables", options.tables.join(",")] : []),
+          ...(options.columns ? ["--columns", options.columns.join(",")] : []),
           ...targetArgs(options.target),
         ]);
         return space;

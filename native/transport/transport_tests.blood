@@ -9,7 +9,7 @@ priv fn make_test_config(scope: str, token: str, mode: str, url: str) -> ftypes.
         token: token.clone()
         public_key: ""
         private_key: ""
-        writers: []
+        issued: []
         mode: mode.clone()
         url: url.clone()
     }

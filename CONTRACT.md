@@ -8,9 +8,9 @@ Shared TS types exported from sdk/types.ts. Scope is a nonempty string represent
 
 ## Adapters
 
-The `folio_markdown_cli` and `folio_sqlite_cli` packages use Blood directly. Each supplies one `fengine.Adapter` implementation and shares the native state and wire layers. Their private `.folio` directories are distinct from the Bun SDK metadata databases. Use a new device identity and invitation when changing hosts.
+The `folio_file_cli` and `folio_sqlite_cli` packages operate on a directory or database path. The desktop SDK exports `Folio.file` and `Folio.sqlite` from `@yee94/folio`. Each space has an owner, independent device keys and owner-signed membership grants. Private space state lives in `SOURCE/.folio/` or `SOURCE.folio/`. Treat it as confidential and never reuse one device identity for two writers.
 
-Shared types live in `sdk/types.ts`. Each adapter exports class implementing `Adapter` with `scan(): Record<string,string>` current selected key->value, `apply(changes:Change[]):void` batch set/delete, optional `merge(base:string,left:string,right:string):string|null` conflict-free three-way merge else null. `Change={key:string,value:string|null}`. Never erase unselected data. The host maintains a durable previous scan, log, conflicts and pending writes. Markdown `adapters/markdown/index.ts` exports `MarkdownAdapter` constructor `(directory:string)` keys relative POSIX paths, utf8 contents. SQLite `adapters/sqlite/index.ts` exports `SQLiteAdapter` constructor `(filename:string,tables:Table[])`, `Table={name:string,keys:string[],columns:string[]}` columns include keys. Provide `close()`. Use bun:sqlite. Adapter tests independent.
+The File adapter uses relative POSIX keys and tagged values for text, JSON, UTF-16 and binary content. SQLite uses keys derived from the primary key and a selected set of columns. The internal reference adapters and reducer use `sdk/types.ts`. See [File](cli/file/README.md), [SQLite](cli/sqlite/README.md) and [progress](sdk/progress.md).
 
 ## Server and crypto
 

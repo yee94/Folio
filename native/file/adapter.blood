@@ -2,26 +2,6 @@ namespace folio_file
 
 priv const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024
 
-priv fn ends_with_ascii_ci(bytes: Vec<u8>, suffix: str) -> bool {
-    if bytes.len() <= suffix.len() {
-        return false
-    }
-    let start = bytes.len() - suffix.len()
-    for i in 0..suffix.len() {
-        if std.text.ascii_lower(bytes[start + i]) != suffix.byte(i) {
-            return false
-        }
-    }
-    true
-}
-
-priv fn raw_name_looks_selected_md(raw: Vec<u8>) -> bool {
-    if raw.is_empty() || raw[0] == 46 {
-        return false
-    }
-    ends_with_ascii_ci(raw, ".md") || ends_with_ascii_ci(raw, ".markdown")
-}
-
 priv fn is_symlink_open_err(err: std.sys.IoError, full_path: str) -> bool needs { std.sys.Fs } {
     if err.kind is std.sys.IoKind.Other { code } {
         if code == std.os.ELOOP {
@@ -46,7 +26,6 @@ priv fn is_symlink_open_err(err: std.sys.IoError, full_path: str) -> bool needs 
 priv fn read_content(
     full_path: str,
     io_err_code: str,
-    files: bool,
 ) -> Option<str> needs { std.sys.Fs } fails { ftypes.Failure } {
     let bytes_opt: Option<std.bytes.Bytes> = try {
         .Some(std.sys.Fs.read_regular_bounded_nofollow(full_path, MAX_FILE_BYTES)?)
@@ -61,20 +40,13 @@ priv fn read_content(
     let .Some(bytes) = bytes_opt else {
         return .None
     }
-    if files { return .Some(encode_file(bytes, full_path)) }
-    let text = try {
-        bytes.into_str()?
-    } catch {
-        std.Malformed { .. } => fail ftypes.Failure { code: "INVALID_UTF8" }
-    }
-    .Some(text)
+    .Some(encode_file(bytes, full_path))
 }
 
 priv fn walk_scan(
     canonical_root: str,
     abs_dir: str,
     rel_prefix: str,
-    files: bool,
     mut items: Vec<ftypes.Item>,
 ) needs { std.sys.Fs } fails { ftypes.Failure } {
     let real_dir = try {
@@ -92,20 +64,15 @@ priv fn walk_scan(
         std.sys.IoError { .. } => fail ftypes.Failure { code: "SCAN_IO_ERROR" }
     }
 
-    // Refuse invalid non-UTF8 filenames if they match selected Markdown extensions
-    // so scan never silently omits a Markdown file and causes false deletes.
-    for i in 0..listing.invalid.len() {
-        if files || raw_name_looks_selected_md(listing.invalid[i]) {
-            fail ftypes.Failure { code: "INVALID_UTF8" }
-        }
-    }
+    // Skipping an unrepresentable path could be interpreted as a deletion.
+    if !listing.invalid.is_empty() { fail ftypes.Failure { code: "INVALID_UTF8" } }
 
     let entries = move listing.entries
     entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
 
     for i in 0..entries.len() {
         let name = entries[i].name
-        if is_hidden_segment(name) || files && excluded(name) {
+        if excluded(name) {
             continue
         }
 
@@ -127,7 +94,7 @@ priv fn walk_scan(
         }
 
         if st.kind is std.sys.FileKind.Dir {
-            walk_scan(canonical_root, full_path, rel_key, files, mut items)?
+            walk_scan(canonical_root, full_path, rel_key, mut items)?
             continue
         }
 
@@ -135,12 +102,8 @@ priv fn walk_scan(
             continue
         }
 
-        if !files && !is_selected_file_name(name) {
-            continue
-        }
-
-        let _ = selected_key(rel_key, files)?
-        if read_content(full_path, "SCAN_IO_ERROR", files)? is .Some(content) {
+        let _ = validate_key(rel_key)?
+        if read_content(full_path, "SCAN_IO_ERROR")? is .Some(content) {
             items.push(ftypes.Item {
                 key: move rel_key
                 value: move content
@@ -149,13 +112,11 @@ priv fn walk_scan(
     }
 }
 
-/// Scans selected Markdown files (`.md`, `.markdown`, case-insensitive) under `c.path`.
-/// Returns relative POSIX keys mapped to strict UTF-8 content, sorted deterministically by key.
-/// Never follows symlinks, never exposes hidden/unselected files, and fails on I/O or UTF-8 errors.
+/// Scan regular files in deterministic POSIX key order, keeping text and binary tags.
 pub fn scan(c: ftypes.Config) -> Vec<ftypes.Item> needs { std.sys.Fs } fails { ftypes.Failure } {
     let canonical_root = resolve_canonical_root(c.path)?
     let items: Vec<ftypes.Item> = []
-    walk_scan(canonical_root, canonical_root, "", c.files, mut items)?
+    walk_scan(canonical_root, canonical_root, "", mut items)?
     items.sort_by { a, b => std.text.cmp(a.key, b.key) }
     items
 }
@@ -344,7 +305,7 @@ priv struct CoalescedChange {
     pub deleted: bool
 }
 
-/// Validates and atomically applies a batch of Markdown puts and deletes under `c.path`.
+/// Validates and atomically applies a batch of file puts and deletes under `c.path`.
 /// - Validates all keys, symlinks, and path/case collisions before touching disk.
 /// - Coalesces duplicate keys in the batch (last-write-wins).
 /// - Executes puts before deletes using durable atomic writes (temp + sync + close + rename + dir sync).
@@ -364,8 +325,8 @@ pub fn apply(
     let effective: Map<str, CoalescedChange> = Map.new()
     for i in 0..changes.len() {
         let ch = changes[i]
-        let _ = selected_key(ch.key, c.files)?
-        if c.files && !ch.deleted { let _ = decode_file(ch.value)? }
+        let _ = validate_key(ch.key)?
+        if !ch.deleted { let _ = decode_file(ch.value)? }
         effective.insert(
             ch.key.clone(),
             CoalescedChange {
@@ -404,7 +365,7 @@ pub fn apply(
 
     for i in 0..put_keys.len() {
         let k = put_keys[i]
-        let segs = selected_key(k, c.files)?
+        let segs = validate_key(k)?
         let check = assert_safe_segments(canonical_root, segs)?
         inspected_paths.insert(k.clone(), move check.full_path)
         inspected_exists.insert(k.clone(), check.target_stat.is_some())
@@ -412,7 +373,7 @@ pub fn apply(
     }
     for i in 0..delete_keys.len() {
         let k = delete_keys[i]
-        let segs = selected_key(k, c.files)?
+        let segs = validate_key(k)?
         let check = assert_safe_segments(canonical_root, segs)?
         inspected_paths.insert(k.clone(), move check.full_path)
         inspected_exists.insert(k.clone(), check.target_stat.is_some())
@@ -466,7 +427,7 @@ pub fn apply(
         }
 
         let parent_dir = ensure_safe_parent_dirs(canonical_root, segs)?
-        let payload = if c.files { decode_file(entry.value)? } else { std.bytes.of_str(entry.value) }
+        let payload = decode_file(entry.value)?
 
         if case_rename_from.lookup(pk) is .Some(old_key) {
             let .Some(old_full_path) = inspected_paths.lookup(old_key) else {

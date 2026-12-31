@@ -5,7 +5,7 @@ priv fn make_cfg(
     key: str,
     pub_key: str,
     priv_key: str,
-    writers: Vec<str>,
+    owner: str,
 ) -> ftypes.Config {
     ftypes.Config {
         scope: scope.clone()
@@ -15,7 +15,8 @@ priv fn make_cfg(
         token: ""
         public_key: pub_key.clone()
         private_key: priv_key.clone()
-        writers: writers.clone()
+        owner: owner.clone()
+        issued: []
         mode: "peer"
         url: ""
     }
@@ -80,8 +81,8 @@ test "pack and unpack journal, snapshot, and manifest with privacy and sender bi
         let a_actor = digest(std.bytes.of_str(a_pub).view_of())
         let b_actor = digest(std.bytes.of_str(b_pub).view_of())
 
-        let a_cfg = make_cfg("scope_a", key, a_pub, a_priv, [])
-        let b_cfg = make_cfg("scope_a", key, b_pub, b_priv, [a_pub.clone()])
+        let a_cfg = make_cfg("scope_a", key, a_pub, a_priv, a_pub)
+        let b_cfg = make_cfg("scope_a", key, b_pub, b_priv, a_pub)
 
         let journal_json = "{\"kind\":\"journal\",\"ops\":[{\"scope\":\"scope_a\",\"actor\":\"$a_actor\",\"seq\":1,\"deps\":{},\"key\":\"secrets.md\",\"kind\":\"put\",\"value\":\"hello secret 你好\"}]}"
         let w1 = pack(a_cfg, "journal", journal_json)?
@@ -103,8 +104,8 @@ test "pack and unpack journal, snapshot, and manifest with privacy and sender bi
         let self_j = unpack(a_cfg, w1.view_of())?
         assert(self_j == journal_json)
 
-        // Reader-only config (empty public_key, explicit writers) works.
-        let reader_cfg = make_cfg("scope_a", key, "", "", [a_pub.clone()])
+        // A reader can verify the owner without its own signing identity.
+        let reader_cfg = make_cfg("scope_a", key, "", "", a_pub)
         let reader_j = unpack(reader_cfg, w1.view_of())?
         assert(reader_j == journal_json)
 
@@ -151,11 +152,11 @@ test "unpack rejects untrusted writers, wrong key/scope, tampering, and malforme
         let b_pub = public_key(b_priv)?
         let a_actor = digest(std.bytes.of_str(a_pub).view_of())
 
-        let a_cfg = make_cfg("scope_a", key, a_pub, a_priv, [])
-        let b_cfg = make_cfg("scope_a", key, b_pub, b_priv, [a_pub.clone()])
-        let b_untrusted = make_cfg("scope_a", key, b_pub, b_priv, [])
-        let b_other_scope = make_cfg("scope_b", key, b_pub, b_priv, [a_pub.clone()])
-        let b_other_key = make_cfg("scope_a", other_key, b_pub, b_priv, [a_pub.clone()])
+        let a_cfg = make_cfg("scope_a", key, a_pub, a_priv, a_pub)
+        let b_cfg = make_cfg("scope_a", key, b_pub, b_priv, a_pub)
+        let b_untrusted = make_cfg("scope_a", key, b_pub, b_priv, b_pub)
+        let b_other_scope = make_cfg("scope_b", key, b_pub, b_priv, a_pub)
+        let b_other_key = make_cfg("scope_a", other_key, b_pub, b_priv, a_pub)
 
         let journal_json = "{\"kind\":\"journal\",\"ops\":[{\"scope\":\"scope_a\",\"actor\":\"$a_actor\",\"seq\":1,\"deps\":{},\"key\":\"k\",\"kind\":\"put\",\"value\":\"v\"}]}"
         let wire = pack(a_cfg, "journal", journal_json)?
@@ -219,12 +220,12 @@ test "pack validates config, kind, keys, and packet json" {
         let b_priv = fresh()?
         let b_pub = public_key(b_priv)?
 
-        let good_cfg = make_cfg("scope_a", key, a_pub, a_priv, [])
-        let empty_scope_cfg = make_cfg("", key, a_pub, a_priv, [])
-        let bad_key_cfg = make_cfg("scope_a", "not-hex", a_pub, a_priv, [])
-        let bad_pub_cfg = make_cfg("scope_a", key, "bad", a_priv, [])
-        let bad_priv_cfg = make_cfg("scope_a", key, a_pub, "bad", [])
-        let mismatch_cfg = make_cfg("scope_a", key, b_pub, a_priv, [])
+        let good_cfg = make_cfg("scope_a", key, a_pub, a_priv, a_pub)
+        let empty_scope_cfg = make_cfg("", key, a_pub, a_priv, a_pub)
+        let bad_key_cfg = make_cfg("scope_a", "not-hex", a_pub, a_priv, a_pub)
+        let bad_pub_cfg = make_cfg("scope_a", key, "bad", a_priv, a_pub)
+        let bad_priv_cfg = make_cfg("scope_a", key, a_pub, "bad", a_pub)
+        let mismatch_cfg = make_cfg("scope_a", key, b_pub, a_priv, a_pub)
 
         let p = "{\"kind\":\"journal\",\"ops\":[]}"
         expect_err_code(try pack(empty_scope_cfg, "journal", p), "invalid_scope")

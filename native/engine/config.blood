@@ -46,11 +46,10 @@ priv fn json_config(c: ftypes.Config, adapter: str, invite: bool) -> str fails {
     w.begin_object()
     w.field_str("scope", c.scope)
     w.field_str("adapter", adapter)
-    if !c.owner.is_empty() {
-        w.field_str("owner", c.owner)
-        w.field_str("certificate", c.certificate)
-        if !invite { w.field_str("exchange", c.exchange); w.field_str("peer",c.peer) }
-    }
+    w.field_u64("spaceVersion", 1)
+    w.field_str("owner", c.owner)
+    w.field_str("certificate", c.certificate)
+    if !invite { w.field_str("exchange", c.exchange); w.field_str("peer",c.peer) }
     if adapter == "sqlite" { w.field_raw("tables", c.tables) ?? fail bad("invalid_tables") }
     w.field_str("key", c.key)
     w.field_str("token", c.token)
@@ -63,7 +62,7 @@ priv fn json_config(c: ftypes.Config, adapter: str, invite: bool) -> str fails {
         w.field_str("mode", c.mode)
         w.field_str("url", c.url)
         w.field_str("path", c.path)
-        w.field("writers", c.writers)
+        w.field("issued", c.issued)
     }
     w.end_object()
     w.finish()
@@ -79,6 +78,8 @@ priv fn public_json(c: ftypes.Config) -> str {
 }
 
 priv fn validate_source(root: std.json.DocNode, adapter: str) -> str fails { ftypes.Failure } {
+    let .Some(version) = root.get("spaceVersion") else { fail bad("unsupported_space_format") }
+    if version.as_u64() != .Some(1) { fail bad("unsupported_space_format") }
     if text(root, "adapter")? != adapter { fail bad("wrong_adapter") }
     check_scope(text(root, "scope")?)?
     check_hex(text(root, "key")?)?
@@ -97,16 +98,17 @@ priv fn config(path: str, adapter: str) -> ftypes.Config needs { std.sys.Fs } fa
     if fwire.public_key(private_key)? != public_key { fail bad("invalid_identity") }
     let mode = text(root, "mode")?
     if mode != "peer" && mode != "hosted" && mode != "journal" { fail bad("unknown_mode") }
-    let writers = std.json.decode<Vec<str>>(raw(field(root, "writers")?)?) ?? fail bad("invalid_writers")
-    for i in 0..writers.len() { check_hex(writers[i])? }
+    let issued = std.json.decode<Vec<str>>(raw(field(root, "issued")?)?) ?? fail bad("invalid_issued_devices")
+    for i in 0..issued.len() { check_hex(issued[i])? }
     let c = ftypes.Config {
-        files: adapter == "file", owner: text(root,"owner") ?? "", certificate: text(root,"certificate") ?? "", exchange: text(root,"exchange") ?? "", peer: text(root,"peer") ?? "",
+        files: adapter == "file", owner: text(root,"owner")?, certificate: text(root,"certificate")?, exchange: text(root,"exchange") ?? "", peer: text(root,"peer") ?? "",
         scope: text(root, "scope")?, path: text(root, "path")?, tables: move tables,
-        public_key: move public_key, private_key: move private_key, writers: move writers,
+        public_key: move public_key, private_key: move private_key, issued: move issued,
         key: text(root, "key")?, token: text(root, "token")?, mode: move mode,
         url: text(root, "url") ?? ""
     }
-    if !c.owner.is_empty() && c.owner != c.public_key {
+    check_hex(c.owner)?
+    if c.owner != c.public_key {
         let proof = std.enc.hex_decode_vec(c.certificate) ?? fail bad("invalid_membership")
         fwire.verify_grant(c,c.public_key,proof)?
     }
@@ -118,58 +120,3 @@ priv fn outside(root: str, file: str) needs { std.sys.Fs } fails { ftypes.Failur
     let parent = std.sys.Fs.resolve(if dir.is_empty() { "." } else { dir.clone() }) ?? fail bad("missing_parent")
     if parent == root || parent.starts_with("$root/") || parent.starts_with("$root\\") { fail bad("private_file_inside_source") }
 }
-
-priv fn initialize(args: Vec<str>, adapter: str) -> str needs { std.sys.Fs, Adapter, std.sys.Random } fails { ftypes.Failure } {
-    let n: u64 = if adapter == "sqlite" { 5 } else { 4 }
-    if args.len() < n { fail bad("invalid_init") }
-    let file = args[1]
-    let scope = args[2]
-    check_scope(scope)?
-    if exists(file)? || exists("$file.db")? || exists("$file.folio")? { fail bad("config_exists") }
-    let path = std.sys.Fs.resolve(args[3]) ?? fail bad("target_missing")
-    if adapter == "markdown" { outside(path, file)? }
-    let tables = if adapter == "sqlite" { read(args[4])? } else { "[]" }
-    let private_key = fwire.fresh()?
-    let public_key = fwire.public_key(private_key)?
-    let key = fwire.fresh()?
-    let token = fwire.fresh()?
-    let writers: Vec<str> = []
-    let mode = "peer"
-    let url = ""
-    let i = n
-    while i < args.len() {
-        if i + 1 >= args.len() { fail bad("invalid_init_option") }
-        let value = args[i + 1]
-        match args[i] {
-            "--join" => {
-                if !writers.is_empty() { fail bad("duplicate_invite") }
-                let doc = parse(read(value)?)?
-                let root = doc.root()
-                let other = validate_source(root, adapter)?
-                if text(root, "scope")? != scope { fail bad("wrong_space") }
-                if adapter == "sqlite" {
-                    let src = std.json.decode<Vec<TableSpec>>(other) ?? fail bad("invalid_tables")
-                    let dst = std.json.decode<Vec<TableSpec>>(tables) ?? fail bad("invalid_tables")
-                    if std.json.encode(src) != std.json.encode(dst) { fail bad("table_mapping_mismatch") }
-                }
-                key = text(root, "key")?
-                token = text(root, "token")?
-                writers.push(text(field(root, "identity")?, "publicKey")?)
-            }
-            "--hosted" | "--journal" => {
-                if mode != "peer" || value.is_empty() { fail bad("invalid_endpoint") }
-                mode = if args[i] == "--hosted" { "hosted" } else { "journal" }
-                url = value.clone()
-            }
-            _ => fail bad("invalid_init_option")
-        }
-        i += 2
-    }
-    let c = ftypes.Config { scope: scope.clone(), path: move path, tables: move tables, public_key: move public_key, private_key: move private_key, writers: move writers, key: move key, token: move token, mode: move mode, url: move url }
-    let _ = Adapter.scan(c)?
-    persist(file, json_config(c, adapter, false)?, true)?
-    public_json(c)
-}
-
-@derive(std.Json)
-priv struct TableSpec { name: str, keys: Vec<str>, columns: Vec<str> }

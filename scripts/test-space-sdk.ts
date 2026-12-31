@@ -8,7 +8,8 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
-import { Folio } from "../sdk/space";
+import { Folio } from "../sdk";
+import { Database } from "bun:sqlite";
 
 const temp = mkdtempSync(join(tmpdir(), "folio-space-sdk-"));
 const [a, b, exchange] = ["a", "b", "exchange"].map((name) => join(temp, name));
@@ -37,6 +38,40 @@ try {
   const reopened = await Folio.file.open(b, options);
   assert.equal((await reopened.sync()).received, 0);
   reopened.close();
+
+  const dbPaths = [join(temp, "a.db"), join(temp, "b.db")];
+  for (const file of dbPaths) {
+    const db = new Database(file);
+    db.exec(
+      "CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT, private TEXT)",
+    );
+    if (file === dbPaths[0])
+      db.exec("INSERT INTO notes VALUES ('k','shared','local')");
+    db.close();
+  }
+  const sql = {
+    ...options,
+    executable: resolve(
+      "build/folio-sqlite" + (process.platform === "win32" ? ".exe" : ""),
+    ),
+  };
+  const owner = await Folio.sqlite.create(dbPaths[0], {
+    ...sql,
+    tables: ["notes"],
+    columns: ["id", "title"],
+  });
+  const sqlTicket = join(temp, "sql.folio-invite");
+  await owner.invite(await Folio.sqlite.request(dbPaths[1], sql), sqlTicket);
+  const member = await Folio.sqlite.join(dbPaths[1], sqlTicket, sql);
+  await owner.sync();
+  await member.sync();
+  owner.close();
+  member.close();
+  const result = new Database(dbPaths[1]);
+  assert.deepEqual(result.query("SELECT * FROM notes").values(), [
+    ["k", "shared", null],
+  ]);
+  result.close();
 } finally {
   rmSync(temp, { recursive: true, force: true });
 }

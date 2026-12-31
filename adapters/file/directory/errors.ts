@@ -1,4 +1,4 @@
-export type MarkdownAdapterErrorCode =
+export type DirectoryAdapterErrorCode =
   | "ADAPTER_CLOSED"
   | "INVALID_KEY"
   | "PATH_TRAVERSAL"
@@ -13,17 +13,17 @@ export type MarkdownAdapterErrorCode =
   | "RECOVERY_ERROR"
   | "RECOVERY_NOT_FOUND";
 
-export class MarkdownAdapterError extends Error {
-  readonly code: MarkdownAdapterErrorCode;
+export class DirectoryAdapterError extends Error {
+  readonly code: DirectoryAdapterErrorCode;
   readonly key?: string;
 
   constructor(
-    code: MarkdownAdapterErrorCode,
+    code: DirectoryAdapterErrorCode,
     message: string,
     options?: { key?: string; cause?: unknown },
   ) {
     super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
-    this.name = "MarkdownAdapterError";
+    this.name = "DirectoryAdapterError";
     this.code = code;
     this.key = options?.key;
   }

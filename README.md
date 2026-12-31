@@ -9,7 +9,6 @@ Folio 是一套无界面离线同步库。新空间以目录或 SQLite 数据库
 | 场景 | 独立包 | 使用指南 |
 | --- | --- | --- |
 | 文件目录、笔记、图片和附件 | `folio-file-<平台>-<架构>.tar.gz` | [文件双端同步](cli/file/README.md) |
-| 旧 Markdown 空间 | `folio-markdown-<平台>-<架构>.tar.gz` | [Markdown 双端同步](cli/markdown/README.md) |
 | 已有 SQLite 数据库 | `folio-sqlite-<平台>-<架构>.tar.gz` | [SQLite 双端同步](cli/sqlite/README.md) |
 
 从源码构建使用 [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)。可以按需构建。SQLite 需要系统开发库，Linux 可安装 `libsqlite3-dev`。目录交换无外部命令依赖，`--server` 调用系统 `curl`。
@@ -22,7 +21,7 @@ bash scripts/build-cli.sh sqlite
 ./build/folio-sqlite help
 ```
 
-**请先使用数据副本。** `folio-file` 递归同步可见普通文件，包括代码、配置、图片、PDF 等。旧 `folio-markdown` 继续只处理 Markdown。旧空间保留原 CLI 和元数据，不自动扩大同步范围。所有模式都会传播删除。
+**请先使用数据副本。** `folio-file` 递归同步可见普通文件，包括代码、配置、图片、PDF 等。RC7 采用新的空间格式，旧配置、元数据和邀请不能直接复用。请备份后用干净的数据副本创建空间，重新邀请设备。所有模式都会传播删除。
 
 ## 五台设备如何加入同一个空间
 
@@ -32,7 +31,7 @@ bash scripts/build-cli.sh sqlite
 4. A 运行 `folio-file listen ~/Notes 127.0.0.1:9090`。通过 Tandem 系统解析访问时，B 可运行 `folio-file join ~/Notes b.folio-invite --peer macmini.tandem:9090`。局域网直连时，两端改用 A 的局域网 IP。只在可信网络开放监听。
 5. B 执行 `folio-file sync ~/Notes --progress` 或 `folio-file watch ~/Notes`。C、D、E 分别重复第 2 至 5 步。每台新设备只需要所有者签发一次成员凭证，成员之间可以直接同步。`devices` 在所有者端列出已签发的公钥，不反映在线状态。
 
-SQLite 可用 `folio-sqlite init runmark.db --tables projects,sessions` 自动读取主键，后续以数据库路径替代目录。新 CLI 的元数据放在 `目录/.folio/` 或 `数据库路径.folio/`。目录含私钥和明文恢复状态，请一并私密备份，避免复制同一身份到多台设备。
+SQLite 可用 `folio-sqlite init runmark.db --tables projects,sessions` 自动读取主键。单表只同步指定列时用 `--tables notes --columns id,title`，必须包含所有主键列，后续以数据库路径替代目录。新 CLI 的元数据放在 `目录/.folio/` 或 `数据库路径.folio/`。目录含私钥和明文恢复状态，请一并私密备份，避免复制同一身份到多台设备。
 
 ## 嵌入式 SDK 和可选服务
 
@@ -48,50 +47,24 @@ SQLite 可用 `folio-sqlite init runmark.db --tables projects,sessions` 自动�
 
 ### 桌面 Space API
 
-`@yee94/folio/space` 调用对应的原生程序。通过 `executable` 传入可信二进制的绝对路径，默认在 PATH 查找。`Folio.file` 与 `Folio.sqlite` 共享 `create`、`request`、`join`、`open`，调用示例见 [SDK 测试](scripts/test-space-sdk.ts)。
+`@yee94/folio` 调用对应的原生程序。通过 `executable` 传入可信二进制的绝对路径，默认在 PATH 查找。`Folio.file` 与 `Folio.sqlite` 共享 `create`、`request`、`join`、`open`，调用示例见 [SDK 测试](scripts/test-space-sdk.ts)。
 
 ```ts
-import { Folio } from './sdk/space'
+import { Folio } from '@yee94/folio'
 const space = await Folio.file.open('/Users/me/Notes')
 const unsubscribe = space.observe(event => console.log(event.percent, event.etaMs))
 try { await space.sync() } finally { unsubscribe(); space.close() }
 ```
 
-### 旧版 Replica 与独立适配器
+### 冲突与恢复
 
-下面演示宿主自行托管密钥的旧版协议。`FileAdapter` 可从 `./adapters/file` 引入，用于读取多种文件。需要新成员协议或直连时使用上面的 Space API。
-
-```ts
-import { Replica, generateIdentity, generateKey } from './sdk'
-import { MarkdownAdapter } from './adapters/markdown'
-import { directory, sync } from './sdk/sync'
-
-// 首次创建后由宿主安全保存密钥与写入身份，后续重用。
-const identity = generateIdentity()
-const key = generateKey()
-const notes = new Replica({
-  scope: 'notes', mode: 'peer', file: './private/metadata.db',
-  identity, key, writers: [], adapter: new MarkdownAdapter('./notes'),
-})
-try {
-  await sync(notes, directory('./transfer/notes'))
-} finally {
-  notes.close()
-}
-```
-
-宿主预先创建上述目录。其他写入者必须在 `writers` 中显式登记公钥。自定义适配器实现 [Adapter](sdk/types.ts)，自定义通信实现 [Exchange](sdk/sync.ts)。同步可能执行文件扫描和本地数据库操作，嵌入时应在独立工作线程调用。原生接口见 [folio.h](core/folio.h)。
-
-### 旧版配置的冲突与恢复
-
-- 用 `status CONFIG` 查询连续进度、冲突数和是否有待恢复的写入。`sent` 只表示本轮已交付的块数，`peerApplied: unknown` 表示没有接收端的应用证明。`missing` 非零时先补齐前驱，CLI 返回状态码 2。
-- `conflicts CONFIG` 返回对象键和分支 ID。要查看正文或行值，请在私有终端运行 `conflicts CONFIG --values`。SDK 的 `conflicts()` 也包含分支内容。保存选择为 JSON 文件，字段为 `key`、当前完整 `branches` 列表和 `value`。Markdown 的值是完整正文，SQLite 使用适配器编码后的整条记录，`null` 表示删除。`resolve CONFIG DECISION_JSON` 提交新操作，下轮同步传播裁决。
-- `sync CONFIG DIRECTORY --snapshot` 发布加密快照，返回其哈希。新建空目标用 `sync CONFIG DIRECTORY --bootstrap HASH` 安装指定基线并补尾部。已有数据的目标会拒绝直接恢复。快照和操作都必须来自可信写入者。
-- 配置文件包含私钥、空间密钥和访问令牌。原生 CLI 的 `CONFIG.folio/` 含明文状态、进度及待发记录。二者放在私有目录，随业务数据一起做一致性备份。不要在写入身份不变时删除或回滚元数据。
+- 用 `status SOURCE` 查看待应用写入和冲突数。`missing` 非零时先补齐前驱，CLI 返回状态码 2。`peerApplied: unknown` 表示仍需在对端核实应用结果。
+- 用 `conflicts SOURCE` 查看键和分支 ID。仅在私有终端使用 `--values`。选定后执行 `resolve SOURCE --keep KEY BRANCH`，再次同步传播裁决。
+- 在完整托管或交换目录模式用 `sync SOURCE --snapshot` 发布加密快照。空目标用 `sync SOURCE --bootstrap HASH` 恢复并补齐后续增量。
 
 ## GUI 与宿主集成
 
-在 `sync` 命令末尾加 `--progress`，从 stderr 逐行读取 JSON 事件。需要显示文件相对路径或 SQLite 记录键时改用 `--progress-items`。TypeScript 宿主通过 `sync(replica, transport, { onProgress })` 订阅。[同步进度事件 v1](sdk/progress.md) 列出阶段、总体进度、预计剩余时间、传输方式与终态。
+在 `sync` 命令末尾加 `--progress`，从 stderr 逐行读取 JSON 事件。需要显示文件相对路径或 SQLite 记录键时改用 `--progress-items`。TypeScript 宿主通过 `space.observe(onProgress)` 订阅。[同步进度事件 v1](sdk/progress.md) 列出阶段、总体进度、预计剩余时间、传输方式与终态。
 
 ## 可选的自托管服务
 

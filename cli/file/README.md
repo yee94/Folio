@@ -36,4 +36,4 @@ cmp "$demo/a/picture.bin" "$demo/b/picture.bin"
 
 ## 自托管服务
 
-两端分别在 `init` 和 `join` 时选择 `--hosted URL` 或 `--journal URL`。所有者执行 `folio-file provision ~/Notes ADMIN_TOKEN_FILE http://127.0.0.1:8081`，然后双方执行 `sync ~/Notes`。完整托管或目录交换支持 `sync ~/Notes --snapshot`，空端用 `sync ~/Notes --bootstrap HASH` 恢复。旧的 `folio-markdown` 保留原扫描范围和协议，不能直接复用旧配置加入新空间。
+两端分别在 `init` 和 `join` 时选择 `--hosted URL` 或 `--journal URL`。所有者执行 `folio-file provision ~/Notes ADMIN_TOKEN_FILE http://127.0.0.1:8081`，然后双方执行 `sync ~/Notes`。完整托管或目录交换支持 `sync ~/Notes --snapshot`，空端用 `sync ~/Notes --bootstrap HASH` 恢复。

@@ -9,7 +9,7 @@ priv fn test_config(path: str, tables: str) -> ftypes.Config {
         token: ""
         public_key: ""
         private_key: ""
-        writers: []
+        issued: []
         mode: "peer"
         url: ""
     }

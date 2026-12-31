@@ -6,17 +6,6 @@ pub fn is_hidden_segment(seg: str) -> bool {
     seg.starts_with(".")
 }
 
-pub fn is_selected_file_name(file_name: str) -> bool {
-    let lower = std.text.ascii_lower_str(file_name)
-    if lower.ends_with(".md") && lower.len() > 3 {
-        return true
-    }
-    if lower.ends_with(".markdown") && lower.len() > 9 {
-        return true
-    }
-    false
-}
-
 priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
 }
@@ -25,20 +14,12 @@ priv fn has_drive_prefix(key: str) -> bool {
     key.len() >= 2 && is_ascii_alpha(key.byte(0)) && key.byte(1) == 58
 }
 
-/// Validates a relative POSIX Markdown key and returns its path segments.
-/// Rejects empty strings, control/NUL characters, backslashes, absolute paths,
-/// trailing slashes, Windows drive prefixes, `.` / `..` traversal, empty segments,
-/// hidden dot-prefixed segments, segments over 255 UTF-8 bytes, and unselected extensions.
-pub fn validate_key(key: str) -> Vec<str> fails { ftypes.Failure } {
-    selected_key(key, false)?
-}
-
 priv fn excluded(name: str) -> bool {
     let s = std.text.ascii_lower_str(name)
     is_hidden_segment(s) || s.ends_with(".folio") || s.ends_with(".folio-invite") || s.ends_with(".db") || s.ends_with(".sqlite") || s.ends_with(".sqlite3") || s.ends_with("-wal") || s.ends_with("-shm") || s.ends_with("-journal")
 }
 
-priv fn selected_key(key: str, files: bool) -> Vec<str> fails { ftypes.Failure } {
+pub fn validate_key(key: str) -> Vec<str> fails { ftypes.Failure } {
     if key.is_empty() {
         fail ftypes.Failure { code: "INVALID_KEY" }
     }
@@ -78,7 +59,7 @@ priv fn selected_key(key: str, files: bool) -> Vec<str> fails { ftypes.Failure }
         if seg == "." || seg == ".." {
             fail ftypes.Failure { code: "PATH_TRAVERSAL" }
         }
-        if is_hidden_segment(seg) || files && (excluded(seg) || seg.contains(":") || seg.ends_with(".") || seg.ends_with(" ")) {
+        if excluded(seg) || seg.contains(":") || seg.ends_with(".") || seg.ends_with(" ") {
             fail ftypes.Failure { code: "UNSELECTED_PATH" }
         }
         if seg.len() > MAX_SEGMENT_BYTES {
@@ -86,15 +67,10 @@ priv fn selected_key(key: str, files: bool) -> Vec<str> fails { ftypes.Failure }
         }
     }
 
-    let file_name = segments[segments.len() - 1]
-    if !files && !is_selected_file_name(file_name) {
-        fail ftypes.Failure { code: "UNSELECTED_PATH" }
-    }
-
     segments
 }
 
-/// Resolves and validates the Markdown root directory.
+/// Resolves and validates the file root directory.
 /// Refuses missing paths, non-directories, and symlinks at the root itself.
 pub fn resolve_canonical_root(directory: str) -> str needs { std.sys.Fs } fails { ftypes.Failure } {
     if directory.trim().is_empty() {

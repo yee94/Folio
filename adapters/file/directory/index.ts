@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import type { Adapter, Change } from "../../sdk/types.ts";
-import { MarkdownAdapterError } from "./errors.ts";
+import type { Adapter, Change } from "../../../sdk/types.ts";
+import { DirectoryAdapterError } from "./errors.ts";
 import { mergeThreeWay, computeLineSimilarity } from "./merge.ts";
 import {
-  DEFAULT_MARKDOWN_EXTENSIONS,
+  DEFAULT_EXTENSIONS,
   assertNoBatchPathCollisions,
   assertSafeSegments,
   buildConflictKey,
@@ -21,7 +21,7 @@ import {
   isSelectedFileName,
   normalizeExtensions,
   resolveCanonicalRoot,
-  validateMarkdownKey,
+  validateFileKey,
 } from "./paths.ts";
 import {
   type AdapterPersistedState,
@@ -54,9 +54,9 @@ import {
   writeTempFileSync,
 } from "./journal.ts";
 
-export { MarkdownAdapterError, type MarkdownAdapterErrorCode } from "./errors.ts";
+export { DirectoryAdapterError, type DirectoryAdapterErrorCode } from "./errors.ts";
 export { mergeThreeWay, diffLines, splitLinesPreservingEndings, computeLineSimilarity, type LineEdit } from "./merge.ts";
-export { validateMarkdownKey, buildConflictKey, DEFAULT_MARKDOWN_EXTENSIONS } from "./paths.ts";
+export { validateFileKey, buildConflictKey, DEFAULT_EXTENSIONS } from "./paths.ts";
 export type {
   TrackedDocument,
   ConflictRecord,
@@ -67,10 +67,10 @@ export type {
 
 export type CrashHookPhase = "after-intent" | "after-temp-write" | "after-rename";
 
-export interface MarkdownAdapterOptions {
-  /** Selected Markdown extensions (case-insensitive). Defaults to `[".md", ".markdown"]`. */
+export interface DirectoryAdapterOptions {
+  /** Optional filename extension filter for directory scans. */
   extensions?: readonly string[];
-  /** Optional external directory for adapter metadata/journal/recovery. Defaults to `<directory>/.folio-md`. */
+  /** Optional external directory for adapter metadata/journal/recovery. Defaults to `<directory>/.folio-file`. */
   stateDir?: string;
   /** Detect POSIX dataless/cloud-evicted files (`size > 0 && blocks === 0`). Defaults to `true`. */
   detectDatalessPlaceholders?: boolean;
@@ -129,19 +129,19 @@ export interface MergedDocumentResult {
 }
 
 /**
- * Deterministic, symmetric three-way merge for stable-docId Markdown documents where
+ * Deterministic, symmetric three-way merge for stable-docId documents where
  * path renames and body edits merge independently.
  */
 export function mergeDocumentState(
   base: DocumentSnapshot,
   left: DocumentSnapshot,
   right: DocumentSnapshot,
-  extensions: readonly string[] = DEFAULT_MARKDOWN_EXTENSIONS,
+  extensions: readonly string[] = DEFAULT_EXTENSIONS,
 ): MergedDocumentResult {
   const normalizedExts = normalizeExtensions(extensions);
-  validateMarkdownKey(base.path, normalizedExts);
-  validateMarkdownKey(left.path, normalizedExts);
-  validateMarkdownKey(right.path, normalizedExts);
+  validateFileKey(base.path, normalizedExts);
+  validateFileKey(left.path, normalizedExts);
+  validateFileKey(right.path, normalizedExts);
 
   // 1. Merge path independently of content
   let mergedPath: string;
@@ -286,8 +286,8 @@ function statToTrackedDoc(
   };
 }
 
-export class MarkdownAdapter implements Adapter {
-  readonly adapterKind: 'file' | 'markdown';
+export class DirectoryAdapter implements Adapter {
+  readonly adapterKind = 'file';
   private readonly directory: string;
   private readonly extensions: string[];
   private readonly customStateDir?: string;
@@ -307,16 +307,15 @@ export class MarkdownAdapter implements Adapter {
     warnings: [],
   };
 
-  constructor(directory: string, options?: MarkdownAdapterOptions, private readonly codec?: {
+  constructor(directory: string, options?: DirectoryAdapterOptions, private readonly codec?: {
     encode(bytes: Buffer, key: string): string;
     decode(value: string): Buffer;
   }) {
-    this.adapterKind = codec ? 'file' : 'markdown';
     if (typeof directory !== "string" || directory.trim().length === 0) {
-      throw new MarkdownAdapterError("ROOT_UNAVAILABLE", "Markdown directory must be a non-empty path");
+      throw new DirectoryAdapterError("ROOT_UNAVAILABLE", "File directory must be a non-empty path");
     }
     this.directory = directory;
-    this.extensions = codec ? ['*'] : normalizeExtensions(options?.extensions);
+    this.extensions = normalizeExtensions(options?.extensions);
     this.customStateDir = options?.stateDir;
     this.detectDatalessPlaceholders = options?.detectDatalessPlaceholders ?? true;
     this.isCloudPlaceholderHook = options?.isCloudPlaceholder;
@@ -325,7 +324,7 @@ export class MarkdownAdapter implements Adapter {
 
   private assertOpen(): void {
     if (this.closed) {
-      throw new MarkdownAdapterError("ADAPTER_CLOSED", "MarkdownAdapter has been closed");
+      throw new DirectoryAdapterError("ADAPTER_CLOSED", "DirectoryAdapter has been closed");
     }
   }
 
@@ -339,7 +338,7 @@ export class MarkdownAdapter implements Adapter {
     const canonicalRoot = resolveCanonicalRoot(this.directory);
     const stateDir = this.customStateDir
       ? path.resolve(this.customStateDir)
-      : path.join(canonicalRoot, this.codec ? '.folio-file' : STATE_DIR_NAME);
+      : path.join(canonicalRoot, STATE_DIR_NAME);
     const expectedInsideRoot = this.customStateDir ? undefined : canonicalRoot;
     if (this.cachedCaseInsensitive === null) {
       this.cachedCaseInsensitive = detectCaseInsensitiveFs(canonicalRoot);
@@ -380,7 +379,7 @@ export class MarkdownAdapter implements Adapter {
       savePersistedState(stateDir, state, expectedInsideRoot);
       return null;
     } catch (err) {
-      if (err instanceof MarkdownAdapterError && err.code === "SYMLINK_FORBIDDEN") {
+      if (err instanceof DirectoryAdapterError && err.code === "SYMLINK_FORBIDDEN") {
         throw err;
       }
       if (allowReadOnlyFallback) {
@@ -440,7 +439,7 @@ export class MarkdownAdapter implements Adapter {
     report: RecoveryReport,
   ): void {
     unlinkIfRegularFile(op.tmpPath);
-    const segments = validateMarkdownKey(op.conflictKey, this.extensions);
+    const segments = validateFileKey(op.conflictKey, this.extensions);
     const { fullPath, targetStat } = assertSafeSegments(canonicalRoot, segments, op.conflictKey);
 
     if (targetStat) {
@@ -484,7 +483,7 @@ export class MarkdownAdapter implements Adapter {
     report: RecoveryReport,
   ): void {
     unlinkIfRegularFile(op.tmpPath);
-    const segments = validateMarkdownKey(op.key, this.extensions);
+    const segments = validateFileKey(op.key, this.extensions);
     const { fullPath, targetStat } = assertSafeSegments(canonicalRoot, segments, op.key);
     const parentDir = path.dirname(fullPath);
 
@@ -507,7 +506,7 @@ export class MarkdownAdapter implements Adapter {
       } else {
         // Finish the interrupted case-only rename
         const safeParent = ensureSafeParentDirs(canonicalRoot, segments, op.key);
-        const oldFullPath = path.join(canonicalRoot, ...validateMarkdownKey(op.caseRenameFrom, this.extensions));
+        const oldFullPath = path.join(canonicalRoot, ...validateFileKey(op.caseRenameFrom, this.extensions));
         const backupPath = op.backupTmpPath ?? makeTempPath(safeParent);
         if (targetStat && actualName !== expectedBase) {
           const actualOldPath = path.join(safeParent, actualName ?? path.basename(oldFullPath));
@@ -568,7 +567,7 @@ export class MarkdownAdapter implements Adapter {
 
       // Unmergeable post-crash external edit: write remote target and keep conflict copy of disk content
       const conflictKey = buildConflictKey(op.key, disk.content, this.extensions);
-      const conflictSegs = validateMarkdownKey(conflictKey, this.extensions);
+      const conflictSegs = validateFileKey(conflictKey, this.extensions);
       const { fullPath: conflictFullPath } = assertSafeSegments(canonicalRoot, conflictSegs, conflictKey);
       const conflictParent = ensureSafeParentDirs(canonicalRoot, conflictSegs, conflictKey);
       atomicWriteFileSync(conflictParent, conflictFullPath, this.codec?.decode(disk.content) ?? disk.content);
@@ -631,7 +630,7 @@ export class MarkdownAdapter implements Adapter {
       }
     }
 
-    const segments = validateMarkdownKey(op.key, this.extensions);
+    const segments = validateFileKey(op.key, this.extensions);
     const { fullPath, targetStat } = assertSafeSegments(canonicalRoot, segments, op.key);
 
     if (!targetStat) {
@@ -679,11 +678,11 @@ export class MarkdownAdapter implements Adapter {
   }
 
   /**
-   * Scan selected Markdown files under `directory` and return relative POSIX path -> UTF-8 content.
+   * Scan selected files under `directory` and return relative POSIX path -> UTF-8 content.
    *
    * Safety guarantees:
    * - Never follows symlinks (directory or file) and never exposes files outside root.
-   * - Ignores unselected files (non-Markdown, dotfiles, dotdirs like `.git`, `.folio-md`).
+   * - Ignores unselected files (excluded extensions, dotfiles, dotdirs like `.git`, `.folio-file`).
    * - Throws on directory/file scan errors or invalid UTF-8 so host never generates false deletes.
    * - Preserves last known baseline for detected cloud placeholders (`.icloud` / dataless files)
    *   so evicted cloud files never trigger deletes.
@@ -707,7 +706,7 @@ export class MarkdownAdapter implements Adapter {
     const walk = (absDir: string, relPrefix: string): void => {
       const realDir = fs.realpathSync(absDir);
       if (!isPathWithinRoot(canonicalRoot, realDir)) {
-        throw new MarkdownAdapterError(
+        throw new DirectoryAdapterError(
           "PATH_TRAVERSAL",
           `Directory escapes root during scan: ${relPrefix || "."}`,
         );
@@ -717,7 +716,7 @@ export class MarkdownAdapter implements Adapter {
       try {
         entries = fs.readdirSync(absDir, { withFileTypes: true });
       } catch (err) {
-        throw new MarkdownAdapterError(
+        throw new DirectoryAdapterError(
           "SCAN_IO_ERROR",
           `Failed to read directory during scan: ${relPrefix || "."}`,
           { cause: err },
@@ -748,7 +747,7 @@ export class MarkdownAdapter implements Adapter {
         try {
           st = fs.lstatSync(fullPath);
         } catch (err) {
-          throw new MarkdownAdapterError("SCAN_IO_ERROR", `Failed to lstat path during scan: ${relKey}`, {
+          throw new DirectoryAdapterError("SCAN_IO_ERROR", `Failed to lstat path during scan: ${relKey}`, {
             key: relKey,
             cause: err,
           });
@@ -785,7 +784,7 @@ export class MarkdownAdapter implements Adapter {
             skippedSymlinks.push(relKey);
             continue;
           }
-          throw new MarkdownAdapterError("SCAN_IO_ERROR", `Failed to open Markdown file during scan: ${relKey}`, {
+          throw new DirectoryAdapterError("SCAN_IO_ERROR", `Failed to open file during scan: ${relKey}`, {
             key: relKey,
             cause: err,
           });
@@ -809,7 +808,7 @@ export class MarkdownAdapter implements Adapter {
           try {
             content = this.codec ? this.codec.encode(buf, relKey) : new TextDecoder("utf-8", { fatal: true }).decode(buf);
           } catch (err) {
-            throw new MarkdownAdapterError("INVALID_UTF8", `Markdown file contains invalid UTF-8: ${relKey}`, {
+            throw new DirectoryAdapterError("INVALID_UTF8", `Text file contains invalid UTF-8: ${relKey}`, {
               key: relKey,
               cause: err,
             });
@@ -960,7 +959,7 @@ export class MarkdownAdapter implements Adapter {
   }
 
   /**
-   * Atomically apply a batch of Markdown puts and deletes.
+   * Atomically apply a batch of file puts and deletes.
    *
    * Safety guarantees:
    * - Validates entire batch (paths, extensions, symlinks, collisions) before touching disk.
@@ -977,7 +976,7 @@ export class MarkdownAdapter implements Adapter {
     this.recover();
     const { canonicalRoot, stateDir, expectedInsideRoot, caseInsensitive } = this.resolveContext();
     if (!Array.isArray(changes)) {
-      throw new MarkdownAdapterError("INVALID_KEY", "changes must be an array");
+      throw new DirectoryAdapterError("INVALID_KEY", "changes must be an array");
     }
     if (changes.length === 0) return;
 
@@ -985,11 +984,11 @@ export class MarkdownAdapter implements Adapter {
     const effective = new Map<string, string | null>();
     for (const change of changes) {
       if (!change || typeof change !== "object") {
-        throw new MarkdownAdapterError("INVALID_KEY", "Each change must be an object");
+        throw new DirectoryAdapterError("INVALID_KEY", "Each change must be an object");
       }
-      validateMarkdownKey(change.key, this.extensions);
+      validateFileKey(change.key, this.extensions);
       if (change.value !== null && typeof change.value !== "string") {
-        throw new MarkdownAdapterError(
+        throw new DirectoryAdapterError(
           "INVALID_KEY",
           `Change value for '${change.key}' must be string or null`,
           { key: change.key },
@@ -1014,7 +1013,7 @@ export class MarkdownAdapter implements Adapter {
     // Validate all segments (no symlinks, no file-vs-dir collisions) before mutating anything
     const inspected = new Map<string, { segments: string[]; fullPath: string; targetStat: fs.Stats | null }>();
     for (const key of [...putKeys, ...deleteKeys]) {
-      const segments = validateMarkdownKey(key, this.extensions);
+      const segments = validateFileKey(key, this.extensions);
       const { fullPath, targetStat } = assertSafeSegments(canonicalRoot, segments, key);
       inspected.set(key, { segments, fullPath, targetStat });
     }
@@ -1046,7 +1045,7 @@ export class MarkdownAdapter implements Adapter {
         if (info.targetStat) {
           const casing = hasExactDiskCasing(canonicalRoot, info.segments);
           if (!casing.exactMatch && casing.actualRelativePath !== null) {
-            throw new MarkdownAdapterError(
+            throw new DirectoryAdapterError(
               "CASE_COLLISION",
               `Target key '${pk}' collides case-insensitively with existing path '${casing.actualRelativePath}'`,
               { key: pk },
@@ -1167,7 +1166,7 @@ export class MarkdownAdapter implements Adapter {
       localContent: string,
     ): void => {
       const conflictKey = buildConflictKey(key, localContent, this.extensions);
-      const conflictSegs = validateMarkdownKey(conflictKey, this.extensions);
+      const conflictSegs = validateFileKey(conflictKey, this.extensions);
       const { fullPath: conflictFullPath } = assertSafeSegments(canonicalRoot, conflictSegs, conflictKey);
       const localHash = sha256Utf8(localContent);
       const remoteHash = sha256Utf8(remoteContent);
@@ -1373,7 +1372,7 @@ export class MarkdownAdapter implements Adapter {
 
       for (const op of ops) {
         if (op.kind === "conflict-copy") {
-          const segs = validateMarkdownKey(op.conflictKey, this.extensions);
+          const segs = validateFileKey(op.conflictKey, this.extensions);
           const parentDir = ensureSafeParentDirs(canonicalRoot, segs, op.conflictKey);
           const fullPath = path.join(canonicalRoot, ...segs);
           atomicWriteFileSync(parentDir, fullPath, this.codec?.decode(op.content) ?? op.content, {
@@ -1391,12 +1390,12 @@ export class MarkdownAdapter implements Adapter {
           );
           upsertConflict(state, op.record);
         } else if (op.kind === "put") {
-          const segs = validateMarkdownKey(op.key, this.extensions);
+          const segs = validateFileKey(op.key, this.extensions);
           const parentDir = ensureSafeParentDirs(canonicalRoot, segs, op.key);
           const fullPath = path.join(canonicalRoot, ...segs);
 
           if (op.caseRenameFrom && caseInsensitive) {
-            const oldSegs = validateMarkdownKey(op.caseRenameFrom, this.extensions);
+            const oldSegs = validateFileKey(op.caseRenameFrom, this.extensions);
             const oldFullPath = path.join(canonicalRoot, ...oldSegs);
             const backupPath = op.backupTmpPath ?? makeTempPath(parentDir);
 
@@ -1450,7 +1449,7 @@ export class MarkdownAdapter implements Adapter {
             saveRecoveryArtifact(stateDir, op.recoveryRecord, expectedInsideRoot);
             upsertRecovered(state, op.recoveryRecord);
           }
-          const segs = validateMarkdownKey(op.key, this.extensions);
+          const segs = validateFileKey(op.key, this.extensions);
           const { fullPath, targetStat } = assertSafeSegments(canonicalRoot, segs, op.key);
           if (targetStat && (!caseInsensitive || hasExactDiskCasing(canonicalRoot, segs).exactMatch)) {
             fs.unlinkSync(fullPath);
@@ -1540,11 +1539,11 @@ export class MarkdownAdapter implements Adapter {
 
     const idx = state.recovered.findIndex((r) => r.id === id);
     if (idx < 0) {
-      throw new MarkdownAdapterError("RECOVERY_NOT_FOUND", `Recovery entry not found: ${id}`);
+      throw new DirectoryAdapterError("RECOVERY_NOT_FOUND", `Recovery entry not found: ${id}`);
     }
     const record = state.recovered[idx]!;
     const destKey = targetKey ?? record.key;
-    const segments = validateMarkdownKey(destKey, this.extensions);
+    const segments = validateFileKey(destKey, this.extensions);
     const { fullPath } = assertSafeSegments(canonicalRoot, segments, destKey);
     const parentDir = ensureSafeParentDirs(canonicalRoot, segments, destKey);
 

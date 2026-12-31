@@ -23,14 +23,17 @@ priv fn create_space(args: Vec<str>, adapter: str, path: str, file: str) -> str 
     let target = ""
     let peer = ""
     let selection = ""
+    let columns = ""
+    let all = false
     let i: u64 = if joining { 3 } else { 2 }
     while i < args.len() {
         let flag = args[i]
-        if flag == "--all-tables" && !files && !joining { i += 1; continue }
+        if flag == "--all-tables" && !files && !joining && !all && selection.is_empty() { all = true; i += 1; continue }
         if i+1 >= args.len() || args[i+1].is_empty() { fail bad("invalid_init_option") }
         let value = args[i+1]
         match flag {
-            "--tables" if !files && !joining && selection.is_empty() => selection = value.clone()
+            "--tables" if !files && !joining && !all && selection.is_empty() => selection = value.clone()
+            "--columns" if !files && !joining && columns.is_empty() => columns = value.clone()
             "--hosted" | "--journal" if url.is_empty() && target.is_empty() && peer.is_empty() => {
                 mode = if flag == "--hosted" { "hosted" } else { "journal" }
                 url = value.clone()
@@ -62,9 +65,9 @@ priv fn create_space(args: Vec<str>, adapter: str, path: str, file: str) -> str 
         owner = text(root,"owner")?
         proof = text(root,"certificate")?
         if text(field(root,"identity")?,"publicKey")? != pk || owner == pk { fail bad("wrong_device") }
-    } else if !files { tables = Adapter.tables(path,selection)? }
+    } else if !files { tables = Adapter.tables(path,selection,columns)? }
     let c = ftypes.Config { scope: move scope, path: path.clone(), files: files, tables: move tables,
-        key: move key, token: move token, public_key: move pk, private_key: move seed, writers: [],
+        key: move key, token: move token, public_key: move pk, private_key: move seed, issued: [],
         owner: move owner, certificate: move proof, mode: move mode, url: move url, peer: move peer, exchange: move target }
     if joining {
         let sig = std.enc.hex_decode_vec(c.certificate) ?? fail bad("invalid_membership")
@@ -102,11 +105,10 @@ priv fn space_command(mut p: Progress, args: Vec<str>, adapter: str) -> (str,u8)
         w.begin_object()
         w.field_str("owner",c.owner)
         w.field_str("local",c.public_key)
-        if c.owner == c.public_key { w.field("issued",c.writers) }
+        if c.owner == c.public_key { w.field("issued",c.issued) }
         w.end_object()
         return (w.finish(),0)
     }
-    if cmd == "trust" { fail bad("use_space_invitation") }
     if cmd == "listen" && (args.len() == 3 || args.len() == 4 && args[3] == "--once") {
         return direct(mut p,c,file,args[2],true,args.len() == 4)?
     }
@@ -125,14 +127,14 @@ priv fn space_command(mut p: Progress, args: Vec<str>, adapter: str) -> (str,u8)
     }
     if cmd == "sync" && args.len() == 4 && args[2] == "--peer" { return direct(mut p,c,file,args[3],false,false)? }
     if cmd == "sync" && args.len() == 2 && !c.peer.is_empty() { return direct(mut p,c,file,c.peer,false,false)? }
-    let input: Vec<str> = [cmd.clone(),file.clone()]
+    let input: Vec<str> = [cmd.clone(),path.clone()]
     if cmd == "sync" && (args.len() == 2 || args[2] == "--snapshot" || args[2] == "--bootstrap") {
         if c.mode != "peer" { input.push("--server"); p.transport = "http" }
         else if !c.exchange.is_empty() { input.push(c.exchange.clone()) }
         else { fail bad("destination_required") }
     }
     for i in 2..args.len() { input.push(args[i].clone()) }
-    execute(mut p,input,adapter)?
+    execute(mut p,input,file,c)?
 }
 
 priv fn invite_member(args: Vec<str>,adapter: str,path: str,file: str) -> str needs { std.sys.Fs,std.sys.Random } fails { ftypes.Failure } {
@@ -145,8 +147,8 @@ priv fn invite_member(args: Vec<str>,adapter: str,path: str,file: str) -> str ne
     check_hex(member)?
     if member == c.owner { fail bad("cannot_invite_owner") }
     let proof = fwire.grant(c,member)?
-    if !c.writers.contains(member) {
-        c.writers.push(member.clone())
+    if !c.issued.contains(member) {
+        c.issued.push(member.clone())
         persist(file,json_config(c,adapter,false)?,false)?
     }
     c.certificate = move proof
@@ -156,10 +158,11 @@ priv fn invite_member(args: Vec<str>,adapter: str,path: str,file: str) -> str ne
 }
 
 priv fn dispatch_command(mut p: Progress, args: Vec<str>, adapter: str) -> (str,u8) needs { Observer, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Stdio, Adapter, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
-    if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "capabilities" || adapter == "markdown" { return execute(mut p,args,adapter)? }
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" { return (usage(adapter),0) }
+    if args[0] == "capabilities" { return (capabilities(adapter),0) }
+    if !commands().contains(args[0]) { fail bad("invalid_command") }
     if adapter == "sqlite" {
         if args.len() < 2 { fail bad("database_required") }
-        if args[1].ends_with(".json") || args[0] == "init" && args.len() >= 5 && !args[2].starts_with("--") { return execute(mut p,args,adapter)? }
     }
     if args.len() == 1 || args[1].starts_with("--") {
         let input: Vec<str> = [args[0].clone(),"."]

@@ -17,7 +17,7 @@ pub struct Config {
     pub token: str
     pub public_key: str
     pub private_key: str
-    pub writers: Vec<str>
+    pub issued: Vec<str>
     pub mode: str
     pub url: str
 }

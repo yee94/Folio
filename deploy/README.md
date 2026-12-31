@@ -18,18 +18,18 @@
 
 ```bash
 # 标准单架构构建
-docker build -f deploy/Dockerfile -t folio-server:0.1.0-rc.6 .
+docker build -f deploy/Dockerfile -t folio-server:0.1.0-rc.7 .
 
 # 本机使用 Colima 时显式指定 --context colima（不修改全局 Docker 配置）
-docker --context colima build -f deploy/Dockerfile -t folio-server:0.1.0-rc.6 .
+docker --context colima build -f deploy/Dockerfile -t folio-server:0.1.0-rc.7 .
 
 # 双架构发布构建（CI / Buildx 环境，默认推送到私有仓库或导出归档）
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   -f deploy/Dockerfile \
-  --build-arg FOLIO_VERSION=0.1.0-rc.6 \
+  --build-arg FOLIO_VERSION=0.1.0-rc.7 \
   --build-arg FOLIO_REVISION="$(git rev-parse --short HEAD)" \
-  -t ghcr.io/yee94/folio-server:0.1.0-rc.6 \
+  -t ghcr.io/yee94/folio-server:0.1.0-rc.7 \
   .
 ```
 
@@ -39,10 +39,10 @@ docker buildx build \
 
 ```bash
 # 在可拉取镜像的机器导出
-docker save ghcr.io/yee94/folio-server:0.1.0-rc.6 | gzip > folio-server-0.1.0-rc.6.tar.gz
+docker save ghcr.io/yee94/folio-server:0.1.0-rc.7 | gzip > folio-server-0.1.0-rc.7.tar.gz
 
 # 在目标主机导入
-gunzip -c folio-server-0.1.0-rc.6.tar.gz | docker load
+gunzip -c folio-server-0.1.0-rc.7.tar.gz | docker load
 ```
 
 ## 3. 启动与日常运行（Docker Compose）
@@ -100,25 +100,15 @@ docker compose --env-file deploy/.env \
 
 ### 4.3 开通空间（示例）
 
-管理员只需拿到空间令牌的 SHA-256 摘要（`tokenHash`），不需要也不应接触客户端内容加密密钥：
+在可信本机上创建空间并通过独立管理端口开户。管理令牌文件仅供本机管理员读取。远端成员使用 `request` 和 `join`，不接收管理令牌。
 
 ```bash
-# 在可信客户端用已生成的配置计算空间令牌摘要，只将摘要交给管理员
-TOKEN_HASH="$(python3 -c 'import hashlib,json,sys; print(hashlib.sha256(json.load(open(sys.argv[1]))["token"].encode()).hexdigest())' /private/path/config.json)"
-
-# 管理员通过隔离的本机管理端口 127.0.0.1:8081 开户（mode 可选: hosted | journal | peer）
-# space 与 mode 必须和客户端配置相同
-printf 'Authorization: Bearer %s\n' "$(tr -d '\r\n' < deploy/folio-admin.secret)" | \
-curl -fsS -X POST http://127.0.0.1:8081/v1/spaces \
-  -H @- \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"space\": \"notes_primary\",
-    \"tokenHash\": \"${TOKEN_HASH}\",
-    \"mode\": \"hosted\",
-    \"maxBytes\": 1073741824
-  }"
+folio-file init ~/Notes --hosted https://sync.example.com
+folio-file provision ~/Notes deploy/folio-admin.secret http://127.0.0.1:8081
+folio-file sync ~/Notes --progress
 ```
+
+SQLite 使用 `folio-sqlite` 和数据库文件路径。管理接口只接收空间令牌摘要和策略，内容密钥留在客户端。
 
 ### 4.4 关闭常驻管理入口
 
