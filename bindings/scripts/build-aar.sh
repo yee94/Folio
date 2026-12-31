@@ -267,8 +267,8 @@ verify_aar() {
   javap_out="$("$JAVA_HOME/bin/javap" -p -cp "$verify_dir/unpacked/classes.jar:$KOTLIN_STDLIB_JAR" dev.yee94.folio.FolioNative)"
   local native_count
   native_count="$(grep -c 'public static final native ' <<< "$javap_out" || true)"
-  [ "$native_count" -eq 16 ] || die "expected 16 native JNI methods on FolioNative, found $native_count"
-  echo "  [PASS] classes.jar contains all Kotlin wrapper classes + 16 static native JNI methods"
+  [ "$native_count" -eq 19 ] || die "expected 19 native JNI methods on FolioNative, found $native_count"
+  echo "  [PASS] classes.jar contains all Kotlin wrapper classes + $native_count static native JNI methods"
 
   echo "build-aar: [verify 3/5] checking embedded arm64-v8a native libraries..."
   if [ -n "$LLVM_READELF" ] && [ -x "$LLVM_READELF" ]; then
@@ -285,8 +285,12 @@ verify_aar() {
     grep -q 'SONAME.*\[libfolio_jni.so\]' <<< "$jni_d" || die "libfolio_jni.so SONAME mismatch"
     grep -q 'NEEDED.*\[libfolio.so\]' <<< "$jni_d" || die "libfolio_jni.so missing NEEDED libfolio.so"
     jni_syms="$(grep -c 'Java_dev_yee94_folio_FolioNative_' <<< "$jni_dynsyms" || true)"
-    [ "$jni_syms" -eq 16 ] || die "expected 16 exported JNI symbols in libfolio_jni.so, found $jni_syms"
-    echo "  [PASS] arm64-v8a ELF64, SONAME/NEEDED, and 16 Java_dev_yee94_folio_FolioNative_* symbols verified"
+    [ "$jni_syms" -eq "$native_count" ] || die "expected $native_count exported JNI symbols in libfolio_jni.so, found $jni_syms"
+    local method
+    while read -r method; do
+      grep -Eq "Java_dev_yee94_folio_FolioNative_${method}$" <<< "$jni_dynsyms" || die "missing JNI export for $method"
+    done < <(sed -nE 's/.*public static final native [^ ]+ ([A-Za-z0-9]+)\(.*/\1/p' <<< "$javap_out")
+    echo "  [PASS] arm64-v8a ELF64, SONAME/NEEDED, and $jni_syms JNI exports verified"
   else
     file "$verify_dir/unpacked/jni/arm64-v8a/libfolio.so" "$verify_dir/unpacked/jni/arm64-v8a/libfolio_jni.so"
   fi

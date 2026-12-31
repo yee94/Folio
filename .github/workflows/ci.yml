@@ -113,6 +113,8 @@ jobs:
           Invoke-WebRequest 'https://raw.githubusercontent.com/anomalyco/blood/c3b7430d145ebedb7248e0b92a86780d14c8c211/tools/install/install.ps1' -OutFile $installer
           pwsh -File $installer -Version 0.0.28 -InstallRoot "$env:RUNNER_TEMP/blood" -NoPathUpdate
           if ($LASTEXITCODE) { throw 'Install failed' }
+          $env:PATH = "$env:RUNNER_TEMP/blood/bin;$env:PATH"
+          "$env:RUNNER_TEMP/blood/bin" >> $env:GITHUB_PATH
           New-Item -ItemType Directory -Force build | Out-Null
           & "$env:RUNNER_TEMP/blood/bin/blood.exe" build folio_core --release --emit cdylib -o build/folio.dll
           if ($LASTEXITCODE) { throw 'Native build failed' }
@@ -195,6 +197,7 @@ jobs:
           pattern: '*'
           merge-multiple: true
           path: dist
+      - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211
       - name: Verify and publish immutable release candidate
         working-directory: dist
         env:
@@ -234,6 +237,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211
+      - run: sudo apt-get install -y sqlite3 libsqlite3-dev
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
           bun-version: 1.5.0
