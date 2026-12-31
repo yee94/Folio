@@ -5,7 +5,7 @@ description: 用 Folio CLI 检查同步进度、交换 Markdown 或 SQLite 变�
 
 # Folio 数据同步
 
-在安装目录执行 `bun cli/main.ts capabilities`，确认需要的命令和适配器存在。用 `bun cli/main.ts help` 读取当前语法。下文 `folio` 代指该入口。
+Markdown 使用 `folio-markdown`，SQLite 使用 `folio-sqlite`。下文 `folio` 代指选定的独立原生程序。先执行 `folio capabilities` 核对适配器和命令，再用 `folio help` 查看语法。新设备用 `invite` 和 `init --join` 接入。已有 `.db` 元数据的旧设备继续使用旧版本，禁止删除元数据后从头写入。
 
 1. 只操作用户指定的配置路径和目标。配置文件含私钥，不输出文件内容。新建实例前备份源数据，在授权范围内核对目录或表与主键。首次配对通过可信渠道核对公开身份。禁止复制设备私钥作为第二台设备的身份。
 2. 用 `folio status CONFIG` 核对空间、模式、待应用意图和冲突数。只要求诊断时到此为止。未完成意图需要原适配器和可写存储，保留元数据库。

@@ -1,0 +1,106 @@
+namespace fengine
+
+pub service Adapter {
+    fn scan(c: ftypes.Config) -> Vec<ftypes.Item> fails { ftypes.Failure }
+    fn apply(c: ftypes.Config, changes: Vec<ftypes.Change>) fails { ftypes.Failure }
+    fn merge(base: str, left: str, right: str) -> Option<str>
+}
+
+priv fn bad(code: str) -> ftypes.Failure { ftypes.Failure { code: code.clone() } }
+
+@derive(std.Json)
+priv struct Previous { key: str, seq: u64, value: str }
+
+@derive(std.Json)
+priv struct Ledger {
+    binding: str
+    state: str
+    seen: Vec<str>
+    outgoing: Vec<str>
+    sent: Vec<str>
+    previous: Vec<Previous>
+    pending: bool
+    before: Vec<ftypes.Item>
+}
+
+priv fn raw(n: std.json.DocNode) -> str fails { ftypes.Failure } {
+    std.text.from_utf8_slice(n.raw_bytes()) ?? fail bad("invalid_utf8")
+}
+
+priv fn field(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } fails { ftypes.Failure } {
+    let .Some(v) = n.get(key) else { fail bad("missing_$key") }
+    v
+}
+
+priv fn text(n: std.json.DocNode, key: str) -> str fails { ftypes.Failure } {
+    let .Some(v) = field(n, key)?.as_str() else { fail bad("invalid_$key") }
+    v
+}
+
+priv fn index(items: Vec<ftypes.Item>, sip: std.crypto.SipKey) -> std.SecureMap<str, str> fails { ftypes.Failure } {
+    let m = std.SecureMap.with_key<str, str>(sip)
+    for i in 0..items.len() {
+        if m.get_view_str(items[i].key) is .Some(_) { fail bad("duplicate_key") }
+        m.insert(items[i].key.clone(), items[i].value.clone())
+    }
+    m
+}
+
+priv fn diff(before: Vec<ftypes.Item>, after: Vec<ftypes.Item>, sip: std.crypto.SipKey) -> Vec<ftypes.Change> fails { ftypes.Failure } {
+    let old = index(before, sip)?
+    let current = index(after, sip)?
+    let changes: Vec<ftypes.Change> = []
+    for i in 0..before.len() {
+        if current.get_view_str(before[i].key) is .None {
+            changes.push(ftypes.Change { key: before[i].key.clone(), value: "", deleted: true })
+        }
+    }
+    for i in 0..after.len() {
+        let a = after[i]
+        if old.get_view_str(a.key) is .Some(prev) { if prev == a.value { continue } }
+        changes.push(ftypes.Change { key: a.key.clone(), value: a.value.clone(), deleted: false })
+    }
+    changes
+}
+
+priv fn conflict(tips: Vec<folio.Op>) -> bool {
+    if tips.len() < 2 { return false }
+    for i in 1..tips.len() {
+        if tips[i].value != tips[0].value || (tips[i].kind == .Delete) != (tips[0].kind == .Delete) { return true }
+    }
+    false
+}
+
+priv fn view_items(st: folio.State) -> Vec<ftypes.Item> {
+    let items: Vec<ftypes.Item> = []
+    let vals = st.heads.values_view()
+    for i in 0..vals.len() {
+        let tips = vals[i]
+        let hidden = for j in 0..tips.len() { if tips[j].kind == .Delete { break true } } else { false }
+        if !hidden && tips.len() > 0 { items.push(ftypes.Item { key: tips[0].key.clone(), value: tips[0].value.clone() }) }
+    }
+    items
+}
+
+priv fn branches(tips: Vec<folio.Op>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in 0..tips.len() { ids.push("${tips[i].actor}:${tips[i].seq}") }
+    ids.sort()
+    ids
+}
+
+priv fn report_conflicts(st: folio.State) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_array()
+    let vals = st.heads.values_view()
+    for i in 0..vals.len() {
+        if conflict(vals[i]) {
+            w.begin_object()
+            w.field_str("key", vals[i][0].key)
+            w.field("branches", branches(vals[i]))
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.finish()
+}

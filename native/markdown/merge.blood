@@ -1,0 +1,456 @@
+namespace folio_md
+
+priv const MAX_MYERS_D: i64 = 8192
+
+pub struct LineEdit {
+    pub base_start: u64
+    pub base_end: u64
+    pub replacement: Vec<str>
+}
+
+@derive(Copy)
+priv struct RawEdit {
+    pub base_start: u64
+    pub base_end: u64
+    pub target_start: u64
+    pub target_end: u64
+}
+
+@derive(Copy)
+priv struct MiddleSnake {
+    pub x: u64
+    pub y: u64
+    pub u: u64
+    pub v: u64
+}
+
+/// Splits UTF-8 text into lines preserving exact endings (`\n`, `\r\n`, or EOF without newline).
+/// Concatenating the returned lines reproduces the exact input byte-for-byte.
+pub fn split_lines_preserving_endings(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    if text.is_empty() {
+        return lines
+    }
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == 10 {
+            let line: str = text[start..(i + 1)].clone()
+            lines.push(move line)
+            start = i + 1
+        }
+    }
+    if start < text.len() {
+        let tail: str = text[start..text.len()].clone()
+        lines.push(move tail)
+    }
+    lines
+}
+
+priv fn find_middle_snake(
+    a: Vec<str>,
+    a_start: u64,
+    a_end: u64,
+    b: Vec<str>,
+    b_start: u64,
+    b_end: u64,
+) -> Option<MiddleSnake> {
+    let n: i64 = (a_end - a_start).to_i64()
+    let m: i64 = (b_end - b_start).to_i64()
+    let delta: i64 = n - m
+    let odd: bool = (delta & 1) != 0
+    let half_d: i64 = (n + m + 1) / 2
+    let max_d: i64 = if half_d < MAX_MYERS_D { half_d } else { MAX_MYERS_D }
+    let offset: i64 = max_d + 1
+    let size: u64 = (2 * offset + 1).to_u64()
+
+    let vf: Vec<i64> = Vec.filled(size, -1)
+    let vb: Vec<i64> = Vec.filled(size, -1)
+
+    let init_x: i64 = 0
+    while init_x < n && init_x < m && a[a_start + init_x.to_u64()] == b[b_start + init_x.to_u64()] {
+        init_x += 1
+    }
+    vf[offset.to_u64()] = init_x
+
+    let init_rx: i64 = 0
+    while init_rx < n
+        && init_rx < m
+        && a[a_start + (n - 1 - init_rx).to_u64()] == b[b_start + (m - 1 - init_rx).to_u64()]
+    {
+        init_rx += 1
+    }
+    vb[offset.to_u64()] = init_rx
+
+    loop (d: i64 = 1) {
+        if d > max_d {
+            break
+        }
+
+        // Forward search: diagonal k = x - y constrained to [0..n] x [0..m]
+        loop (k: i64 = -d) {
+            if k > d {
+                break
+            }
+            let prev_down: i64 = if k < d { vf[(k + 1 + offset).to_u64()] } else { -1 }
+            let down: i64 = if prev_down >= 0 && prev_down - k <= m { prev_down } else { -1 }
+            let prev_right: i64 = if k > -d { vf[(k - 1 + offset).to_u64()] } else { -1 }
+            let right: i64 = if prev_right >= 0 && prev_right + 1 <= n { prev_right + 1 } else { -1 }
+
+            let x: i64 = if down >= right { down } else { right }
+            if x < 0 {
+                vf[(k + offset).to_u64()] = -1
+                continue(k + 2)
+            }
+            let y: i64 = x - k
+            let start_x: i64 = x
+            let start_y: i64 = y
+
+            while x < n && y < m && a[a_start + x.to_u64()] == b[b_start + y.to_u64()] {
+                x += 1
+                y += 1
+            }
+            vf[(k + offset).to_u64()] = x
+
+            if odd {
+                let rk: i64 = delta - k
+                if rk >= -(d - 1) && rk <= d - 1 {
+                    let rx: i64 = vb[(rk + offset).to_u64()]
+                    if rx >= 0 && x >= n - rx {
+                        return .Some(MiddleSnake {
+                            x: a_start + start_x.to_u64()
+                            y: b_start + start_y.to_u64()
+                            u: a_start + x.to_u64()
+                            v: b_start + y.to_u64()
+                        })
+                    }
+                }
+            }
+            continue(k + 2)
+        }
+
+        // Backward search: reverse diagonal rk = delta - k constrained to [0..n] x [0..m]
+        loop (rk: i64 = -d) {
+            if rk > d {
+                break
+            }
+            let prev_down: i64 = if rk < d { vb[(rk + 1 + offset).to_u64()] } else { -1 }
+            let down: i64 = if prev_down >= 0 && prev_down - rk <= m { prev_down } else { -1 }
+            let prev_right: i64 = if rk > -d { vb[(rk - 1 + offset).to_u64()] } else { -1 }
+            let right: i64 = if prev_right >= 0 && prev_right + 1 <= n { prev_right + 1 } else { -1 }
+
+            let rx: i64 = if down >= right { down } else { right }
+            if rx < 0 {
+                vb[(rk + offset).to_u64()] = -1
+                continue(rk + 2)
+            }
+            let ry: i64 = rx - rk
+            let start_rx: i64 = rx
+            let start_ry: i64 = ry
+
+            while rx < n
+                && ry < m
+                && a[a_start + (n - 1 - rx).to_u64()] == b[b_start + (m - 1 - ry).to_u64()]
+            {
+                rx += 1
+                ry += 1
+            }
+            vb[(rk + offset).to_u64()] = rx
+
+            if !odd {
+                let k: i64 = delta - rk
+                if k >= -d && k <= d {
+                    let fx: i64 = vf[(k + offset).to_u64()]
+                    if fx >= 0 && fx + rx >= n {
+                        return .Some(MiddleSnake {
+                            x: a_start + (n - rx).to_u64()
+                            y: b_start + (m - ry).to_u64()
+                            u: a_start + (n - start_rx).to_u64()
+                            v: b_start + (m - start_ry).to_u64()
+                        })
+                    }
+                }
+            }
+            continue(rk + 2)
+        }
+
+        continue(d + 1)
+    }
+
+    .None
+}
+
+priv fn compute_raw_edits(
+    a: Vec<str>,
+    a_start_in: u64,
+    a_end_in: u64,
+    b: Vec<str>,
+    b_start_in: u64,
+    b_end_in: u64,
+    mut out: Vec<RawEdit>,
+) {
+    let a_start = a_start_in
+    let a_end = a_end_in
+    let b_start = b_start_in
+    let b_end = b_end_in
+
+    while a_start < a_end && b_start < b_end && a[a_start] == b[b_start] {
+        a_start += 1
+        b_start += 1
+    }
+    while a_start < a_end && b_start < b_end && a[a_end - 1] == b[b_end - 1] {
+        a_end -= 1
+        b_end -= 1
+    }
+
+    let n = a_end - a_start
+    let m = b_end - b_start
+    if n == 0 && m == 0 {
+        return
+    }
+    if n == 0 || m == 0 {
+        out.push(RawEdit {
+            base_start: a_start
+            base_end: a_end
+            target_start: b_start
+            target_end: b_end
+        })
+        return
+    }
+
+    let .Some(snake) = find_middle_snake(a, a_start, a_end, b, b_start, b_end) else {
+        out.push(RawEdit {
+            base_start: a_start
+            base_end: a_end
+            target_start: b_start
+            target_end: b_end
+        })
+        return
+    }
+
+    let left_size = (snake.x - a_start) + (snake.y - b_start)
+    let right_size = (a_end - snake.u) + (b_end - snake.v)
+    if left_size >= n + m || right_size >= n + m {
+        out.push(RawEdit {
+            base_start: a_start
+            base_end: a_end
+            target_start: b_start
+            target_end: b_end
+        })
+        return
+    }
+
+    compute_raw_edits(a, a_start, snake.x, b, b_start, snake.y, mut out)
+    compute_raw_edits(a, snake.u, a_end, b, snake.v, b_end, mut out)
+}
+
+/// Computes minimal coalesced line edit hunks transforming `base_lines` into `target_lines`.
+pub fn diff_lines(base_lines: Vec<str>, target_lines: Vec<str>) -> Vec<LineEdit> {
+    let raw: Vec<RawEdit> = []
+    compute_raw_edits(
+        base_lines,
+        0,
+        base_lines.len(),
+        target_lines,
+        0,
+        target_lines.len(),
+        mut raw,
+    )
+    if raw.is_empty() {
+        return []
+    }
+
+    let coalesced: Vec<RawEdit> = [raw[0]]
+    for i in 1..raw.len() {
+        let last_idx = coalesced.len() - 1
+        let curr = raw[i]
+        if coalesced[last_idx].base_end == curr.base_start
+            && coalesced[last_idx].target_end == curr.target_start
+        {
+            coalesced[last_idx].base_end = curr.base_end
+            coalesced[last_idx].target_end = curr.target_end
+        } else {
+            coalesced.push(curr)
+        }
+    }
+
+    let edits: Vec<LineEdit> = Vec.with_capacity(coalesced.len())
+    for i in 0..coalesced.len() {
+        let h = coalesced[i]
+        let rep: Vec<str> = Vec.with_capacity(h.target_end - h.target_start)
+        for k in h.target_start..h.target_end {
+            rep.push(target_lines[k].clone())
+        }
+        edits.push(LineEdit {
+            base_start: h.base_start
+            base_end: h.base_end
+            replacement: move rep
+        })
+    }
+    edits
+}
+
+priv fn reconstruct_cluster(
+    base_lines: Vec<str>,
+    edits: Vec<LineEdit>,
+    from_idx: u64,
+    to_idx: u64,
+    cluster_start: u64,
+    cluster_end: u64,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let cursor = cluster_start
+    for idx in from_idx..to_idx {
+        let edit = edits[idx]
+        for k in cursor..edit.base_start {
+            out.push(base_lines[k].clone())
+        }
+        for r in 0..edit.replacement.len() {
+            out.push(edit.replacement[r].clone())
+        }
+        cursor = edit.base_end
+    }
+    for k in cursor..cluster_end {
+        out.push(base_lines[k].clone())
+    }
+    out
+}
+
+priv fn lines_equal(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Pure, deterministic, strictly symmetric conflict-free three-way line merge.
+/// Returns `.Some(merged)` when changes are non-overlapping or identical, else `.None`.
+pub fn merge(base: str, left: str, right: str) -> Option<str> {
+    if left == right {
+        return .Some(left.clone())
+    }
+    if left == base {
+        return .Some(right.clone())
+    }
+    if right == base {
+        return .Some(left.clone())
+    }
+
+    let base_lines = split_lines_preserving_endings(base)
+    let left_lines = split_lines_preserving_endings(left)
+    let right_lines = split_lines_preserving_endings(right)
+
+    let left_edits = diff_lines(base_lines, left_lines)
+    let right_edits = diff_lines(base_lines, right_lines)
+
+    let out = std.text.Builder.new()
+    let cursor: u64 = 0
+    let i: u64 = 0
+    let j: u64 = 0
+
+    while i < left_edits.len() || j < right_edits.len() {
+        if i >= left_edits.len() {
+            let r = right_edits[j]
+            for k in cursor..r.base_start {
+                out.push_str(base_lines[k])
+            }
+            for t in 0..r.replacement.len() {
+                out.push_str(r.replacement[t])
+            }
+            cursor = r.base_end
+            j += 1
+            continue
+        }
+        if j >= right_edits.len() {
+            let l = left_edits[i]
+            for k in cursor..l.base_start {
+                out.push_str(base_lines[k])
+            }
+            for t in 0..l.replacement.len() {
+                out.push_str(l.replacement[t])
+            }
+            cursor = l.base_end
+            i += 1
+            continue
+        }
+
+        let l = left_edits[i]
+        let r = right_edits[j]
+
+        // Strictly separated by at least one unchanged base line
+        if l.base_end < r.base_start {
+            for k in cursor..l.base_start {
+                out.push_str(base_lines[k])
+            }
+            for t in 0..l.replacement.len() {
+                out.push_str(l.replacement[t])
+            }
+            cursor = l.base_end
+            i += 1
+            continue
+        }
+        if r.base_end < l.base_start {
+            for k in cursor..r.base_start {
+                out.push_str(base_lines[k])
+            }
+            for t in 0..r.replacement.len() {
+                out.push_str(r.replacement[t])
+            }
+            cursor = r.base_end
+            j += 1
+            continue
+        }
+
+        // Touching or overlapping hunks: compute transitive closure across both sides
+        let cluster_start = if l.base_start < r.base_start { l.base_start } else { r.base_start }
+        let cluster_end = if l.base_end > r.base_end { l.base_end } else { r.base_end }
+        let i_end = i + 1
+        let j_end = j + 1
+
+        let expanded = true
+        while expanded {
+            expanded = false
+            while i_end < left_edits.len() && left_edits[i_end].base_start <= cluster_end {
+                if left_edits[i_end].base_end > cluster_end {
+                    cluster_end = left_edits[i_end].base_end
+                }
+                i_end += 1
+                expanded = true
+            }
+            while j_end < right_edits.len() && right_edits[j_end].base_start <= cluster_end {
+                if right_edits[j_end].base_end > cluster_end {
+                    cluster_end = right_edits[j_end].base_end
+                }
+                j_end += 1
+                expanded = true
+            }
+        }
+
+        let left_cluster = reconstruct_cluster(base_lines, left_edits, i, i_end, cluster_start, cluster_end)
+        let right_cluster = reconstruct_cluster(base_lines, right_edits, j, j_end, cluster_start, cluster_end)
+
+        if !lines_equal(left_cluster, right_cluster) {
+            return .None
+        }
+
+        for k in cursor..cluster_start {
+            out.push_str(base_lines[k])
+        }
+        for t in 0..left_cluster.len() {
+            out.push_str(left_cluster[t])
+        }
+        cursor = cluster_end
+        i = i_end
+        j = j_end
+    }
+
+    for k in cursor..base_lines.len() {
+        out.push_str(base_lines[k])
+    }
+
+    .Some(out.finish())
+}

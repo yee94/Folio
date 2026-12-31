@@ -1,0 +1,7 @@
+Package {
+    name: "folio_wire"
+    caps: [.Random]
+    deps: [
+        Dep { name: "folio_types", caps: [] }
+    ]
+}

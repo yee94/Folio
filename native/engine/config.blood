@@ -1,0 +1,164 @@
+namespace fengine
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { ftypes.Failure } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 536870912) ?? fail bad("read_failed")
+    data.to_str() ?? fail bad("invalid_utf8")
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { ftypes.Failure } {
+    std.sys.Fs.exists(path) ?? fail bad("stat_failed")
+}
+
+priv fn persist(path: str, bytes: [u8], create: bool) needs { std.sys.Fs, std.sys.Random } fails { ftypes.Failure } {
+    let tmp = if create { path.clone() } else { "$path.${fwire.fresh()?}.tmp" }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384) ?? fail bad("create_failed")
+    let result: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if result is .Err(_) { fail bad("write_failed") }
+    if !create { std.sys.Fs.rename(tmp, path) ?? fail bad("rename_failed") }
+}
+
+priv fn parse(data: str) -> std.json.Doc fails { ftypes.Failure } {
+    std.json.Doc.parse(data) ?? fail bad("invalid_json")
+}
+
+priv fn check_scope(scope: str) fails { ftypes.Failure } {
+    if scope.len() == 0 || scope.len() > 96 { fail bad("invalid_scope") }
+    for i in 0..scope.len() {
+        let b = scope.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 95) { fail bad("invalid_scope") }
+    }
+}
+
+priv fn check_hex(x: str) fails { ftypes.Failure } {
+    if x.len() != 64 { fail bad("invalid_hex") }
+    for i in 0..x.len() {
+        let b = x.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { fail bad("invalid_hex") }
+    }
+}
+
+priv fn json_config(c: ftypes.Config, adapter: str, invite: bool) -> str fails { ftypes.Failure } {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("scope", c.scope)
+    w.field_str("adapter", adapter)
+    if adapter == "sqlite" { w.field_raw("tables", c.tables) ?? fail bad("invalid_tables") }
+    w.field_str("key", c.key)
+    w.field_str("token", c.token)
+    w.key("identity")
+    w.begin_object()
+    w.field_str("publicKey", c.public_key)
+    if !invite { w.field_str("privateKey", c.private_key) }
+    w.end_object()
+    if !invite {
+        w.field_str("mode", c.mode)
+        w.field_str("url", c.url)
+        w.field_str("path", c.path)
+        w.field("writers", c.writers)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn public_json(c: ftypes.Config) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("scope", c.scope)
+    w.field_str("publicKey", c.public_key)
+    w.end_object()
+    w.finish()
+}
+
+priv fn validate_source(root: std.json.DocNode, adapter: str) -> str fails { ftypes.Failure } {
+    if text(root, "adapter")? != adapter { fail bad("wrong_adapter") }
+    check_scope(text(root, "scope")?)?
+    check_hex(text(root, "key")?)?
+    check_hex(text(root, "token")?)?
+    check_hex(text(field(root, "identity")?, "publicKey")?)?
+    if adapter == "sqlite" { raw(field(root, "tables")?)? } else { "[]" }
+}
+
+priv fn config(path: str, adapter: str) -> ftypes.Config needs { std.sys.Fs } fails { ftypes.Failure } {
+    let doc = parse(read(path)?)?
+    let root = doc.root()
+    let tables = validate_source(root, adapter)?
+    let identity = field(root, "identity")?
+    let private_key = text(identity, "privateKey")?
+    let public_key = text(identity, "publicKey")?
+    if fwire.public_key(private_key)? != public_key { fail bad("invalid_identity") }
+    let mode = text(root, "mode")?
+    if mode != "peer" && mode != "hosted" && mode != "journal" { fail bad("unknown_mode") }
+    let writers = std.json.decode<Vec<str>>(raw(field(root, "writers")?)?) ?? fail bad("invalid_writers")
+    for i in 0..writers.len() { check_hex(writers[i])? }
+    ftypes.Config {
+        scope: text(root, "scope")?, path: text(root, "path")?, tables: move tables,
+        public_key: move public_key, private_key: move private_key, writers: move writers,
+        key: text(root, "key")?, token: text(root, "token")?, mode: move mode,
+        url: text(root, "url") ?? ""
+    }
+}
+
+priv fn outside(root: str, file: str) needs { std.sys.Fs } fails { ftypes.Failure } {
+    let dir = std.path.parent(file) ?? "."
+    let parent = std.sys.Fs.resolve(if dir.is_empty() { "." } else { dir.clone() }) ?? fail bad("missing_parent")
+    if parent == root || parent.starts_with("$root/") || parent.starts_with("$root\\") { fail bad("private_file_inside_source") }
+}
+
+priv fn initialize(args: Vec<str>, adapter: str) -> str needs { std.sys.Fs, Adapter, std.sys.Random } fails { ftypes.Failure } {
+    let n: u64 = if adapter == "sqlite" { 5 } else { 4 }
+    if args.len() < n { fail bad("invalid_init") }
+    let file = args[1]
+    let scope = args[2]
+    check_scope(scope)?
+    if exists(file)? || exists("$file.db")? || exists("$file.folio")? { fail bad("config_exists") }
+    let path = std.sys.Fs.resolve(args[3]) ?? fail bad("target_missing")
+    if adapter == "markdown" { outside(path, file)? }
+    let tables = if adapter == "sqlite" { read(args[4])? } else { "[]" }
+    let private_key = fwire.fresh()?
+    let public_key = fwire.public_key(private_key)?
+    let key = fwire.fresh()?
+    let token = fwire.fresh()?
+    let writers: Vec<str> = []
+    let mode = "peer"
+    let url = ""
+    let i = n
+    while i < args.len() {
+        if i + 1 >= args.len() { fail bad("invalid_init_option") }
+        let value = args[i + 1]
+        match args[i] {
+            "--join" => {
+                if !writers.is_empty() { fail bad("duplicate_invite") }
+                let doc = parse(read(value)?)?
+                let root = doc.root()
+                let other = validate_source(root, adapter)?
+                if text(root, "scope")? != scope { fail bad("wrong_space") }
+                if adapter == "sqlite" {
+                    let src = std.json.decode<Vec<TableSpec>>(other) ?? fail bad("invalid_tables")
+                    let dst = std.json.decode<Vec<TableSpec>>(tables) ?? fail bad("invalid_tables")
+                    if std.json.encode(src) != std.json.encode(dst) { fail bad("table_mapping_mismatch") }
+                }
+                key = text(root, "key")?
+                token = text(root, "token")?
+                writers.push(text(field(root, "identity")?, "publicKey")?)
+            }
+            "--hosted" | "--journal" => {
+                if mode != "peer" || value.is_empty() { fail bad("invalid_endpoint") }
+                mode = if args[i] == "--hosted" { "hosted" } else { "journal" }
+                url = value.clone()
+            }
+            _ => fail bad("invalid_init_option")
+        }
+        i += 2
+    }
+    let c = ftypes.Config { scope: scope.clone(), path: move path, tables: move tables, public_key: move public_key, private_key: move private_key, writers: move writers, key: move key, token: move token, mode: move mode, url: move url }
+    let _ = Adapter.scan(c)?
+    persist(file, json_config(c, adapter, false)?, true)?
+    public_json(c)
+}
+
+@derive(std.Json)
+priv struct TableSpec { name: str, keys: Vec<str>, columns: Vec<str> }

@@ -1,9 +1,9 @@
 # Multi-arch (linux/amd64, linux/arm64) pinned Bun runtime image.
 # Build from repository root:
-#   docker build -f deploy/Dockerfile -t folio-server:0.1.0-rc.2 .
+#   docker build -f deploy/Dockerfile -t folio-server:0.1.0-rc.3 .
 FROM oven/bun:1.5.0-slim@sha256:87bb0c95059d336a4f0eeb75385e4035a6027e7323ac0d91587c2fa83e44123d
 
-ARG FOLIO_VERSION=0.1.0-rc.2
+ARG FOLIO_VERSION=0.1.0-rc.3
 ARG FOLIO_REVISION=unknown
 
 LABEL org.opencontainers.image.title="Folio Server" \

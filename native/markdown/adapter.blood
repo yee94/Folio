@@ -1,0 +1,559 @@
+namespace folio_md
+
+priv const MAX_MARKDOWN_FILE_BYTES: u64 = 64 * 1024 * 1024
+
+priv fn ends_with_ascii_ci(bytes: Vec<u8>, suffix: str) -> bool {
+    if bytes.len() <= suffix.len() {
+        return false
+    }
+    let start = bytes.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if std.text.ascii_lower(bytes[start + i]) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn raw_name_looks_selected_md(raw: Vec<u8>) -> bool {
+    if raw.is_empty() || raw[0] == 46 {
+        return false
+    }
+    ends_with_ascii_ci(raw, ".md") || ends_with_ascii_ci(raw, ".markdown")
+}
+
+priv fn is_symlink_open_err(err: std.sys.IoError, full_path: str) -> bool needs { std.sys.Fs } {
+    if err.kind is std.sys.IoKind.Other { code } {
+        if code == std.os.ELOOP {
+            return true
+        }
+    }
+    if err.kind is std.sys.IoKind.Invalid {
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(full_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if st_opt is .Some(st) {
+            if st.kind is std.sys.FileKind.Symlink {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn read_regular_utf8_nofollow(
+    full_path: str,
+    io_err_code: str,
+) -> Option<str> needs { std.sys.Fs } fails { ftypes.Failure } {
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(full_path, MAX_MARKDOWN_FILE_BYTES)?)
+    } catch {
+        e => {
+            if is_symlink_open_err(e, full_path) {
+                return .None
+            }
+            fail ftypes.Failure { code: io_err_code.clone() }
+        }
+    }
+    let .Some(bytes) = bytes_opt else {
+        return .None
+    }
+    let text = try {
+        bytes.into_str()?
+    } catch {
+        std.Malformed { .. } => fail ftypes.Failure { code: "INVALID_UTF8" }
+    }
+    .Some(text)
+}
+
+priv fn walk_scan(
+    canonical_root: str,
+    abs_dir: str,
+    rel_prefix: str,
+    mut items: Vec<ftypes.Item>,
+) needs { std.sys.Fs } fails { ftypes.Failure } {
+    let real_dir = try {
+        std.sys.Fs.resolve(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail ftypes.Failure { code: "SCAN_IO_ERROR" }
+    }
+    if !is_within_root(canonical_root, real_dir) {
+        fail ftypes.Failure { code: "PATH_TRAVERSAL" }
+    }
+
+    let listing = try {
+        std.sys.Fs.list_lossless(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail ftypes.Failure { code: "SCAN_IO_ERROR" }
+    }
+
+    // Refuse invalid non-UTF8 filenames if they match selected Markdown extensions
+    // so scan never silently omits a Markdown file and causes false deletes.
+    for i in 0..listing.invalid.len() {
+        if raw_name_looks_selected_md(listing.invalid[i]) {
+            fail ftypes.Failure { code: "INVALID_UTF8" }
+        }
+    }
+
+    let entries = move listing.entries
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if is_hidden_segment(name) {
+            continue
+        }
+
+        let rel_key = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            "${rel_prefix}/${name}"
+        }
+        let full_path = join_host(abs_dir, name)
+
+        let st = try {
+            std.sys.Fs.lstat(full_path)?
+        } catch {
+            std.sys.IoError { .. } => fail ftypes.Failure { code: "SCAN_IO_ERROR" }
+        }
+
+        if st.kind is std.sys.FileKind.Symlink {
+            continue
+        }
+
+        if st.kind is std.sys.FileKind.Dir {
+            walk_scan(canonical_root, full_path, rel_key, mut items)?
+            continue
+        }
+
+        if !(st.kind is std.sys.FileKind.File) {
+            continue
+        }
+
+        if !is_selected_file_name(name) {
+            continue
+        }
+
+        if read_regular_utf8_nofollow(full_path, "SCAN_IO_ERROR")? is .Some(content) {
+            items.push(ftypes.Item {
+                key: move rel_key
+                value: move content
+            })
+        }
+    }
+}
+
+/// Scans selected Markdown files (`.md`, `.markdown`, case-insensitive) under `c.path`.
+/// Returns relative POSIX keys mapped to strict UTF-8 content, sorted deterministically by key.
+/// Never follows symlinks, never exposes hidden/unselected files, and fails on I/O or UTF-8 errors.
+pub fn scan(c: ftypes.Config) -> Vec<ftypes.Item> needs { std.sys.Fs } fails { ftypes.Failure } {
+    let canonical_root = resolve_canonical_root(c.path)?
+    let items: Vec<ftypes.Item> = []
+    walk_scan(canonical_root, canonical_root, "", mut items)?
+    items.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    items
+}
+
+priv fn sync_dir_best_effort(dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn make_sibling_temp_path(parent_dir: str, tag: str, attempt: u64) -> str needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(tag)
+    let leaf = ".folio-tmp-${tag}-${pid}-${nonce}-${attempt}"
+    join_host(parent_dir, leaf)
+}
+
+priv fn write_exclusive_temp_synced(
+    parent_dir: str,
+    tag: str,
+    bytes: [u8],
+) -> str needs { std.sys.Fs } fails { ftypes.Failure } {
+    loop (attempt: u64 = 0) {
+        if attempt >= 32 {
+            fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+        }
+        let tmp_path = make_sibling_temp_path(parent_dir, tag, attempt)
+        let fd_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?)
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => .None
+            std.sys.IoError { .. } => fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+        }
+        let .Some(fd) = fd_opt else {
+            continue(attempt + 1)
+        }
+
+        let write_ok: bool = try {
+            std.sys.Fs.write_all(fd, bytes)?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        std.sys.Fs.close_quiet(move fd)
+
+        if !write_ok {
+            let _ = try {
+                std.sys.Fs.remove(tmp_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+        }
+        return tmp_path
+    }
+    fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+}
+
+priv fn unlink_if_regular(file_path: str) needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(file_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if st_opt is .Some(st) {
+        if st.kind is std.sys.FileKind.File {
+            let _ = try {
+                std.sys.Fs.remove(file_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+}
+
+priv fn apply_case_rename_write(
+    parent_dir: str,
+    old_full_path: str,
+    new_full_path: str,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { ftypes.Failure } {
+    let tmp_new = write_exclusive_temp_synced(parent_dir, "new", bytes)?
+    let backup_path = make_sibling_temp_path(parent_dir, "bak", 0)
+
+    let moved_old = false
+    let old_st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(old_full_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if old_st_opt is .Some(old_st) {
+        if old_st.kind is std.sys.FileKind.Symlink {
+            unlink_if_regular(tmp_new)
+            fail ftypes.Failure { code: "SYMLINK_FORBIDDEN" }
+        }
+        if old_st.kind is std.sys.FileKind.File {
+            try {
+                std.sys.Fs.rename(old_full_path, backup_path)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    unlink_if_regular(tmp_new)
+                    fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+                }
+            }
+            moved_old = true
+        }
+    }
+
+    let renamed = try {
+        std.sys.Fs.rename(tmp_new, new_full_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    if !renamed {
+        unlink_if_regular(tmp_new)
+        if moved_old {
+            let _ = try {
+                std.sys.Fs.rename(backup_path, old_full_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+    }
+
+    if moved_old {
+        unlink_if_regular(backup_path)
+    }
+    sync_dir_best_effort(parent_dir)
+}
+
+priv fn cleanup_empty_parent_dirs(canonical_root: str, file_path: str) needs { std.sys.Fs } {
+    let .Some(start_dir) = host_parent(file_path) else {
+        return
+    }
+    let cur = move start_dir
+    while !is_same_path(canonical_root, cur) && is_within_root(canonical_root, cur) {
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(cur)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(st) = st_opt else {
+            break
+        }
+        if !(st.kind is std.sys.FileKind.Dir) {
+            break
+        }
+        let listing_opt: Option<std.os.DirListing> = try {
+            .Some(std.sys.Fs.list_lossless(cur)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(listing) = listing_opt else {
+            break
+        }
+        if !listing.entries.is_empty() || !listing.invalid.is_empty() {
+            break
+        }
+        let removed = try {
+            std.sys.Fs.remove(cur)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !removed {
+            break
+        }
+        let .Some(parent) = host_parent(cur) else {
+            break
+        }
+        cur = move parent
+    }
+}
+
+priv struct CoalescedChange {
+    pub value: str
+    pub deleted: bool
+}
+
+/// Validates and atomically applies a batch of Markdown puts and deletes under `c.path`.
+/// - Validates all keys, symlinks, and path/case collisions before touching disk.
+/// - Coalesces duplicate keys in the batch (last-write-wins).
+/// - Executes puts before deletes using durable atomic writes (temp + sync + close + rename + dir sync).
+/// - Suppresses no-op writes when disk content already matches.
+/// - Safely handles case-only renames on case-insensitive filesystems.
+/// - Never touches unselected files or hidden directories.
+pub fn apply(
+    c: ftypes.Config,
+    changes: Vec<ftypes.Change>,
+) needs { std.sys.Fs } fails { ftypes.Failure } {
+    let canonical_root = resolve_canonical_root(c.path)?
+    if changes.is_empty() {
+        return
+    }
+
+    // 1. Validate every key up front and coalesce duplicates (last-write-wins).
+    let effective: Map<str, CoalescedChange> = Map.new()
+    for i in 0..changes.len() {
+        let ch = changes[i]
+        let _ = validate_key(ch.key)?
+        effective.insert(
+            ch.key.clone(),
+            CoalescedChange {
+                value: ch.value.clone()
+                deleted: ch.deleted
+            },
+        )
+    }
+
+    let put_keys: Vec<str> = []
+    let delete_keys: Vec<str> = []
+    let eff_keys = effective.keys_view()
+    for i in 0..eff_keys.len() {
+        let k = eff_keys[i]
+        let .Some(entry) = effective.lookup(k) else {
+            continue
+        }
+        if entry.deleted {
+            delete_keys.push(k.clone())
+        } else {
+            put_keys.push(k.clone())
+        }
+    }
+    put_keys.sort_by { a, b => std.text.cmp(a, b) }
+    delete_keys.sort_by { a, b => std.text.cmp(a, b) }
+
+    let case_insensitive = detect_case_insensitive_fs(canonical_root)
+
+    // 2. Reject prefix collisions and case-insensitive collisions within puts.
+    assert_no_batch_collisions(put_keys, case_insensitive)?
+
+    // 3. Verify all segments (no symlinks, no file-vs-dir conflicts) before mutating disk.
+    let inspected_paths: Map<str, str> = Map.new()
+    let inspected_exists: Map<str, bool> = Map.new()
+    let inspected_segments: Map<str, Vec<str>> = Map.new()
+
+    for i in 0..put_keys.len() {
+        let k = put_keys[i]
+        let segs = validate_key(k)?
+        let check = assert_safe_segments(canonical_root, segs)?
+        inspected_paths.insert(k.clone(), move check.full_path)
+        inspected_exists.insert(k.clone(), check.target_stat.is_some())
+        inspected_segments.insert(k.clone(), move segs)
+    }
+    for i in 0..delete_keys.len() {
+        let k = delete_keys[i]
+        let segs = validate_key(k)?
+        let check = assert_safe_segments(canonical_root, segs)?
+        inspected_paths.insert(k.clone(), move check.full_path)
+        inspected_exists.insert(k.clone(), check.target_stat.is_some())
+        inspected_segments.insert(k.clone(), move segs)
+    }
+
+    // 4. Detect case-only renames and reject unintended disk case collisions on case-insensitive FS.
+    let case_rename_from: Map<str, str> = Map.new()
+    let absorbed_case_deletes: Set<str> = Set.new()
+
+    if case_insensitive {
+        let delete_by_lower: Map<str, str> = Map.new()
+        for i in 0..delete_keys.len() {
+            let dk = delete_keys[i]
+            delete_by_lower.insert(std.text.ascii_lower_str(dk), dk.clone())
+        }
+
+        for i in 0..put_keys.len() {
+            let pk = put_keys[i]
+            let lower = std.text.ascii_lower_str(pk)
+            if delete_by_lower.lookup(lower) is .Some(matching_del) {
+                if matching_del != pk && posix_parent(matching_del) == posix_parent(pk) {
+                    case_rename_from.insert(pk.clone(), matching_del.clone())
+                    let _ = absorbed_case_deletes.insert(move matching_del)
+                    continue
+                }
+            }
+            if inspected_exists.lookup(pk) is .Some(true) {
+                let .Some(segs) = inspected_segments.lookup(pk) else {
+                    continue
+                }
+                let casing = has_exact_disk_casing(canonical_root, segs)
+                if !casing.exact_match && casing.actual_relative_path.is_some() {
+                    fail ftypes.Failure { code: "CASE_COLLISION" }
+                }
+            }
+        }
+    }
+
+    // 5. Execute PUT operations first (durable atomic writes).
+    for i in 0..put_keys.len() {
+        let pk = put_keys[i]
+        let .Some(entry) = effective.lookup(pk) else {
+            continue
+        }
+        let .Some(segs) = inspected_segments.lookup(pk) else {
+            continue
+        }
+        let .Some(full_path) = inspected_paths.lookup(pk) else {
+            continue
+        }
+
+        let parent_dir = ensure_safe_parent_dirs(canonical_root, segs)?
+        let payload = std.bytes.of_str(entry.value)
+
+        if case_rename_from.lookup(pk) is .Some(old_key) {
+            let .Some(old_full_path) = inspected_paths.lookup(old_key) else {
+                fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+            }
+            apply_case_rename_write(parent_dir, old_full_path, full_path, payload)?
+            continue
+        }
+
+        // Re-check target is not a symlink right before writing (narrow TOCTOU window).
+        let target_st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(full_path)?)
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None
+            std.sys.IoError { .. } => fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+        }
+        if target_st_opt is .Some(st) {
+            if st.kind is std.sys.FileKind.Symlink {
+                fail ftypes.Failure { code: "SYMLINK_FORBIDDEN" }
+            }
+            if !(st.kind is std.sys.FileKind.File) {
+                fail ftypes.Failure { code: "PATH_CONFLICT" }
+            }
+            // No-op suppression: skip rewrite if existing content is byte-identical.
+            if st.len == payload.len() {
+                let existing_opt: Option<std.bytes.Bytes> = try {
+                    .Some(std.sys.Fs.read_regular_bounded_nofollow(full_path, MAX_MARKDOWN_FILE_BYTES)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if existing_opt is .Some(existing_bytes) {
+                    if existing_bytes.view_of() == payload.view_of() {
+                        continue
+                    }
+                }
+            }
+        }
+
+        try {
+            std.sys.Fs.write_durable(full_path, payload, std.os.SyncMode.Ordered)?
+        } catch {
+            std.sys.IoError { .. } => fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+        }
+    }
+
+    // 6. Execute DELETE operations second.
+    for i in 0..delete_keys.len() {
+        let dk = delete_keys[i]
+        if absorbed_case_deletes.contains(dk) {
+            continue
+        }
+        let .Some(segs) = inspected_segments.lookup(dk) else {
+            continue
+        }
+        let .Some(full_path) = inspected_paths.lookup(dk) else {
+            continue
+        }
+
+        let target_st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(full_path)?)
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None
+            std.sys.IoError { .. } => fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+        }
+        let .Some(st) = target_st_opt else {
+            continue
+        }
+        if st.kind is std.sys.FileKind.Symlink {
+            fail ftypes.Failure { code: "SYMLINK_FORBIDDEN" }
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            fail ftypes.Failure { code: "PATH_CONFLICT" }
+        }
+
+        // On case-insensitive FS, never delete a file whose actual disk casing differs.
+        if case_insensitive {
+            let casing = has_exact_disk_casing(canonical_root, segs)
+            if !casing.exact_match {
+                continue
+            }
+        }
+
+        try {
+            std.sys.Fs.remove(full_path)?
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => continue
+            std.sys.IoError { .. } => fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+        }
+
+        if host_parent(full_path) is .Some(parent_dir) {
+            sync_dir_best_effort(parent_dir)
+        }
+        cleanup_empty_parent_dirs(canonical_root, full_path)
+    }
+}

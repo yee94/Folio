@@ -1,0 +1,836 @@
+namespace ftransport
+
+priv fn make_test_config(scope: str, token: str, mode: str, url: str) -> ftypes.Config {
+    ftypes.Config {
+        scope: scope.clone()
+        path: ""
+        tables: "[]"
+        key: ""
+        token: token.clone()
+        public_key: ""
+        private_key: ""
+        writers: []
+        mode: mode.clone()
+        url: url.clone()
+    }
+}
+
+priv fn expect_failure(got: Result<u64, ftypes.Failure>, want: str) needs { std.r#test.Asserts } {
+    match got {
+        .Ok(_) => std.r#test.fail_msg("expected failure '$want', got Ok")
+        .Err(f) => std.r#test.assert_eq("failure code", f.code, want)
+    }
+}
+
+priv struct MockBlock {
+    id: str
+    kind: str
+    data: Vec<u8>
+}
+
+priv struct MockSpace {
+    token_hash: str
+    mode: str
+    max_bytes: u64
+    blocks: Vec<MockBlock>
+}
+
+priv struct MockServerArg {
+    listener: std.os.Fd
+    admin_token: str
+    expected_requests: u64
+}
+
+@derive(Copy)
+priv struct MockServerResult {
+    handled: u64
+    provision_count: u64
+    redirect_followed: bool
+}
+
+priv struct ParsedHttpReq {
+    method: str
+    path: str
+    auth: str
+    kind: str
+    body: Vec<u8>
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4 { return .None }
+    let limit = buf.len - 3
+    for i in 0..limit {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> Option<ParsedHttpReq> needs { std.sys.Net } {
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: u64 = 0
+    let found_hdr = false
+    while !found_hdr {
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut raw, 4096)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if n == 0 { return .None }
+        if find_header_end(raw.view_of()) is .Some(pos) {
+            hdr_end = pos
+            found_hdr = true
+        }
+    }
+
+    let hdr_text = try {
+        raw.to_str_range(0, hdr_end)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let lines = hdr_text.split("\r\n")
+    if lines.is_empty() { return .None }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() < 2 { return .None }
+    let method = req_parts[0].clone()
+    let path = req_parts[1].clone()
+
+    let auth = ""
+    let kind = ""
+    let content_len: u64 = 0
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let colon = try {
+            line.find(":")?
+        } catch {
+            std.NotFound { .. } => continue
+        }
+        let k = std.text.ascii_lower_str(line[0..colon].trim())
+        let v = line[(colon + 1)..line.len()].trim()
+        if k == "authorization" {
+            auth = v
+        } else if k == "x-folio-kind" {
+            kind = v
+        } else if k == "content-length" {
+            content_len = try {
+                std.num.parse_u64(v)?
+            } catch {
+                std.Malformed { .. } => 0
+                std.Overflow { .. } => 0
+            }
+        }
+    }
+
+    let body_start = hdr_end + 4
+    let want_total = body_start + content_len
+    while raw.len() < want_total {
+        let remain = want_total - raw.len()
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut raw, remain)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if n == 0 { break }
+    }
+    let body_end = if raw.len() < want_total { raw.len() } else { want_total }
+    let body = raw.view_range(body_start, body_end).to_vec()
+    .Some(ParsedHttpReq { method: method, path: path, auth: auth, kind: kind, body: body })
+}
+
+priv fn send_http_response(fd: std.os.Fd, status: u64, status_text: str, extra_headers: str, body: [u8]) needs { std.sys.Net } {
+    let resp = std.bytes.Bytes.with_capacity(256 + body.len)
+    resp.push_str("HTTP/1.1 $status $status_text\r\n")
+    resp.push_str("Content-Length: ${body.len}\r\n")
+    resp.push_str("Connection: close\r\n")
+    if !extra_headers.is_empty() {
+        resp.push_str(extra_headers)
+    }
+    resp.push_str("\r\n")
+    resp.push_bytes(body)
+    let sent = try {
+        std.sys.Net.send(fd, resp.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = sent
+}
+
+priv fn send_oversized_header_response(fd: std.os.Fd) needs { std.sys.Net } {
+    let resp = std.bytes.Bytes.new()
+    resp.push_str("HTTP/1.1 200 OK\r\nContent-Length: 70000000\r\nConnection: close\r\n\r\n")
+    let sent = try {
+        std.sys.Net.send(fd, resp.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = sent
+}
+
+priv fn strip_prefix_path(path: str) -> str {
+    if path.starts_with("/prefix/") {
+        path[7..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn extract_bearer(auth: str) -> Option<str> {
+    if auth.starts_with("Bearer ") {
+        .Some(auth[7..auth.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn encode_blocks_json(blocks: Vec<MockBlock>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("blocks")
+    w.begin_array()
+    for b in blocks {
+        w.begin_object()
+        w.field_str("id", b.id)
+        w.field_str("kind", b.kind)
+        w.field_u64("size", b.data.len())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn run_mock_server(move arg: MockServerArg) -> MockServerResult needs { std.sys.Net } {
+    let listener = arg.listener
+    defer std.sys.Net.close_quiet(move listener)
+
+    let spaces: Map<str, MockSpace> = Map.new()
+    let handled: u64 = 0
+    let provision_count: u64 = 0
+    let redirect_followed = false
+
+    while handled < arg.expected_requests {
+        let conn = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        defer std.sys.Net.close_quiet(move conn)
+        handled += 1
+
+        let .Some(req) = read_http_request(conn) else { continue }
+        let path = strip_prefix_path(req.path)
+
+        if path == "/__stop" {
+            send_http_response(conn, 200, "OK", "", std.bytes.of_str("bye").view_of())
+            break
+        }
+
+        if path == "/should-not-follow" {
+            redirect_followed = true
+            send_http_response(conn, 200, "OK", "", std.bytes.of_str("followed").view_of())
+            continue
+        }
+
+        if path == "/v1/spaces/redir/blocks" {
+            send_http_response(
+                conn,
+                302,
+                "Found",
+                "Location: /should-not-follow\r\n",
+                std.bytes.of_str("redirect").view_of(),
+            )
+            continue
+        }
+
+        if path == "/v1/spaces/huge/blocks" {
+            send_oversized_header_response(conn)
+            continue
+        }
+
+        if path == "/v1/spaces/stream/blocks" {
+            let chunk = std.bytes.of_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            send_http_response(conn, 200, "OK", "Content-Type: application/octet-stream\r\n", chunk.view_of())
+            continue
+        }
+
+        if path == "/v1/spaces" && req.method == "POST" {
+            let .Some(tok) = extract_bearer(req.auth) else {
+                send_http_response(conn, 401, "Unauthorized", "", std.bytes.of_str("{\"error\":\"unauthorized\"}").view_of())
+                continue
+            }
+            if tok != arg.admin_token {
+                send_http_response(conn, 401, "Unauthorized", "", std.bytes.of_str("{\"error\":\"unauthorized\"}").view_of())
+                continue
+            }
+            let parsed: Option<(str, str, str, u64)> = try {
+                let cur = std.json.Cursor.new(req.body.view_of())
+                let space = cur.field("space")?.as_str()?
+                let token_hash = cur.field("tokenHash")?.as_str()?
+                let mode = cur.field("mode")?.as_str()?
+                let max_bytes = cur.field("maxBytes")?.as_u64()?
+                .Some((space, token_hash, mode, max_bytes))
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            let .Some((space, token_hash, mode, max_bytes)) = parsed else {
+                send_http_response(conn, 400, "Bad Request", "", std.bytes.of_str("{\"error\":\"invalid_json\"}").view_of())
+                continue
+            }
+            if !is_valid_scope(space) || !is_valid_hex64(token_hash) || max_bytes == 0 {
+                send_http_response(conn, 400, "Bad Request", "", std.bytes.of_str("{\"error\":\"invalid_input\"}").view_of())
+                continue
+            }
+            provision_count += 1
+            let existed = spaces.contains(space)
+            if !existed {
+                spaces.insert(
+                    move space,
+                    MockSpace {
+                        token_hash: token_hash
+                        mode: mode
+                        max_bytes: max_bytes
+                        blocks: []
+                    },
+                )
+                send_http_response(conn, 201, "Created", "Content-Type: application/json\r\n", std.bytes.of_str("{\"created\":true}").view_of())
+            } else {
+                send_http_response(conn, 200, "OK", "Content-Type: application/json\r\n", std.bytes.of_str("{\"created\":false}").view_of())
+            }
+            continue
+        }
+
+        let segs = path.split("/")
+        // Expect /v1/spaces/{space}/blocks or /v1/spaces/{space}/blocks/{id}
+        if segs.len() >= 5 && segs[1] == "v1" && segs[2] == "spaces" && segs[4] == "blocks" {
+            let space_name = segs[3].clone()
+            let .Some(tok) = extract_bearer(req.auth) else {
+                send_http_response(conn, 401, "Unauthorized", "", std.bytes.of_str("{\"error\":\"unauthorized\"}").view_of())
+                continue
+            }
+            let sp_opt = spaces.lookup(space_name)
+            let .Some(sp) = sp_opt else {
+                send_http_response(conn, 404, "Not Found", "", std.bytes.of_str("{\"error\":\"space_not_found\"}").view_of())
+                continue
+            }
+            if sha256_str_hex(tok) != sp.token_hash {
+                send_http_response(conn, 401, "Unauthorized", "", std.bytes.of_str("{\"error\":\"unauthorized\"}").view_of())
+                continue
+            }
+
+            if segs.len() == 5 && req.method == "GET" {
+                let body_json = encode_blocks_json(sp.blocks)
+                send_http_response(conn, 200, "OK", "Content-Type: application/json\r\n", std.bytes.of_str(body_json).view_of())
+                continue
+            }
+
+            if segs.len() == 6 {
+                let block_id = segs[5].clone()
+                if req.method == "PUT" {
+                    if !is_valid_kind(req.kind) {
+                        send_http_response(conn, 400, "Bad Request", "", std.bytes.of_str("{\"error\":\"invalid_kind\"}").view_of())
+                        continue
+                    }
+                    if sp.mode == "journal" && req.kind != "journal" {
+                        send_http_response(conn, 403, "Forbidden", "", std.bytes.of_str("{\"error\":\"mode_disallows_kind\"}").view_of())
+                        continue
+                    }
+                    if sha256_hex(req.body.view_of()) != block_id {
+                        send_http_response(conn, 400, "Bad Request", "", std.bytes.of_str("{\"error\":\"hash_mismatch\"}").view_of())
+                        continue
+                    }
+                    let exists_idx = false
+                    for b in sp.blocks {
+                        if b.id == block_id {
+                            exists_idx = true
+                            break
+                        }
+                    }
+                    if !exists_idx {
+                        sp.blocks.push(MockBlock { id: block_id, kind: req.kind, data: req.body })
+                        spaces.insert(move space_name, move sp)
+                        send_http_response(conn, 201, "Created", "Content-Type: application/json\r\n", std.bytes.of_str("{\"created\":true}").view_of())
+                    } else {
+                        send_http_response(conn, 200, "OK", "Content-Type: application/json\r\n", std.bytes.of_str("{\"created\":false}").view_of())
+                    }
+                    continue
+                }
+
+                if req.method == "GET" {
+                    let found = false
+                    for b in sp.blocks {
+                        if b.id == block_id {
+                            send_http_response(conn, 200, "OK", "Content-Type: application/octet-stream\r\n", b.data.view_of())
+                            found = true
+                            break
+                        }
+                    }
+                    if !found {
+                        send_http_response(conn, 404, "Not Found", "", std.bytes.of_str("{\"error\":\"block_not_found\"}").view_of())
+                    }
+                    continue
+                }
+            }
+        }
+
+        send_http_response(conn, 404, "Not Found", "", std.bytes.of_str("{\"error\":\"not_found\"}").view_of())
+    }
+
+    MockServerResult {
+        handled: handled
+        provision_count: provision_count
+        redirect_followed: redirect_followed
+    }
+}
+
+test "sha256 test vectors and url/json helpers" {
+    assert sha256_str_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_str_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    // HTTPS and loopback HTTP URLs
+    assert remote_blocks_url("https://sync.example.com", "alpha_1-2")? == "https://sync.example.com/v1/spaces/alpha_1-2/blocks"
+    assert remote_blocks_url("https://sync.example.com/sub/", "alpha")? == "https://sync.example.com/sub/v1/spaces/alpha/blocks"
+    assert remote_blocks_url("http://localhost:8080/", "alpha")? == "http://localhost:8080/v1/spaces/alpha/blocks"
+    assert remote_blocks_url("http://127.0.0.1:8080", "alpha")? == "http://127.0.0.1:8080/v1/spaces/alpha/blocks"
+    assert remote_blocks_url("http://[::1]:8080/", "alpha")? == "http://[::1]:8080/v1/spaces/alpha/blocks"
+
+    // Provision URL resolution always targets /v1/spaces on loopback
+    assert provision_spaces_url("https://sync.example.com", "http://127.0.0.1:8081/ignored")? == "http://127.0.0.1:8081/v1/spaces"
+    assert provision_spaces_url("http://localhost:8080/prefix", "")? == "http://localhost:8080/v1/spaces"
+    assert provision_spaces_url("https://[::1]:8443", "")? == "https://[::1]:8443/v1/spaces"
+
+    // Malformed blocks JSON fails invalid_response
+    expect_failure(
+        try {
+            let _ = parse_blocks_json(std.bytes.of_str("{\"blocks\":\"not-array\"}").view_of())?
+            0
+        },
+        "invalid_response",
+    )
+    expect_failure(
+        try {
+            let _ = parse_blocks_json(std.bytes.of_str("not json").view_of())?
+            0
+        },
+        "invalid_response",
+    )
+}
+
+test "remote endpoint and provision validation rules" {
+    provide { std.sys.Host } {
+        let c_http = make_test_config("qa", "tok", "hosted", "http://example.com")
+        expect_failure(
+            try {
+                let _ = list(c_http, "--server")?
+                0
+            },
+            "https_required",
+        )
+
+        let c_bad_scope = make_test_config("../other", "tok", "hosted", "https://example.com")
+        expect_failure(
+            try {
+                let _ = list(c_bad_scope, "--server")?
+                0
+            },
+            "invalid_endpoint",
+        )
+
+        let c_userinfo = make_test_config("qa", "tok", "hosted", "https://u:p@example.com")
+        expect_failure(
+            try {
+                let _ = list(c_userinfo, "--server")?
+                0
+            },
+            "invalid_endpoint",
+        )
+
+        let c_query = make_test_config("qa", "tok", "hosted", "https://example.com?x=1")
+        expect_failure(
+            try {
+                let _ = list(c_query, "--server")?
+                0
+            },
+            "invalid_endpoint",
+        )
+
+        let c_frag = make_test_config("qa", "tok", "hosted", "https://example.com#top")
+        expect_failure(
+            try {
+                let _ = list(c_frag, "--server")?
+                0
+            },
+            "invalid_endpoint",
+        )
+
+        let c_no_url = make_test_config("qa", "tok", "hosted", "")
+        expect_failure(
+            try {
+                let _ = list(c_no_url, "--server")?
+                0
+            },
+            "server_config_required",
+        )
+
+        let c_bad_tok = make_test_config("qa", "bad\ntoken", "hosted", "http://127.0.0.1:9")
+        expect_failure(
+            try {
+                let _ = list(c_bad_tok, "--server")?
+                0
+            },
+            "invalid_token",
+        )
+
+        // Provision validations
+        let c_peer = make_test_config("qa", "tok", "peer", "http://127.0.0.1:8080")
+        expect_failure(
+            try {
+                provision(c_peer, "/tmp/nonexistent", "")?
+                0
+            },
+            "server_config_required",
+        )
+
+        let c_remote_admin = make_test_config("qa", "tok", "hosted", "https://example.com")
+        expect_failure(
+            try {
+                provision(c_remote_admin, "/tmp/nonexistent", "https://example.com")?
+                0
+            },
+            "local_admin_only",
+        )
+
+        let c_local_ok = make_test_config("qa", "tok", "hosted", "https://example.com")
+        expect_failure(
+            try {
+                provision(c_local_ok, "", "http://127.0.0.1:8081")?
+                0
+            },
+            "admin_token_required",
+        )
+
+        expect_failure(
+            try {
+                provision(c_local_ok, "/nonexistent/path/admin.token", "http://127.0.0.1:8081")?
+                0
+            },
+            "admin_token_unreadable",
+        )
+
+        let c_bad_mode = make_test_config("qa", "tok", "local", "http://127.0.0.1:8080")
+        expect_failure(
+            try {
+                provision(c_bad_mode, "/tmp/nonexistent", "")?
+                0
+            },
+            "invalid_mode",
+        )
+    }
+}
+
+test "directory store roundtrip, idempotency, hash checks, and scope isolation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("folio-dir-test")?
+        defer tmp.close_quiet()
+
+        let exchange_root = tmp.join("exchange")?
+        let c_a = make_test_config("space_a", "", "peer", "")
+        let c_b = make_test_config("space_b", "", "peer", "")
+
+        // Empty list creates <exchange>/<scope>
+        let initial = list(c_a, exchange_root)?
+        assert initial.is_empty()
+        assert std.sys.Fs.exists(std.path.join(exchange_root, "space_a"))?
+
+        // Put binary bytes containing NUL, LF, CR, 0xFF
+        let bin: Vec<u8> = [0, 1, 2, 10, 13, 34, 92, 127, 255]
+        let bin_id = sha256_hex(bin.view_of())
+        put(c_a, exchange_root, "journal", bin_id, bin.view_of())?
+        // Idempotent duplicate put
+        put(c_a, exchange_root, "journal", bin_id, bin.view_of())?
+
+        let snap = std.bytes.of_str("snapshot payload")
+        let snap_id = sha256_hex(snap.view_of())
+        put(c_a, exchange_root, "snapshot", snap_id, snap.view_of())?
+
+        let blob = std.bytes.of_str("blob chunk")
+        let blob_id = sha256_hex(blob.view_of())
+        put(c_a, exchange_root, "blob", blob_id, blob.view_of())?
+
+        // Drop unrelated files into scope dir; list must ignore them
+        std.sys.Fs.write(std.path.join(std.path.join(exchange_root, "space_a"), ".partial.tmp"), std.bytes.of_str("x"))?
+        std.sys.Fs.write(std.path.join(std.path.join(exchange_root, "space_a"), "README.md"), std.bytes.of_str("hi"))?
+
+        let blocks = list(c_a, exchange_root)?
+        assert blocks.len() == 3
+        // Sorted by filename
+        assert compare_str(blocks[0].id, blocks[1].id) != .Greater
+        assert compare_str(blocks[1].id, blocks[2].id) != .Greater
+
+        // Scope B is isolated
+        let blocks_b = list(c_b, exchange_root)?
+        assert blocks_b.is_empty()
+
+        // Get exact binary bytes back
+        let got_bin = get(c_a, exchange_root, ftypes.Block { id: bin_id.clone(), kind: "journal", size: bin.len() })?
+        assert got_bin.view_of().to_vec() == bin
+
+        // Mismatched hash rejected on put
+        let bad_bytes: Vec<u8> = [42]
+        expect_failure(
+            try {
+                put(c_a, exchange_root, "journal", bin_id, bad_bytes.view_of())?
+                0
+            },
+            "invalid_hash",
+        )
+
+        // Invalid kind rejected on put and get
+        expect_failure(
+            try {
+                put(c_a, exchange_root, "other", bin_id, bin.view_of())?
+                0
+            },
+            "invalid_kind",
+        )
+        expect_failure(
+            try {
+                let _ = get(c_a, exchange_root, ftypes.Block { id: bin_id.clone(), kind: "other", size: 9 })?
+                0
+            },
+            "invalid_block",
+        )
+
+        // Missing block fails not_found
+        let missing_id = sha256_str_hex("missing")
+        expect_failure(
+            try {
+                let _ = get(c_a, exchange_root, ftypes.Block { id: missing_id, kind: "journal", size: 1 })?
+                0
+            },
+            "not_found",
+        )
+
+        // Tampered file on disk: get returns raw bytes (PM handles verification),
+        // and re-putting valid data repairs it
+        let target_file = std.path.join(std.path.join(exchange_root, "space_a"), "$bin_id.journal")
+        let tampered: Vec<u8> = [9, 9, 9, 9, 9, 9, 9, 9, 9]
+        std.sys.Fs.write(target_file, tampered)?
+        let raw_tampered = get(c_a, exchange_root, ftypes.Block { id: bin_id.clone(), kind: "journal", size: 9 })?
+        assert raw_tampered.view_of().to_vec() == tampered
+
+        put(c_a, exchange_root, "journal", bin_id, bin.view_of())?
+        let repaired = get(c_a, exchange_root, ftypes.Block { id: bin_id, kind: "journal", size: 9 })?
+        assert repaired.view_of().to_vec() == bin
+    }
+}
+
+test "http store and provision end-to-end over real loopback tcp" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("folio-http-test")?
+        defer tmp.close_quiet()
+
+        let admin_secret = "admin\"secret\\token-42"
+        let admin_file = tmp.join("admin.token")?
+        std.sys.Fs.write(admin_file, std.bytes.of_str("  $admin_secret \n"))?
+
+        let bad_admin_file = tmp.join("bad-admin.token")?
+        std.sys.Fs.write(bad_admin_file, std.bytes.of_str("wrong-admin"))?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 {
+                ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }
+                port: 0
+            },
+            std.sys.ListenOptions {
+                reuse_addr: true
+                reuse_port: false
+                backlog: 16
+                v6_only: .None
+            },
+        )?
+        let port_opt: Option<u16> = try {
+            .Some(std.sys.Net.local_port(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(port) = port_opt else {
+            std.sys.Net.close_quiet(move listener)
+            std.r#test.fail_msg("failed to read local_port")
+            return
+        }
+
+        let server_arg = MockServerArg {
+            listener: listener
+            admin_token: admin_secret.clone()
+            expected_requests: 19
+        }
+        let server_thread = match std.sys.Thread.spawn(move server_arg, { move a => provide { std.sys.Net.Live } { run_mock_server(move a) } }) {
+            .Ok(t) => t
+            .Err(err) => {
+                std.sys.Net.close_quiet(move err.arg.listener)
+                std.r#test.fail_msg("failed to spawn mock HTTP server thread")
+                return
+            }
+        }
+
+        let base_url = "http://127.0.0.1:$port"
+        let prefix_url = "http://127.0.0.1:$port/prefix/"
+        let space_token = "space\"tok\\0123456789abcdef"
+
+        let cfg = make_test_config("demo-space", space_token, "hosted", base_url)
+        let cfg_prefix = make_test_config("demo-space", space_token, "hosted", prefix_url)
+
+        let run_err: Option<str> = try {
+            // 1. Provision with explicit admin_url
+            provision(cfg, admin_file, base_url)?
+            // 2. Provision idempotently with empty admin_url (falls back to c.url, resolves /v1/spaces)
+            provision(cfg_prefix, admin_file, "")?
+            // 3. Provision with wrong admin token fails provision_401
+            expect_failure(
+                try {
+                    provision(cfg, bad_admin_file, base_url)?
+                    0
+                },
+                "provision_401",
+            )
+
+            // 4. Empty block list
+            let empty = list(cfg, "--server")?
+            assert empty.is_empty()
+
+            // 5. PUT arbitrary binary bytes (NUL, CR, LF, 0xFF)
+            let bin: Vec<u8> = [0, 1, 2, 10, 13, 34, 92, 128, 254, 255]
+            let bin_id = sha256_hex(bin.view_of())
+            put(cfg, "--server", "journal", bin_id, bin.view_of())?
+
+            // 6. PUT 0-byte payload
+            let zero: Vec<u8> = []
+            let zero_id = sha256_hex(zero.view_of())
+            put(cfg, "--server", "blob", zero_id, zero.view_of())?
+
+            // 7. PUT snapshot via trailing-slash prefix URL
+            let snap = std.bytes.of_str("snapshot-over-http")
+            let snap_id = sha256_hex(snap.view_of())
+            put(cfg_prefix, "--server", "snapshot", snap_id, snap.view_of())?
+
+            // 8. LIST preserves insertion order and sizes
+            let blocks = list(cfg_prefix, "--server")?
+            assert blocks.len() == 3
+            assert blocks[0].id == bin_id && blocks[0].kind == "journal" && blocks[0].size == bin.len()
+            assert blocks[1].id == zero_id && blocks[1].kind == "blob" && blocks[1].size == 0
+            assert blocks[2].id == snap_id && blocks[2].kind == "snapshot" && blocks[2].size == snap.len()
+
+            // 9. GET binary block
+            let got_bin = get(cfg, "--server", blocks[0])?
+            assert got_bin.view_of().to_vec() == bin
+
+            // 10. GET 0-byte block
+            let got_zero = get(cfg, "--server", blocks[1])?
+            assert got_zero.is_empty()
+
+            // 11. GET missing block -> server_404
+            let missing_id = sha256_str_hex("nope")
+            expect_failure(
+                try {
+                    let _ = get(cfg, "--server", ftypes.Block { id: missing_id, kind: "journal", size: 1 })?
+                    0
+                },
+                "server_404",
+            )
+
+            // 12. Wrong space bearer token -> server_401
+            let bad_cfg = make_test_config("demo-space", "wrong-token", "hosted", base_url)
+            expect_failure(
+                try {
+                    let _ = list(bad_cfg, "--server")?
+                    0
+                },
+                "server_401",
+            )
+
+            // 13. 302 redirect is NOT followed -> server_302
+            let redir_cfg = make_test_config("redir", space_token, "hosted", base_url)
+            expect_failure(
+                try {
+                    let _ = list(redir_cfg, "--server")?
+                    0
+                },
+                "server_302",
+            )
+
+            // 14. Oversized response (> 65 MiB Content-Length) -> response_too_large
+            let huge_cfg = make_test_config("huge", space_token, "hosted", base_url)
+            expect_failure(
+                try {
+                    let _ = list(huge_cfg, "--server")?
+                    0
+                },
+                "response_too_large",
+            )
+
+            // 15. Duplicate PUT (200 OK) succeeds idempotently
+            put(cfg, "--server", "journal", bin_id, bin.view_of())?
+
+            // 16. PUT with mismatched hash fails server_400
+            let wrong_bytes = std.bytes.of_str("wrong")
+            expect_failure(
+                try {
+                    put(cfg, "--server", "journal", bin_id, wrong_bytes.view_of())?
+                    0
+                },
+                "server_400",
+            )
+
+            // 17-18. Journal-only space provision + snapshot PUT forbidden (403 -> server_403)
+            let cfg_journal = make_test_config("journal-only", space_token, "journal", base_url)
+            provision(cfg_journal, admin_file, base_url)?
+            expect_failure(
+                try {
+                    put(cfg_journal, "--server", "snapshot", snap_id, snap.view_of())?
+                    0
+                },
+                "server_403",
+            )
+
+            // 19. Streaming body cap enforcement inside run_curl (max_body = 16 vs 64-byte response)
+            let stream_cfg = std.bytes.Bytes.new()
+            push_curl_kv(mut stream_cfg, "request", "GET")
+            push_curl_kv(mut stream_cfg, "url", "$base_url/v1/spaces/stream/blocks")
+            expect_failure(
+                try {
+                    let _ = run_curl(stream_cfg.view_of(), 16)?
+                    0
+                },
+                "response_too_large",
+            )
+
+            .None
+        } catch {
+            ftypes.Failure { code } => .Some(code)
+        }
+
+        if run_err is .Some(_) {
+            let stop_cfg = std.bytes.Bytes.new()
+            push_curl_kv(mut stop_cfg, "request", "GET")
+            push_curl_kv(mut stop_cfg, "url", "$base_url/__stop")
+            let stopped = try {
+                let _ = run_curl(stop_cfg.view_of(), 1024)?
+                true
+            } catch {
+                ftypes.Failure { .. } => false
+            }
+            let _ = stopped
+        }
+
+        let res = std.sys.Thread.join(move server_thread)
+        if run_err is .Some(code) {
+            std.r#test.fail_msg("unexpected transport failure: $code")
+        }
+        assert res.handled == 19
+        assert res.provision_count == 3
+        assert !res.redirect_followed
+    }
+}

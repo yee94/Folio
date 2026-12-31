@@ -1,0 +1,1167 @@
+namespace folio_sql
+
+priv fn test_config(path: str, tables: str) -> ftypes.Config {
+    ftypes.Config {
+        scope: "test"
+        path: path.clone()
+        tables: tables.clone()
+        key: ""
+        token: ""
+        public_key: ""
+        private_key: ""
+        writers: []
+        mode: "peer"
+        url: ""
+    }
+}
+
+priv fn setup_db(path: str, init_sql: str) needs { Sqlite } fails { ftypes.Failure } {
+    let db = db_open_create(path)?
+    defer db_close_quiet(db)
+    db_exec(db, "PRAGMA foreign_keys = ON")?
+    if !init_sql.is_empty() {
+        db_exec(db, init_sql)?
+    }
+}
+
+priv fn exec_raw(path: str, sql: str) needs { Sqlite } fails { ftypes.Failure } {
+    let db = db_open_existing(path)?
+    defer db_close_quiet(db)
+    db_exec(db, "PRAGMA foreign_keys = ON")?
+    db_exec(db, sql)?
+}
+
+priv fn query_single_i64(path: str, sql: str) -> i64 needs { Sqlite } fails { ftypes.Failure } {
+    let db = db_open_existing(path)?
+    defer db_close_quiet(db)
+    let stmt = stmt_prepare(db, sql)?
+    defer stmt_finalize_quiet(stmt)
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_ROW {
+        fail sqlite_failure(db, "query_single_i64", rc)
+    }
+    Sqlite.column_int64(stmt, 0)
+}
+
+priv fn query_single_text(path: str, sql: str) -> str needs { Sqlite } fails { ftypes.Failure } {
+    let db = db_open_existing(path)?
+    defer db_close_quiet(db)
+    let stmt = stmt_prepare(db, sql)?
+    defer stmt_finalize_quiet(stmt)
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_ROW {
+        fail sqlite_failure(db, "query_single_text", rc)
+    }
+    stmt_read_text(stmt, 0)?
+}
+
+priv fn items_to_map(items: Vec<ftypes.Item>) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for i in 0u64..items.len() {
+        m.insert(items[i].key.clone(), items[i].value.clone())
+    }
+    m
+}
+
+priv fn items_equal(a: Vec<ftypes.Item>, b: Vec<ftypes.Item>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i].key != b[i].key || a[i].value != b[i].value {
+            return false
+        }
+    }
+    true
+}
+
+priv fn diff_to_changes(before: Vec<ftypes.Item>, after: Vec<ftypes.Item>) -> Vec<ftypes.Change> {
+    let before_map = items_to_map(before)
+    let after_map = items_to_map(after)
+    let out: Vec<ftypes.Change> = []
+    for i in 0u64..after.len() {
+        let k = after[i].key
+        let v = after[i].value
+        let unchanged = if before_map.get_view(k) is .Some(bv) { bv.to_owned() == v } else { false }
+        if !unchanged {
+            out.push(ftypes.Change { key: k.clone(), value: v.clone(), deleted: false })
+        }
+    }
+    for i in 0u64..before.len() {
+        let k = before[i].key
+        if !after_map.contains(k) {
+            out.push(ftypes.Change { key: k.clone(), value: "", deleted: true })
+        }
+    }
+    out
+}
+
+priv fn reconcile_three_way(
+    base: Vec<ftypes.Item>,
+    left: Vec<ftypes.Item>,
+    right: Vec<ftypes.Item>,
+) -> (Vec<ftypes.Item>, Vec<str>) {
+    let base_map = items_to_map(base)
+    let left_map = items_to_map(left)
+    let right_map = items_to_map(right)
+
+    let key_set: Set<str> = Set.new()
+    let all_keys: Vec<str> = []
+    for i in 0u64..base.len() {
+        if key_set.insert(base[i].key.clone()) {
+            all_keys.push(base[i].key.clone())
+        }
+    }
+    for i in 0u64..left.len() {
+        if key_set.insert(left[i].key.clone()) {
+            all_keys.push(left[i].key.clone())
+        }
+    }
+    for i in 0u64..right.len() {
+        if key_set.insert(right[i].key.clone()) {
+            all_keys.push(right[i].key.clone())
+        }
+    }
+    all_keys.sort_by { a, b => compare_code_units(a, b) }
+
+    let merged: Vec<ftypes.Item> = []
+    let conflicts: Vec<str> = []
+
+    for i in 0u64..all_keys.len() {
+        let k = all_keys[i]
+        let b_opt: Option<str> = if base_map.get_view(k) is .Some(v) { .Some(v.to_owned()) } else { .None }
+        let l_opt: Option<str> = if left_map.get_view(k) is .Some(v) { .Some(v.to_owned()) } else { .None }
+        let r_opt: Option<str> = if right_map.get_view(k) is .Some(v) { .Some(v.to_owned()) } else { .None }
+
+        let lr_eq = match l_opt {
+            .None => r_opt.is_none()
+            .Some(lv) => if r_opt is .Some(rv) { lv == rv } else { false }
+        }
+        if lr_eq {
+            if l_opt is .Some(lv) {
+                merged.push(ftypes.Item { key: k.clone(), value: lv })
+            }
+            continue
+        }
+
+        let lb_eq = match l_opt {
+            .None => b_opt.is_none()
+            .Some(lv) => if b_opt is .Some(bv) { lv == bv } else { false }
+        }
+        if lb_eq {
+            if r_opt is .Some(rv) {
+                merged.push(ftypes.Item { key: k.clone(), value: rv })
+            }
+            continue
+        }
+
+        let rb_eq = match r_opt {
+            .None => b_opt.is_none()
+            .Some(rv) => if b_opt is .Some(bv) { rv == bv } else { false }
+        }
+        if rb_eq {
+            if l_opt is .Some(lv) {
+                merged.push(ftypes.Item { key: k.clone(), value: lv })
+            }
+            continue
+        }
+
+        if l_opt is .Some(lv) {
+            if r_opt is .Some(rv) {
+                let b_str = if b_opt is .Some(bv) { bv } else { "" }
+                if merge(b_str, lv, rv) is .Some(mv) {
+                    merged.push(ftypes.Item { key: k.clone(), value: mv })
+                    continue
+                }
+            }
+        }
+        conflicts.push(k.clone())
+    }
+
+    (merged, conflicts)
+}
+
+test "scan apply and reopen persistence" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("folio-sql-basic-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("test.db")?
+        setup_db(path, """
+            CREATE TABLE items (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                count INTEGER NOT NULL
+            );
+        """)?
+
+        let tables = r#"[{"name":"items","keys":["id"],"columns":["id","title","count"]}]"#
+        let cfg = test_config(path, tables)
+
+        let empty = scan(cfg)?
+        assert empty.is_empty()
+
+        let k = encode_key("items", [SqlValue.Text("a1")])?
+        let v = encode_row("items", ["count", "id", "title"], [SqlValue.Int(7), SqlValue.Text("a1"), SqlValue.Text("Alpha")])?
+        apply(cfg, [ftypes.Change { key: k.clone(), value: v.clone(), deleted: false }])?
+
+        let first = scan(cfg)?
+        assert first.len() == 1
+        assert first[0].key == k
+        assert first[0].value == v
+
+        // Fresh call reopens DB from disk and sees persisted state
+        let second = scan(cfg)?
+        assert items_equal(first, second)
+    }
+}
+
+test "rejects nonexistent file invalid schemas sqlite_ tables duplicates and generated columns" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("folio-sql-schema-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let missing = dir.join("does-not-exist.db")?
+        assert (try scan(test_config(missing, "[]"))).is_err()
+        assert (try scan(test_config("", "[]"))).is_err()
+        let nul_path_bytes: Vec<u8> = [98, 97, 100, 0, 112, 97, 116, 104]
+        let nul_path = std.text.from_utf8(nul_path_bytes)?
+        assert (try scan(test_config(nul_path, "[]"))).is_err()
+
+        let path = dir.join("schema.db")?
+        setup_db(path, """
+            CREATE TABLE users (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                upper_name TEXT GENERATED ALWAYS AS (upper(name)) VIRTUAL,
+                name_len INT GENERATED ALWAYS AS (length(name)) STORED
+            );
+            CREATE VIEW user_view AS SELECT id, name FROM users;
+        """)?
+
+        let bad_tables: Vec<str> = [
+            "",
+            "not-json",
+            "{}",
+            r#"[{"name":"missing","keys":["id"],"columns":["id"]}]"#,
+            r#"[{"name":"user_view","keys":["id"],"columns":["id"]}]"#,
+            r#"[{"name":"sqlite_master","keys":["name"],"columns":["name"]}]"#,
+            r#"[{"name":"users","keys":["id"],"columns":["id"]},{"name":"users","keys":["id"],"columns":["id"]}]"#,
+            r#"[{"name":"users","keys":["id"],"columns":["id"]},{"name":"USERS","keys":["id"],"columns":["id"]}]"#,
+            r#"[{"name":"users","keys":[],"columns":["id"]}]"#,
+            r#"[{"name":"users","keys":["id"],"columns":[]}]"#,
+            r#"[{"name":"users","keys":["id"],"columns":["name"]}]"#,
+            r#"[{"name":"users","keys":["id","id"],"columns":["id","name"]}]"#,
+            r#"[{"name":"users","keys":["id"],"columns":["id","name","name"]}]"#,
+            r#"[{"name":"users","keys":["id"],"columns":["id","ghost"]}]"#,
+            r#"[{"name":"users","keys":["id"],"columns":["id","NAME"]}]"#,
+            r#"[{"name":"users","keys":["id"],"columns":["id","upper_name"]}]"#,
+            r#"[{"name":"users","keys":["id"],"columns":["id","name_len"]}]"#,
+        ]
+
+        for i in 0u64..bad_tables.len() {
+            let res = try scan(test_config(path, bad_tables[i]))
+            assert res.is_err()
+        }
+    }
+}
+
+test "allowlist never reads or erases unlisted tables or unselected local columns" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("folio-sql-allow-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("allow.db")?
+
+        setup_db(path, """
+            CREATE TABLE secrets (
+                k TEXT PRIMARY KEY,
+                token TEXT NOT NULL
+            );
+            INSERT INTO secrets VALUES ('api', 'super-secret-token');
+
+            CREATE TABLE docs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_key TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                local_draft_path TEXT DEFAULT '/tmp/default',
+                local_dirty INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO docs (doc_key, title, local_draft_path, local_dirty)
+            VALUES ('d1', 'Original', '/Users/me/draft1.md', 1);
+        """)?
+
+        let cfg = test_config(path, r#"[{"name":"docs","keys":["doc_key"],"columns":["doc_key","title"]}]"#)
+        let initial = scan(cfg)?
+        assert initial.len() == 1
+        assert initial[0].key == encode_key("docs", [SqlValue.Text("d1")])?
+        assert !initial[0].value.contains("super-secret-token")
+        assert !initial[0].value.contains("draft1.md")
+
+        let k1 = encode_key("docs", [SqlValue.Text("d1")])?
+        let k2 = encode_key("docs", [SqlValue.Text("d2")])?
+        apply(cfg, [
+            ftypes.Change { key: k1, value: encode_row("docs", ["doc_key", "title"], [SqlValue.Text("d1"), SqlValue.Text("Updated")])?, deleted: false },
+            ftypes.Change { key: k2, value: encode_row("docs", ["doc_key", "title"], [SqlValue.Text("d2"), SqlValue.Text("Second")])?, deleted: false },
+        ])?
+
+        // Attempting to touch unlisted table must fail
+        let bad_key = encode_key("secrets", [SqlValue.Text("api")])?
+        assert (try apply(cfg, [ftypes.Change { key: bad_key.clone(), value: "", deleted: true }])).is_err()
+        assert (try apply(cfg, [ftypes.Change {
+            key: bad_key,
+            value: encode_row("secrets", ["k", "token"], [SqlValue.Text("api"), SqlValue.Text("hacked")])?,
+            deleted: false
+        }])).is_err()
+
+        // Verify unlisted table and local unselected columns stayed intact
+        assert query_single_text(path, "SELECT token FROM secrets WHERE k = 'api'")? == "super-secret-token"
+        assert query_single_i64(path, "SELECT id FROM docs WHERE doc_key = 'd1'")? == 1
+        assert query_single_text(path, "SELECT title FROM docs WHERE doc_key = 'd1'")? == "Updated"
+        assert query_single_text(path, "SELECT local_draft_path FROM docs WHERE doc_key = 'd1'")? == "/Users/me/draft1.md"
+        assert query_single_i64(path, "SELECT local_dirty FROM docs WHERE doc_key = 'd1'")? == 1
+        assert query_single_text(path, "SELECT local_draft_path FROM docs WHERE doc_key = 'd2'")? == "/tmp/default"
+        assert query_single_i64(path, "SELECT local_dirty FROM docs WHERE doc_key = 'd2'")? == 0
+    }
+}
+
+test "safely handles special identifiers and SQL injection payloads" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("folio-sql-inject-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("inject.db")?
+
+        let weird_table = "weird \"table\"; DROP TABLE safe;--"
+        setup_db(path, """
+            CREATE TABLE safe (id TEXT PRIMARY KEY, val TEXT);
+            INSERT INTO safe VALUES ('s1', 'untouched');
+
+            CREATE TABLE "weird ""table""; DROP TABLE safe;--" (
+                "__proto__" TEXT PRIMARY KEY,
+                "constructor" TEXT,
+                "toString" INTEGER,
+                "col ""with"" quotes; --" BLOB
+            );
+        """)?
+
+        let tables = r#"[{"name":"weird \"table\"; DROP TABLE safe;--","keys":["__proto__"],"columns":["__proto__","constructor","toString","col \"with\" quotes; --"]}]"#
+        let cfg = test_config(path, tables)
+
+        let k = encode_key(weird_table, [SqlValue.Text("'; DROP TABLE safe; --")])?
+        let v = encode_row(
+            weird_table,
+            ["__proto__", "col \"with\" quotes; --", "constructor", "toString"],
+            [
+                SqlValue.Text("'; DROP TABLE safe; --"),
+                SqlValue.Blob([0u8, 255u8]),
+                SqlValue.Text("prototype-safe"),
+                SqlValue.Int(42),
+            ],
+        )?
+        apply(cfg, [ftypes.Change { key: k.clone(), value: v.clone(), deleted: false }])?
+        let scanned = scan(cfg)?
+        assert scanned.len() == 1
+        assert scanned[0].key == k
+        assert scanned[0].value == v
+
+        assert query_single_text(path, "SELECT val FROM safe WHERE id = 's1'")? == "untouched"
+    }
+}
+
+test "rejects malformed non-canonical mismatched or tampered changes before mutating DB" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("folio-sql-tamper-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tamper.db")?
+
+        setup_db(path, """
+            CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);
+            INSERT INTO kv VALUES ('keep', 'original');
+        """)?
+
+        let cfg = test_config(path, r#"[{"name":"kv","keys":["k"],"columns":["k","v"]}]"#)
+        let valid_key = encode_key("kv", [SqlValue.Text("new")])?
+        let valid_val = encode_row("kv", ["k", "v"], [SqlValue.Text("new"), SqlValue.Text("val")])?
+        let keep_key = encode_key("kv", [SqlValue.Text("keep")])?
+
+        let bad_batches: Vec<Vec<ftypes.Change>> = [
+            [ftypes.Change { key: "", value: "", deleted: true }],
+            [ftypes.Change { key: "not-json", value: "", deleted: true }],
+            [ftypes.Change { key: r#"[2,"kv",[["t","keep"]]]"#, value: "", deleted: true }],
+            [ftypes.Change { key: r#"[1, "kv", [["t","keep"]]]"#, value: "", deleted: true }],
+            [ftypes.Change { key: encode_key("kv", [SqlValue.Text("a"), SqlValue.Text("b")])?, value: "", deleted: true }],
+            [ftypes.Change { key: valid_key.clone(), value: encode_row("other", ["k", "v"], [SqlValue.Text("new"), SqlValue.Text("val")])?, deleted: false }],
+            [ftypes.Change { key: valid_key.clone(), value: encode_row("kv", ["k", "v"], [SqlValue.Text("different"), SqlValue.Text("val")])?, deleted: false }],
+            [ftypes.Change { key: valid_key.clone(), value: encode_row("kv", ["k"], [SqlValue.Text("new")])?, deleted: false }],
+            [ftypes.Change { key: valid_key.clone(), value: encode_row("kv", ["k", "v", "extra"], [SqlValue.Text("new"), SqlValue.Text("val"), SqlValue.Text("x")])?, deleted: false }],
+            [ftypes.Change { key: valid_key.clone(), value: r#"[1,"kv",[["v",["t","val"]],["k",["t","new"]]]]"#, deleted: false }],
+            [ftypes.Change { key: valid_key.clone(), value: r#"[1,"kv",[["k",["t","new"]],["v",["i","01"]]]]"#, deleted: false }],
+            [ftypes.Change { key: valid_key.clone(), value: r#"[1,"kv",[["k",["t","new"]],["v",["i","9223372036854775808"]]]]"#, deleted: false }],
+            [ftypes.Change { key: valid_key.clone(), value: r#"[1,"kv",[["k",["t","new"]],["v",["r","-0"]]]]"#, deleted: false }],
+            [ftypes.Change { key: valid_key.clone(), value: r#"[1,"kv",[["k",["t","new"]],["v",["r","1.0"]]]]"#, deleted: false }],
+            [ftypes.Change { key: valid_key.clone(), value: r#"[1,"kv",[["k",["t","new"]],["v",["r","NaN"]]]]"#, deleted: false }],
+            [ftypes.Change { key: valid_key.clone(), value: r#"[1,"kv",[["k",["t","new"]],["v",["r","inf"]]]]"#, deleted: false }],
+            [ftypes.Change { key: valid_key.clone(), value: r#"[1,"kv",[["k",["t","new"]],["v",["b","AB=="]]]]"#, deleted: false }],
+            [ftypes.Change { key: valid_key.clone(), value: r#"[1,"kv",[["k",["t","new"]],["v",["x","unknown"]]]]"#, deleted: false }],
+            [
+                ftypes.Change { key: valid_key.clone(), value: valid_val, deleted: false },
+                ftypes.Change { key: keep_key.clone(), value: "corrupt-row", deleted: false },
+            ],
+            [
+                ftypes.Change { key: keep_key.clone(), value: "corrupt-row", deleted: false },
+                ftypes.Change { key: keep_key.clone(), value: encode_row("kv", ["k", "v"], [SqlValue.Text("keep"), SqlValue.Text("updated")])?, deleted: false },
+            ],
+        ]
+
+        for i in 0u64..bad_batches.len() {
+            assert (try apply(cfg, bad_batches[i])).is_err()
+        }
+
+        let after = scan(cfg)?
+        assert after.len() == 1
+        assert after[0].key == keep_key
+        assert after[0].value == encode_row("kv", ["k", "v"], [SqlValue.Text("keep"), SqlValue.Text("original")])?
+    }
+}
+
+test "losslessly roundtrips all 5 SQLite storage classes and dynamic key types" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("folio-sql-types-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path_a = dir.join("a.db")?
+        let path_b = dir.join("b.db")?
+
+        let ddl = "CREATE TABLE poly (id INTEGER PRIMARY KEY, v BLOB);"
+        setup_db(path_a, ddl)?
+        setup_db(path_b, ddl)?
+
+        let text_with_nul_bytes: Vec<u8> = [
+            104, 101, 108, 108, 111, 0, 119, 111, 114, 108, 100, 10, 9, 34, 39, 92,
+            240, 159, 142, 137, 228, 184, 173, 230, 150, 135
+        ]
+        let special_text = std.text.from_utf8(text_with_nul_bytes)?
+
+        let values: Vec<SqlValue> = [
+            SqlValue.Null,
+            SqlValue.Int(0),
+            SqlValue.Int(1),
+            SqlValue.Int(-1),
+            SqlValue.Int(9007199254740993),
+            SqlValue.Int(9223372036854775807),
+            SqlValue.Int(-9223372036854775807 - 1),
+            SqlValue.Real(0.0),
+            SqlValue.Real(1.0),
+            SqlValue.Real(-1.0),
+            SqlValue.Real(1.5),
+            SqlValue.Real(3.141592653589793),
+            SqlValue.Real(5.0e-324),
+            SqlValue.Real(1.7976931348623157e308),
+            SqlValue.Real(1.0e20),
+            SqlValue.Real(1.0e21),
+            SqlValue.Real(1.0e-6),
+            SqlValue.Real(1.0e-7),
+            SqlValue.Real(1.0 / 0.0),
+            SqlValue.Real(-1.0 / 0.0),
+            SqlValue.Text(""),
+            SqlValue.Text("1"),
+            SqlValue.Text(special_text),
+            SqlValue.Blob([]),
+            SqlValue.Blob([0u8, 1u8, 127u8, 128u8, 254u8, 255u8]),
+            SqlValue.Blob([0x31u8]),
+        ]
+
+        // Insert directly into DB A using raw sqlite3 statements
+        let db = db_open_existing(path_a)?
+        defer db_close_quiet(db)
+        let ins = stmt_prepare(db, "INSERT INTO poly (id, v) VALUES (?, CASE ? WHEN 1 THEN CAST(? AS REAL) ELSE ? END)")?
+        defer stmt_finalize_quiet(ins)
+        for i in 0u64..values.len() {
+            stmt_reset_quiet(ins)
+            let _ = Sqlite.bind_int64(ins, 1, (i + 1).to_i64())
+            let _ = bind_value_triplet(db, ins, 2, values[i])?
+            assert Sqlite.step(ins) == SQLITE_DONE
+        }
+
+        let tables = r#"[{"name":"poly","keys":["id"],"columns":["v","id"]}]"#
+        let cfg_a = test_config(path_a, tables)
+        let cfg_b = test_config(path_b, tables)
+
+        let snap_a = scan(cfg_a)?
+        assert snap_a.len() == values.len()
+
+        let changes: Vec<ftypes.Change> = []
+        for i in 0u64..snap_a.len() {
+            changes.push(ftypes.Change { key: snap_a[i].key.clone(), value: snap_a[i].value.clone(), deleted: false })
+        }
+        apply(cfg_b, changes)?
+        let snap_b = scan(cfg_b)?
+        assert items_equal(snap_a, snap_b)
+
+        // Verify exact SQLite storage class for every row in B (1 vs 1.0 vs "1" vs BLOB("1"))
+        let db_b = db_open_existing(path_b)?
+        defer db_close_quiet(db_b)
+        let sel = stmt_prepare(db_b, "SELECT id, typeof(v) FROM poly ORDER BY id")?
+        defer stmt_finalize_quiet(sel)
+        for i in 0u64..values.len() {
+            assert Sqlite.step(sel) == SQLITE_ROW
+            assert Sqlite.column_int64(sel, 0) == (i + 1).to_i64()
+            let got_type = stmt_read_text(sel, 1)?
+            assert got_type == sqlite_type_of(values[i])
+        }
+        assert Sqlite.step(sel) == SQLITE_DONE
+
+        // Verify dynamic-typed key distinguishes int 1 vs real 1.0 vs text "1" vs blob 0x31
+        let dyn_path = dir.join("dyn.db")?
+        setup_db(dyn_path, "CREATE TABLE dyn_key (k BLOB, label TEXT);")?
+        exec_raw(dyn_path, """
+            INSERT INTO dyn_key VALUES (1, 'int-one');
+            INSERT INTO dyn_key VALUES (CAST(1 AS REAL), 'real-one');
+            INSERT INTO dyn_key VALUES ('1', 'text-one');
+            INSERT INTO dyn_key VALUES (X'31', 'blob-one');
+        """)?
+        let dyn_cfg = test_config(dyn_path, r#"[{"name":"dyn_key","keys":["k"],"columns":["k","label"]}]"#)
+        let dyn_snap = scan(dyn_cfg)?
+        assert dyn_snap.len() == 4
+
+        let k_real = encode_key("dyn_key", [SqlValue.Real(1.0)])?
+        let v_real_upd = encode_row("dyn_key", ["k", "label"], [SqlValue.Real(1.0), SqlValue.Text("real-one-updated")])?
+        apply(dyn_cfg, [ftypes.Change { key: k_real.clone(), value: v_real_upd.clone(), deleted: false }])?
+
+        let after_map = items_to_map(scan(dyn_cfg)?)
+        assert after_map.len() == 4
+        assert after_map.get(encode_key("dyn_key", [SqlValue.Int(1)])?)? == encode_row("dyn_key", ["k", "label"], [SqlValue.Int(1), SqlValue.Text("int-one")])?
+        assert after_map.get(k_real)? == v_real_upd
+        assert after_map.get(encode_key("dyn_key", [SqlValue.Text("1")])?)? == encode_row("dyn_key", ["k", "label"], [SqlValue.Text("1"), SqlValue.Text("text-one")])?
+        assert after_map.get(encode_key("dyn_key", [SqlValue.Blob([0x31u8])])?)? == encode_row("dyn_key", ["k", "label"], [SqlValue.Blob([0x31u8]), SqlValue.Text("blob-one")])?
+    }
+}
+
+test "format_real matches canonical ES262 representation" {
+    assert format_real(0.0)? == "0"
+    assert format_real(-0.0)? == "0"
+    assert format_real(1.0)? == "1"
+    assert format_real(-1.0)? == "-1"
+    assert format_real(100.0)? == "100"
+    assert format_real(1.5)? == "1.5"
+    assert format_real(0.0042)? == "0.0042"
+    assert format_real(1.0e20)? == "100000000000000000000"
+    assert format_real(1.0e21)? == "1e+21"
+    assert format_real(1.0e-6)? == "0.000001"
+    assert format_real(1.0e-7)? == "1e-7"
+    assert format_real(5.0e-324)? == "5e-324"
+    assert format_real(1.7976931348623157e308)? == "1.7976931348623157e+308"
+    assert format_real(1.0 / 0.0)? == "Infinity"
+    assert format_real(-1.0 / 0.0)? == "-Infinity"
+    assert (try format_real(0.0 / 0.0)).is_err()
+}
+
+test "scan output is deterministic regardless of insertion table or column order" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("folio-sql-det-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p1 = dir.join("d1.db")?
+        let p2 = dir.join("d2.db")?
+        let ddl = """
+            CREATE TABLE b_tbl (k TEXT PRIMARY KEY, z TEXT, a INTEGER);
+            CREATE TABLE a_tbl (k TEXT PRIMARY KEY, y TEXT, x INTEGER);
+        """
+        setup_db(p1, ddl)?
+        setup_db(p2, ddl)?
+
+        exec_raw(p1, """
+            INSERT INTO b_tbl VALUES ('k2', 'v2', 2), ('k1', 'v1', 1);
+            INSERT INTO a_tbl VALUES ('m2', 'w2', 20), ('m1', 'w1', 10);
+        """)?
+        exec_raw(p2, """
+            INSERT INTO a_tbl VALUES ('m1', 'w1', 10), ('m2', 'w2', 20);
+            INSERT INTO b_tbl VALUES ('k1', 'v1', 1), ('k2', 'v2', 2);
+        """)?
+
+        let t1 = r#"[{"name":"b_tbl","keys":["k"],"columns":["z","k","a"]},{"name":"a_tbl","keys":["k"],"columns":["y","x","k"]}]"#
+        let t2 = r#"[{"name":"a_tbl","keys":["k"],"columns":["k","x","y"]},{"name":"b_tbl","keys":["k"],"columns":["a","k","z"]}]"#
+
+        let s1 = scan(test_config(p1, t1))?
+        let s2 = scan(test_config(p2, t2))?
+        assert items_equal(s1, s2)
+        assert s1.len() == 4
+    }
+}
+
+test "supports STRICT and WITHOUT ROWID tables" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("folio-sql-strict-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("strict.db")?
+        setup_db(path, """
+            CREATE TABLE strict_items (
+                id TEXT PRIMARY KEY,
+                qty INT NOT NULL,
+                price REAL NOT NULL,
+                raw BLOB,
+                extra ANY
+            ) STRICT;
+
+            CREATE TABLE kv_compact (
+                ns TEXT NOT NULL,
+                k TEXT NOT NULL,
+                v TEXT,
+                PRIMARY KEY (ns, k)
+            ) WITHOUT ROWID;
+        """)?
+
+        let tables = r#"[{"name":"strict_items","keys":["id"],"columns":["id","qty","price","raw","extra"]},{"name":"kv_compact","keys":["ns","k"],"columns":["ns","k","v"]}]"#
+        let cfg = test_config(path, tables)
+
+        let sk = encode_key("strict_items", [SqlValue.Text("sku-1")])?
+        let sv = encode_row(
+            "strict_items",
+            ["extra", "id", "price", "qty", "raw"],
+            [SqlValue.Int(1234567890123456789), SqlValue.Text("sku-1"), SqlValue.Real(10.0), SqlValue.Int(5), SqlValue.Blob([9u8, 8u8, 7u8])],
+        )?
+        let ck = encode_key("kv_compact", [SqlValue.Text("app"), SqlValue.Text("theme")])?
+        let cv = encode_row("kv_compact", ["k", "ns", "v"], [SqlValue.Text("theme"), SqlValue.Text("app"), SqlValue.Text("dark")])?
+
+        apply(cfg, [
+            ftypes.Change { key: sk.clone(), value: sv.clone(), deleted: false },
+            ftypes.Change { key: ck.clone(), value: cv.clone(), deleted: false },
+        ])?
+
+        let out = scan(cfg)?
+        assert out.len() == 2
+        assert out[0].key == ck
+        assert out[0].value == cv
+        assert out[1].key == sk
+        assert out[1].value == sv
+    }
+}
+
+test "handles out-of-order multi-level FK inserts deletes self-ref and mutual cycles atomically" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("folio-sql-fk-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("fk.db")?
+
+        setup_db(path, """
+            CREATE TABLE orgs (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+            CREATE TABLE projects (
+                id TEXT PRIMARY KEY,
+                org_id TEXT NOT NULL REFERENCES orgs(id),
+                title TEXT NOT NULL
+            );
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                parent_task_id TEXT REFERENCES tasks(id),
+                summary TEXT NOT NULL
+            );
+            CREATE TABLE alpha (id TEXT PRIMARY KEY, beta_id TEXT REFERENCES beta(id));
+            CREATE TABLE beta (id TEXT PRIMARY KEY, alpha_id TEXT REFERENCES alpha(id));
+        """)?
+
+        let tables = r#"[{"name":"tasks","keys":["id"],"columns":["id","project_id","parent_task_id","summary"]},{"name":"projects","keys":["id"],"columns":["id","org_id","title"]},{"name":"orgs","keys":["id"],"columns":["id","name"]},{"name":"alpha","keys":["id"],"columns":["id","beta_id"]},{"name":"beta","keys":["id"],"columns":["id","alpha_id"]}]"#
+        let cfg = test_config(path, tables)
+
+        apply(cfg, [
+            ftypes.Change {
+                key: encode_key("tasks", [SqlValue.Text("t2")])?,
+                value: encode_row("tasks", ["id", "parent_task_id", "project_id", "summary"], [SqlValue.Text("t2"), SqlValue.Text("t1"), SqlValue.Text("p1"), SqlValue.Text("Subtask")])?,
+                deleted: false,
+            },
+            ftypes.Change {
+                key: encode_key("tasks", [SqlValue.Text("t1")])?,
+                value: encode_row("tasks", ["id", "parent_task_id", "project_id", "summary"], [SqlValue.Text("t1"), SqlValue.Text("t2"), SqlValue.Text("p1"), SqlValue.Text("Root cycle")])?,
+                deleted: false,
+            },
+            ftypes.Change {
+                key: encode_key("projects", [SqlValue.Text("p1")])?,
+                value: encode_row("projects", ["id", "org_id", "title"], [SqlValue.Text("p1"), SqlValue.Text("o1"), SqlValue.Text("Folio")])?,
+                deleted: false,
+            },
+            ftypes.Change {
+                key: encode_key("orgs", [SqlValue.Text("o1")])?,
+                value: encode_row("orgs", ["id", "name"], [SqlValue.Text("o1"), SqlValue.Text("Acme")])?,
+                deleted: false,
+            },
+            ftypes.Change {
+                key: encode_key("alpha", [SqlValue.Text("a1")])?,
+                value: encode_row("alpha", ["beta_id", "id"], [SqlValue.Text("b1"), SqlValue.Text("a1")])?,
+                deleted: false,
+            },
+            ftypes.Change {
+                key: encode_key("beta", [SqlValue.Text("b1")])?,
+                value: encode_row("beta", ["alpha_id", "id"], [SqlValue.Text("a1"), SqlValue.Text("b1")])?,
+                deleted: false,
+            },
+        ])?
+
+        assert scan(cfg)?.len() == 6
+
+        // Delete parent before child in input order
+        apply(cfg, [
+            ftypes.Change { key: encode_key("orgs", [SqlValue.Text("o1")])?, value: "", deleted: true },
+            ftypes.Change { key: encode_key("projects", [SqlValue.Text("p1")])?, value: "", deleted: true },
+            ftypes.Change { key: encode_key("tasks", [SqlValue.Text("t1")])?, value: "", deleted: true },
+            ftypes.Change { key: encode_key("tasks", [SqlValue.Text("t2")])?, value: "", deleted: true },
+            ftypes.Change { key: encode_key("alpha", [SqlValue.Text("a1")])?, value: "", deleted: true },
+            ftypes.Change { key: encode_key("beta", [SqlValue.Text("b1")])?, value: "", deleted: true },
+        ])?
+
+        assert scan(cfg)?.is_empty()
+    }
+}
+
+test "preserves child unselected columns when reparenting under ON DELETE CASCADE" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("folio-sql-cascade-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("cascade.db")?
+
+        setup_db(path, """
+            CREATE TABLE folders (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+            CREATE TABLE notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                note_uid TEXT NOT NULL UNIQUE,
+                folder_id TEXT NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+                body TEXT NOT NULL,
+                local_cursor_pos INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO folders VALUES ('f_old', 'Old Folder');
+            INSERT INTO notes (note_uid, folder_id, body, local_cursor_pos)
+            VALUES ('n1', 'f_old', 'Hello', 128);
+        """)?
+
+        let tables = r#"[{"name":"folders","keys":["id"],"columns":["id","name"]},{"name":"notes","keys":["note_uid"],"columns":["note_uid","folder_id","body"]}]"#
+        let cfg = test_config(path, tables)
+
+        apply(cfg, [
+            ftypes.Change { key: encode_key("folders", [SqlValue.Text("f_old")])?, value: "", deleted: true },
+            ftypes.Change {
+                key: encode_key("folders", [SqlValue.Text("f_new")])?,
+                value: encode_row("folders", ["id", "name"], [SqlValue.Text("f_new"), SqlValue.Text("New Folder")])?,
+                deleted: false,
+            },
+            ftypes.Change {
+                key: encode_key("notes", [SqlValue.Text("n1")])?,
+                value: encode_row("notes", ["body", "folder_id", "note_uid"], [SqlValue.Text("Hello moved"), SqlValue.Text("f_new"), SqlValue.Text("n1")])?,
+                deleted: false,
+            },
+        ])?
+
+        assert query_single_text(path, "SELECT id FROM folders")? == "f_new"
+        assert query_single_i64(path, "SELECT id FROM notes WHERE note_uid = 'n1'")? == 1
+        assert query_single_text(path, "SELECT folder_id FROM notes WHERE note_uid = 'n1'")? == "f_new"
+        assert query_single_text(path, "SELECT body FROM notes WHERE note_uid = 'n1'")? == "Hello moved"
+        assert query_single_i64(path, "SELECT local_cursor_pos FROM notes WHERE note_uid = 'n1'")? == 128
+    }
+}
+
+test "handles UNIQUE value reuse on delete+update and chained reassignment" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("folio-sql-unique-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("unique.db")?
+
+        setup_db(path, """
+            CREATE TABLE pages (
+                id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL UNIQUE
+            );
+            INSERT INTO pages VALUES ('p1', 'home'), ('p2', 'about'), ('p3', 'blog');
+        """)?
+
+        let cfg = test_config(path, r#"[{"name":"pages","keys":["id"],"columns":["id","slug"]}]"#)
+
+        apply(cfg, [
+            ftypes.Change { key: encode_key("pages", [SqlValue.Text("p1")])?, value: "", deleted: true },
+            ftypes.Change { key: encode_key("pages", [SqlValue.Text("p2")])?, value: encode_row("pages", ["id", "slug"], [SqlValue.Text("p2"), SqlValue.Text("home")])?, deleted: false },
+            ftypes.Change { key: encode_key("pages", [SqlValue.Text("p3")])?, value: encode_row("pages", ["id", "slug"], [SqlValue.Text("p3"), SqlValue.Text("about")])?, deleted: false },
+        ])?
+
+        let mid = items_to_map(scan(cfg)?)
+        assert mid.len() == 2
+        assert mid.get(encode_key("pages", [SqlValue.Text("p2")])?)? == encode_row("pages", ["id", "slug"], [SqlValue.Text("p2"), SqlValue.Text("home")])?
+        assert mid.get(encode_key("pages", [SqlValue.Text("p3")])?)? == encode_row("pages", ["id", "slug"], [SqlValue.Text("p3"), SqlValue.Text("about")])?
+
+        // Chained reassignment without deletes
+        apply(cfg, [
+            ftypes.Change { key: encode_key("pages", [SqlValue.Text("p2")])?, value: encode_row("pages", ["id", "slug"], [SqlValue.Text("p2"), SqlValue.Text("about")])?, deleted: false },
+            ftypes.Change { key: encode_key("pages", [SqlValue.Text("p3")])?, value: encode_row("pages", ["id", "slug"], [SqlValue.Text("p3"), SqlValue.Text("archive")])?, deleted: false },
+        ])?
+
+        let end = items_to_map(scan(cfg)?)
+        assert end.get(encode_key("pages", [SqlValue.Text("p2")])?)? == encode_row("pages", ["id", "slug"], [SqlValue.Text("p2"), SqlValue.Text("about")])?
+        assert end.get(encode_key("pages", [SqlValue.Text("p3")])?)? == encode_row("pages", ["id", "slug"], [SqlValue.Text("p3"), SqlValue.Text("archive")])?
+    }
+}
+
+test "rolls back entire transaction on FK CHECK UNIQUE and unselected NOT NULL violations" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("folio-sql-rollback-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("rollback.db")?
+
+        setup_db(path, """
+            CREATE TABLE parents (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+            CREATE TABLE children (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT NOT NULL REFERENCES parents(id),
+                score INTEGER NOT NULL CHECK (score >= 0)
+            );
+            CREATE TABLE strict_local (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL,
+                local_required TEXT NOT NULL
+            );
+            INSERT INTO parents VALUES ('p1', 'One');
+            INSERT INTO children VALUES ('c1', 'p1', 10);
+            INSERT INTO strict_local VALUES ('e1', 'v1', 'must-stay');
+        """)?
+
+        let tables = r#"[{"name":"parents","keys":["id"],"columns":["id","name"]},{"name":"children","keys":["id"],"columns":["id","parent_id","score"]},{"name":"strict_local","keys":["k"],"columns":["k","v"]}]"#
+        let cfg = test_config(path, tables)
+        let before = scan(cfg)?
+
+        // 1. FK violation -> full rollback
+        let fk_res = try apply(cfg, [
+            ftypes.Change { key: encode_key("parents", [SqlValue.Text("p2")])?, value: encode_row("parents", ["id", "name"], [SqlValue.Text("p2"), SqlValue.Text("Two")])?, deleted: false },
+            ftypes.Change { key: encode_key("children", [SqlValue.Text("c_bad")])?, value: encode_row("children", ["id", "parent_id", "score"], [SqlValue.Text("c_bad"), SqlValue.Text("missing_parent"), SqlValue.Int(5)])?, deleted: false },
+        ])
+        assert fk_res.is_err()
+        assert items_equal(scan(cfg)?, before)
+
+        // 2. CHECK violation -> full rollback
+        let chk_res = try apply(cfg, [
+            ftypes.Change { key: encode_key("parents", [SqlValue.Text("p2")])?, value: encode_row("parents", ["id", "name"], [SqlValue.Text("p2"), SqlValue.Text("Two")])?, deleted: false },
+            ftypes.Change { key: encode_key("children", [SqlValue.Text("c1")])?, value: encode_row("children", ["id", "parent_id", "score"], [SqlValue.Text("c1"), SqlValue.Text("p1"), SqlValue.Int(-1)])?, deleted: false },
+        ])
+        assert chk_res.is_err()
+        assert items_equal(scan(cfg)?, before)
+
+        // 3. UNIQUE violation -> full rollback
+        let uniq_res = try apply(cfg, [
+            ftypes.Change { key: encode_key("parents", [SqlValue.Text("p2")])?, value: encode_row("parents", ["id", "name"], [SqlValue.Text("p2"), SqlValue.Text("One")])?, deleted: false },
+        ])
+        assert uniq_res.is_err()
+        assert items_equal(scan(cfg)?, before)
+
+        // 4. UPDATE on existing row with unselected NOT NULL succeeds, INSERT rolls back
+        apply(cfg, [
+            ftypes.Change { key: encode_key("strict_local", [SqlValue.Text("e1")])?, value: encode_row("strict_local", ["k", "v"], [SqlValue.Text("e1"), SqlValue.Text("v2")])?, deleted: false },
+        ])?
+        let after_upd = scan(cfg)?
+
+        let nn_res = try apply(cfg, [
+            ftypes.Change { key: encode_key("strict_local", [SqlValue.Text("e1")])?, value: encode_row("strict_local", ["k", "v"], [SqlValue.Text("e1"), SqlValue.Text("v3")])?, deleted: false },
+            ftypes.Change { key: encode_key("strict_local", [SqlValue.Text("e2")])?, value: encode_row("strict_local", ["k", "v"], [SqlValue.Text("e2"), SqlValue.Text("new")])?, deleted: false },
+        ])
+        assert nn_res.is_err()
+        assert items_equal(scan(cfg)?, after_upd)
+        assert query_single_text(path, "SELECT local_required FROM strict_local WHERE k = 'e1'")? == "must-stay"
+    }
+}
+
+test "composite natural keys with NULLs all-key join tables duplicate guards and LWW batch collapse" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("folio-sql-natkey-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("natkey.db")?
+
+        setup_db(path, """
+            CREATE TABLE events (
+                local_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                event_key TEXT NOT NULL,
+                event_hash TEXT,
+                payload TEXT
+            );
+            CREATE TABLE links (
+                a TEXT NOT NULL,
+                b TEXT NOT NULL,
+                PRIMARY KEY (a, b)
+            );
+            CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);
+        """)?
+
+        let tables = r#"[{"name":"events","keys":["source","event_key","event_hash"],"columns":["source","event_key","event_hash","payload"]},{"name":"links","keys":["a","b"],"columns":["a","b"]},{"name":"kv","keys":["k"],"columns":["k","v"]}]"#
+        let cfg = test_config(path, tables)
+
+        let k_null = encode_key("events", [SqlValue.Text("claude"), SqlValue.Text("turn:1"), SqlValue.Null])?
+        let k_hash = encode_key("events", [SqlValue.Text("claude"), SqlValue.Text("turn:1"), SqlValue.Text("sha256-abc")])?
+        let k_link = encode_key("links", [SqlValue.Text("m1"), SqlValue.Text("s1")])?
+
+        apply(cfg, [
+            ftypes.Change { key: k_null.clone(), value: encode_row("events", ["event_hash", "event_key", "payload", "source"], [SqlValue.Null, SqlValue.Text("turn:1"), SqlValue.Text("inline-body"), SqlValue.Text("claude")])?, deleted: false },
+            ftypes.Change { key: k_hash.clone(), value: encode_row("events", ["event_hash", "event_key", "payload", "source"], [SqlValue.Text("sha256-abc"), SqlValue.Text("turn:1"), SqlValue.Text("hashed-body"), SqlValue.Text("claude")])?, deleted: false },
+            ftypes.Change { key: k_link.clone(), value: encode_row("links", ["a", "b"], [SqlValue.Text("m1"), SqlValue.Text("s1")])?, deleted: false },
+        ])?
+
+        // Update NULL-keyed row & re-apply all-key join table (idempotent no-op)
+        apply(cfg, [
+            ftypes.Change { key: k_null.clone(), value: encode_row("events", ["event_hash", "event_key", "payload", "source"], [SqlValue.Null, SqlValue.Text("turn:1"), SqlValue.Text("inline-body-v2"), SqlValue.Text("claude")])?, deleted: false },
+            ftypes.Change { key: k_link.clone(), value: encode_row("links", ["a", "b"], [SqlValue.Text("m1"), SqlValue.Text("s1")])?, deleted: false },
+        ])?
+
+        // Delete all-key row + idempotent delete of non-existent key + LWW collapse in same batch
+        let kv1 = encode_key("kv", [SqlValue.Text("k1")])?
+        let kv2 = encode_key("kv", [SqlValue.Text("k2")])?
+        apply(cfg, [
+            ftypes.Change { key: k_link.clone(), value: "", deleted: true },
+            ftypes.Change { key: encode_key("links", [SqlValue.Text("nonexistent"), SqlValue.Text("row")])?, value: "", deleted: true },
+            ftypes.Change { key: kv1.clone(), value: encode_row("kv", ["k", "v"], [SqlValue.Text("k1"), SqlValue.Text("first")])?, deleted: false },
+            ftypes.Change { key: kv1.clone(), value: encode_row("kv", ["k", "v"], [SqlValue.Text("k1"), SqlValue.Text("second")])?, deleted: false },
+            ftypes.Change { key: kv2.clone(), value: encode_row("kv", ["k", "v"], [SqlValue.Text("k2"), SqlValue.Text("temp")])?, deleted: false },
+            ftypes.Change { key: kv2.clone(), value: "", deleted: true },
+        ])?
+
+        let snap_map = items_to_map(scan(cfg)?)
+        assert !snap_map.contains(k_link)
+        assert !snap_map.contains(kv2)
+        assert snap_map.get(kv1)? == encode_row("kv", ["k", "v"], [SqlValue.Text("k1"), SqlValue.Text("second")])?
+        assert snap_map.get(k_null)? == encode_row("events", ["event_hash", "event_key", "payload", "source"], [SqlValue.Null, SqlValue.Text("turn:1"), SqlValue.Text("inline-body-v2"), SqlValue.Text("claude")])?
+        assert snap_map.get(k_hash)? == encode_row("events", ["event_hash", "event_key", "payload", "source"], [SqlValue.Text("sha256-abc"), SqlValue.Text("turn:1"), SqlValue.Text("hashed-body"), SqlValue.Text("claude")])?
+
+        // Inject duplicate natural key via raw SQL -> scan and apply must detect and fail safely
+        exec_raw(path, "INSERT INTO events (source, event_key, event_hash, payload) VALUES ('claude', 'turn:1', NULL, 'dup');")?
+        assert (try scan(cfg)).is_err()
+        assert (try apply(cfg, [
+            ftypes.Change { key: k_null, value: encode_row("events", ["event_hash", "event_key", "payload", "source"], [SqlValue.Null, SqlValue.Text("turn:1"), SqlValue.Text("fail"), SqlValue.Text("claude")])?, deleted: false },
+        ])).is_err()
+    }
+}
+
+test "pure column-level three-way merge" {
+    let cols: Vec<str> = ["count", "id", "payload", "score", "title"]
+    let base = encode_row("records", cols, [SqlValue.Int(10), SqlValue.Text("r1"), SqlValue.Blob([1u8, 2u8]), SqlValue.Real(1.0), SqlValue.Text("Init")])?
+    let left = encode_row("records", cols, [SqlValue.Int(10), SqlValue.Text("r1"), SqlValue.Blob([1u8, 2u8]), SqlValue.Real(2.5), SqlValue.Text("Left Title")])?
+    let right = encode_row("records", cols, [SqlValue.Int(99), SqlValue.Text("r1"), SqlValue.Blob([3u8, 4u8, 5u8]), SqlValue.Real(1.0), SqlValue.Text("Init")])?
+
+    // Disjoint edits
+    let expected_merged = encode_row("records", cols, [SqlValue.Int(99), SqlValue.Text("r1"), SqlValue.Blob([3u8, 4u8, 5u8]), SqlValue.Real(2.5), SqlValue.Text("Left Title")])?
+    assert merge(base, left, right) == .Some(expected_merged)
+
+    // Identical concurrent edit on same column + disjoint edit on another
+    let left_same = encode_row("records", cols, [SqlValue.Int(42), SqlValue.Text("r1"), SqlValue.Blob([1u8, 2u8]), SqlValue.Real(1.0), SqlValue.Text("Same")])?
+    let right_same = encode_row("records", cols, [SqlValue.Int(42), SqlValue.Text("r1"), SqlValue.Blob([1u8, 2u8]), SqlValue.Real(3.0), SqlValue.Text("Same")])?
+    assert merge(base, left_same, right_same) == .Some(right_same.clone())
+
+    // Conflicting edit on same column
+    let right_conflict = encode_row("records", cols, [SqlValue.Int(10), SqlValue.Text("r1"), SqlValue.Blob([1u8, 2u8]), SqlValue.Real(1.0), SqlValue.Text("Right Title")])?
+    assert merge(base, left, right_conflict).is_none()
+
+    // Type-sensitive conflict: int 1 vs real 1.0 vs text "1"
+    let base_dyn = encode_row("records", cols, [SqlValue.Int(1), SqlValue.Text("r1"), SqlValue.Null, SqlValue.Real(1.0), SqlValue.Text("1")])?
+    let left_real = encode_row("records", cols, [SqlValue.Real(1.0), SqlValue.Text("r1"), SqlValue.Null, SqlValue.Real(1.0), SqlValue.Text("1")])?
+    let right_text = encode_row("records", cols, [SqlValue.Text("1"), SqlValue.Text("r1"), SqlValue.Null, SqlValue.Real(1.0), SqlValue.Text("1")])?
+    assert merge(base_dyn, left_real, base_dyn) == .Some(left_real.clone())
+    assert merge(base_dyn, left_real, right_text).is_none()
+
+    // Convergent concurrent insert with empty base
+    assert merge("", left, left) == .Some(left.clone())
+    assert merge("", left, right).is_none()
+
+    // Delete vs edit -> conflict
+    assert merge(base, "", right).is_none()
+    assert merge(base, left, "").is_none()
+
+    // Malformed / table mismatch / column mismatch -> None
+    assert merge(base, "not-valid", right).is_none()
+    let other_table = encode_row("other", cols, [SqlValue.Int(10), SqlValue.Text("r1"), SqlValue.Null, SqlValue.Real(1.0), SqlValue.Text("Init")])?
+    assert merge(base, other_table, right).is_none()
+    let fewer_cols = encode_row("records", ["id"], [SqlValue.Text("r1")])?
+    assert merge(base, fewer_cols, right).is_none()
+}
+
+test "empty allowlist and empty apply batch" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("folio-sql-empty-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("empty.db")?
+        setup_db(path, "CREATE TABLE untouched (id TEXT PRIMARY KEY);")?
+
+        let cfg = test_config(path, "[]")
+        assert scan(cfg)?.is_empty()
+        apply(cfg, [])?
+        assert scan(cfg)?.is_empty()
+    }
+}
+
+test "runmark-like multi-host dedup out-of-order FK sync and column merge convergence" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("folio-sql-runmark-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let runmark_schema = """
+            CREATE TABLE local_credentials (
+                host_id TEXT PRIMARY KEY,
+                private_key_pem TEXT NOT NULL
+            );
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                agent_key TEXT NOT NULL,
+                title TEXT,
+                started_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                cost_residual_usd REAL NOT NULL DEFAULT 0.0,
+                local_cache_path TEXT DEFAULT ''
+            );
+            CREATE TABLE turns (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                model TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL,
+                cost_usd REAL NOT NULL
+            );
+            CREATE TABLE tool_calls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                call_id TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                input_json TEXT NOT NULL,
+                output_text TEXT,
+                payload_blob BLOB,
+                latency_ms INTEGER,
+                local_synced_at INTEGER DEFAULT 0,
+                UNIQUE(session_id, call_id)
+            );
+            CREATE TABLE ingest_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                event_key TEXT NOT NULL,
+                event_hash TEXT,
+                event_json TEXT NOT NULL,
+                ingested_host TEXT NOT NULL DEFAULT 'synced'
+            );
+            CREATE TABLE memories (
+                id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                name TEXT NOT NULL,
+                body TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                forgotten_sequence INTEGER
+            );
+            CREATE TABLE memory_sources (
+                memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                source_message_id TEXT NOT NULL,
+                PRIMARY KEY (memory_id, revision)
+            );
+            CREATE TABLE matter_sessions (
+                matter_id TEXT NOT NULL,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                PRIMARY KEY (matter_id, session_id)
+            );
+        """
+
+        // Child tables intentionally declared before parent tables
+        let runmark_tables = r#"[{"name":"matter_sessions","keys":["matter_id","session_id"],"columns":["matter_id","session_id"]},{"name":"memory_sources","keys":["memory_id","revision"],"columns":["memory_id","revision","source_message_id"]},{"name":"tool_calls","keys":["session_id","call_id"],"columns":["session_id","call_id","tool_name","status","input_json","output_text","payload_blob","latency_ms"]},{"name":"turns","keys":["id"],"columns":["id","session_id","model","input_tokens","output_tokens","total_tokens","cost_usd"]},{"name":"ingest_events","keys":["source","event_key","event_hash"],"columns":["source","event_key","event_hash","event_json"]},{"name":"memories","keys":["id"],"columns":["id","scope","name","body","revision"]},{"name":"sessions","keys":["id"],"columns":["id","project_id","agent_key","title","started_at","updated_at","cost_residual_usd"]}]"#
+
+        let laptop_path = dir.join("laptop.db")?
+        let desktop_path = dir.join("desktop.db")?
+        let server_path = dir.join("server.db")?
+
+        setup_db(laptop_path, runmark_schema)?
+        setup_db(desktop_path, runmark_schema)?
+        setup_db(server_path, runmark_schema)?
+
+        exec_raw(laptop_path, "INSERT INTO local_credentials VALUES ('laptop', 'PRIVATE-KEY-laptop');")?
+        exec_raw(desktop_path, "INSERT INTO local_credentials VALUES ('desktop', 'PRIVATE-KEY-desktop');")?
+        exec_raw(server_path, "INSERT INTO local_credentials VALUES ('server', 'PRIVATE-KEY-server');")?
+
+        // Seed laptop with initial Runmark data
+        exec_raw(laptop_path, """
+            INSERT INTO sessions (id, project_id, agent_key, title, started_at, updated_at, cost_residual_usd, local_cache_path)
+            VALUES ('ses_001', 'proj_folio', 'opencode/general', 'Initial session', 1735600000000, 1735600001000, CAST(0.0 AS REAL), '/laptop/cache/ses_001');
+            INSERT INTO turns (id, session_id, model, input_tokens, output_tokens, total_tokens, cost_usd)
+            VALUES ('turn_001', 'ses_001', 'gemini-4-neon', 1200, 350, 1550, CAST(0.0042 AS REAL));
+            INSERT INTO tool_calls (session_id, call_id, tool_name, status, input_json, output_text, payload_blob, latency_ms, local_synced_at)
+            VALUES ('ses_001', 'call_99', 'shell', 'running', '{"cmd":"blood test"}', NULL, NULL, NULL, 111);
+            INSERT INTO ingest_events (source, event_key, event_hash, event_json, ingested_host)
+            VALUES ('opencode', 'turn:turn_001', NULL, '{"tokens":1550}', 'laptop');
+            INSERT INTO ingest_events (source, event_key, event_hash, event_json, ingested_host)
+            VALUES ('opencode', 'tool:ses_001:call_99', 'h_abc123', '{"tool":"shell"}', 'laptop');
+            INSERT INTO memories (id, scope, name, body, revision, forgotten_sequence)
+            VALUES ('mem_1', 'project', 'sqlite-natural-keys', 'Use natural keys', 1, NULL);
+            INSERT INTO memory_sources (memory_id, revision, source_message_id) VALUES ('mem_1', 1, 'msg_10');
+            INSERT INTO matter_sessions (matter_id, session_id) VALUES ('mat_1', 'ses_001');
+        """)?
+
+        let laptop_cfg = test_config(laptop_path, runmark_tables)
+        let desktop_cfg = test_config(desktop_path, runmark_tables)
+        let server_cfg = test_config(server_path, runmark_tables)
+
+        let base_snap = scan(laptop_cfg)?
+        for i in 0u64..base_snap.len() {
+            assert !base_snap[i].value.contains("PRIVATE-KEY-laptop")
+            assert !base_snap[i].value.contains("/laptop/cache")
+        }
+
+        // Seed desktop with temporary row so its local AUTOINCREMENT ID differs from laptop
+        exec_raw(desktop_path, """
+            INSERT INTO sessions (id, project_id, agent_key, title, started_at, updated_at, cost_residual_usd, local_cache_path)
+            VALUES ('ses_temp', 'proj_tmp', 'opencode/general', 'Temp', 1, 1, CAST(0.0 AS REAL), '/desktop/tmp');
+            INSERT INTO tool_calls (session_id, call_id, tool_name, status, input_json, local_synced_at)
+            VALUES ('ses_temp', 'call_tmp', 'read', 'done', '{}', 999);
+        """)?
+
+        // Apply base_snap in reverse order to server and diff-apply to desktop
+        let rev_changes: Vec<ftypes.Change> = []
+        let ridx = base_snap.len()
+        while ridx > 0 {
+            ridx -= 1
+            rev_changes.push(ftypes.Change { key: base_snap[ridx].key.clone(), value: base_snap[ridx].value.clone(), deleted: false })
+        }
+        apply(server_cfg, rev_changes)?
+        apply(desktop_cfg, diff_to_changes(scan(desktop_cfg)?, base_snap))?
+
+        assert items_equal(scan(desktop_cfg)?, base_snap)
+        assert items_equal(scan(server_cfg)?, base_snap)
+        assert query_single_i64(desktop_path, "SELECT id FROM tool_calls WHERE session_id = 'ses_001' AND call_id = 'call_99'")? > 1
+        exec_raw(desktop_path, "UPDATE tool_calls SET local_synced_at = 777 WHERE session_id = 'ses_001' AND call_id = 'call_99';")?
+
+        // Concurrent offline edits on laptop and desktop on the SAME tool_call and session rows
+        exec_raw(laptop_path, """
+            UPDATE tool_calls SET status = 'done', latency_ms = 245 WHERE session_id = 'ses_001' AND call_id = 'call_99';
+            UPDATE sessions SET title = 'SQLite Adapter Sync' WHERE id = 'ses_001';
+        """)?
+        exec_raw(desktop_path, """
+            UPDATE tool_calls SET output_text = 'all pass', payload_blob = X'1F8B0800FF' WHERE session_id = 'ses_001' AND call_id = 'call_99';
+            UPDATE sessions SET updated_at = 1735600099000 WHERE id = 'ses_001';
+            INSERT INTO turns (id, session_id, model, input_tokens, output_tokens, total_tokens, cost_usd)
+            VALUES ('turn_002', 'ses_001', 'gemini-4-neon', 800, 400, 1200, CAST(0.0031 AS REAL));
+        """)?
+
+        let laptop_snap = scan(laptop_cfg)?
+        let desktop_snap = scan(desktop_cfg)?
+        let (merged, conflicts) = reconcile_three_way(base_snap, laptop_snap, desktop_snap)
+        assert conflicts.is_empty()
+
+        apply(server_cfg, diff_to_changes(scan(server_cfg)?, merged))?
+        apply(laptop_cfg, diff_to_changes(scan(laptop_cfg)?, merged))?
+        apply(desktop_cfg, diff_to_changes(scan(desktop_cfg)?, merged))?
+
+        let final_server = scan(server_cfg)?
+        let final_laptop = scan(laptop_cfg)?
+        let final_desktop = scan(desktop_cfg)?
+
+        assert items_equal(final_laptop, final_server)
+        assert items_equal(final_desktop, final_server)
+
+        // Verify merged columns and preserved local-only data on all hosts
+        assert query_single_text(server_path, "SELECT status FROM tool_calls WHERE session_id = 'ses_001' AND call_id = 'call_99'")? == "done"
+        assert query_single_i64(server_path, "SELECT latency_ms FROM tool_calls WHERE session_id = 'ses_001' AND call_id = 'call_99'")? == 245
+        assert query_single_text(server_path, "SELECT output_text FROM tool_calls WHERE session_id = 'ses_001' AND call_id = 'call_99'")? == "all pass"
+        assert query_single_text(server_path, "SELECT hex(payload_blob) FROM tool_calls WHERE session_id = 'ses_001' AND call_id = 'call_99'")? == "1F8B0800FF"
+        assert query_single_text(server_path, "SELECT title FROM sessions WHERE id = 'ses_001'")? == "SQLite Adapter Sync"
+        assert query_single_i64(server_path, "SELECT updated_at FROM sessions WHERE id = 'ses_001'")? == 1735600099000
+
+        assert query_single_i64(laptop_path, "SELECT COUNT(*) FROM ingest_events")? == 2
+        assert query_single_i64(laptop_path, "SELECT COUNT(*) FROM turns")? == 2
+        assert query_single_i64(laptop_path, "SELECT COUNT(*) FROM tool_calls")? == 1
+        assert query_single_text(laptop_path, "SELECT local_cache_path FROM sessions WHERE id = 'ses_001'")? == "/laptop/cache/ses_001"
+        assert query_single_text(laptop_path, "SELECT private_key_pem FROM local_credentials WHERE host_id = 'laptop'")? == "PRIVATE-KEY-laptop"
+        assert query_single_i64(desktop_path, "SELECT local_synced_at FROM tool_calls WHERE session_id = 'ses_001' AND call_id = 'call_99'")? == 777
+        assert query_single_text(desktop_path, "SELECT private_key_pem FROM local_credentials WHERE host_id = 'desktop'")? == "PRIVATE-KEY-desktop"
+    }
+}

@@ -220,6 +220,14 @@ priv fn write_state(mut w: std.json.Writer, st: State) {
     w.end_object()
 }
 
+pub fn encode_ops(ops: Vec<Op>) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_array()
+    for i in 0..ops.len() { write_op(mut w, ops[i]) }
+    w.end_array()
+    w.finish()
+}
+
 pub fn encode_state_result(st: State) -> std.bytes.Bytes {
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()

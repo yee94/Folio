@@ -1,0 +1,17 @@
+Package {
+    name: "folio_sqlite"
+    caps: []
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "folio_types", source: .Path { path: "../contract" } }
+    ]
+    ffi: Ffi {
+        symbols: ["folio_sqlite_*"]
+        common: Link {
+            c_sources: ["sqlite_shim.c"]
+        }
+        macos: Link { libs: ["sqlite3"] }
+        linux: Link { libs: ["sqlite3"] }
+        windows: Link { libs: ["winsqlite3"] }
+    }
+}

@@ -1,0 +1,555 @@
+namespace folio_sql
+
+priv const VALUE_EXPR: str = "CASE ? WHEN 1 THEN CAST(? AS REAL) ELSE ? END"
+
+priv struct ParsedChange {
+    canonical_key: str
+    table_idx: u64
+    key_values: Vec<SqlValue>
+    row_values: Option<Vec<SqlValue>>
+}
+
+priv fn build_quoted_column_list(cols: Vec<str>) -> str fails { ftypes.Failure } {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..cols.len() {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        out.push_str(quote_ident(cols[i])?)
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail make_failure("sql_build_utf8_failed")
+    }
+}
+
+priv fn build_where_clause(keys: Vec<str>) -> str fails { ftypes.Failure } {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..keys.len() {
+        if i > 0 {
+            out.push_str(" AND ")
+        }
+        let q = quote_ident(keys[i])?
+        out.push_str(q)
+        out.push_str(" IS (")
+        out.push_str(VALUE_EXPR)
+        out.push_str(") AND typeof(")
+        out.push_str(q)
+        out.push_str(") = ?")
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail make_failure("sql_build_utf8_failed")
+    }
+}
+
+priv fn build_insert_sql(table: ValidatedTable) -> str fails { ftypes.Failure } {
+    let qt = quote_ident(table.name)?
+    let qcols = build_quoted_column_list(table.sorted_columns)?
+    let placeholders = std.bytes.Bytes.new()
+    for i in 0u64..table.sorted_columns.len() {
+        if i > 0 {
+            placeholders.push_str(", ")
+        }
+        placeholders.push_str(VALUE_EXPR)
+    }
+    let ph = placeholders.to_str() catch {
+        std.Malformed { .. } => fail make_failure("sql_build_utf8_failed")
+    }
+    "INSERT INTO $qt ($qcols) VALUES ($ph)"
+}
+
+priv fn build_update_sql(table: ValidatedTable) -> str fails { ftypes.Failure } {
+    let qt = quote_ident(table.name)?
+    let set_buf = std.bytes.Bytes.new()
+    for i in 0u64..table.non_key_columns.len() {
+        if i > 0 {
+            set_buf.push_str(", ")
+        }
+        let qc = quote_ident(table.non_key_columns[i])?
+        set_buf.push_str(qc)
+        set_buf.push_str(" = ")
+        set_buf.push_str(VALUE_EXPR)
+    }
+    let set_clause = set_buf.to_str() catch {
+        std.Malformed { .. } => fail make_failure("sql_build_utf8_failed")
+    }
+    let where_clause = build_where_clause(table.keys)?
+    "UPDATE $qt SET $set_clause WHERE $where_clause"
+}
+
+priv fn build_delete_sql(table: ValidatedTable) -> str fails { ftypes.Failure } {
+    let qt = quote_ident(table.name)?
+    let where_clause = build_where_clause(table.keys)?
+    "DELETE FROM $qt WHERE $where_clause"
+}
+
+priv fn build_count_sql(table: ValidatedTable) -> str fails { ftypes.Failure } {
+    let qt = quote_ident(table.name)?
+    let where_clause = build_where_clause(table.keys)?
+    "SELECT COUNT(*) FROM $qt WHERE $where_clause"
+}
+
+priv fn build_select_all_sql(table: ValidatedTable) -> str fails { ftypes.Failure } {
+    let qt = quote_ident(table.name)?
+    let qcols = build_quoted_column_list(table.sorted_columns)?
+    "SELECT $qcols FROM $qt"
+}
+
+priv fn bind_check(db: u64, rc: i32) needs { Sqlite } fails { ftypes.Failure } {
+    if rc != SQLITE_OK {
+        fail sqlite_failure(db, "bind", rc)
+    }
+}
+
+priv fn bind_value_triplet(db: u64, stmt: u64, start_idx: i32, val: SqlValue) -> i32 needs { Sqlite } fails { ftypes.Failure } {
+    match val {
+        .Real(f) => {
+            bind_check(db, Sqlite.bind_int64(stmt, start_idx, 1))?
+            bind_check(db, Sqlite.bind_double(stmt, start_idx + 1, f))?
+            bind_check(db, Sqlite.bind_null(stmt, start_idx + 2))?
+        }
+        .Null => {
+            bind_check(db, Sqlite.bind_int64(stmt, start_idx, 0))?
+            bind_check(db, Sqlite.bind_null(stmt, start_idx + 1))?
+            bind_check(db, Sqlite.bind_null(stmt, start_idx + 2))?
+        }
+        .Int(n) => {
+            bind_check(db, Sqlite.bind_int64(stmt, start_idx, 0))?
+            bind_check(db, Sqlite.bind_null(stmt, start_idx + 1))?
+            bind_check(db, Sqlite.bind_int64(stmt, start_idx + 2, n))?
+        }
+        .Text(s) => {
+            bind_check(db, Sqlite.bind_int64(stmt, start_idx, 0))?
+            bind_check(db, Sqlite.bind_null(stmt, start_idx + 1))?
+            let bs = std.bytes.of_str(s)
+            bind_check(db, Sqlite.bind_text(stmt, start_idx + 2, bs))?
+        }
+        .Blob(bs) => {
+            bind_check(db, Sqlite.bind_int64(stmt, start_idx, 0))?
+            bind_check(db, Sqlite.bind_null(stmt, start_idx + 1))?
+            bind_check(db, Sqlite.bind_blob(stmt, start_idx + 2, bs))?
+        }
+    }
+    start_idx + 3
+}
+
+priv fn bind_where_params(db: u64, stmt: u64, start_idx: i32, key_values: Vec<SqlValue>) -> i32 needs { Sqlite } fails { ftypes.Failure } {
+    let idx = start_idx
+    for i in 0u64..key_values.len() {
+        idx = bind_value_triplet(db, stmt, idx, key_values[i])?
+        let tname = std.bytes.of_str(sqlite_type_of(key_values[i]))
+        bind_check(db, Sqlite.bind_text(stmt, idx, tname))?
+        idx += 1
+    }
+    idx
+}
+
+priv fn columns_match_exact(actual: Vec<str>, expected: Vec<str>) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0u64..expected.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn open_and_validate(c: ftypes.Config) -> (u64, ValidatedSchema) needs { Sqlite } fails { ftypes.Failure } {
+    let specs = parse_tables_json(c.tables)?
+    let db = db_open_existing(c.path)?
+    errdefer db_close_quiet(db)
+    db_exec(db, "PRAGMA foreign_keys = ON")?
+    db_exec(db, "PRAGMA busy_timeout = 5000")?
+    let schema = validate_and_inspect_tables(db, specs)?
+    (db, schema)
+}
+
+pub fn scan(c: ftypes.Config) -> Vec<ftypes.Item> needs { Sqlite } fails { ftypes.Failure } {
+    let (db, schema) = open_and_validate(c)?
+    defer db_close_quiet(db)
+
+    db_exec(db, "BEGIN DEFERRED")?
+    let committed = false
+    defer {
+        if !committed {
+            db_exec_quiet(db, "ROLLBACK")
+        }
+    }
+
+    let out: Vec<ftypes.Item> = []
+
+    for s in 0u64..schema.scan_order.len() {
+        let tidx = schema.scan_order[s]
+        let table = schema.tables[tidx]
+        let sql = build_select_all_sql(table)?
+        let stmt = stmt_prepare(db, sql)?
+        defer stmt_finalize_quiet(stmt)
+
+        let col_count = table.sorted_columns.len()
+        let key_count = table.key_column_indexes.len()
+        let table_items: Vec<ftypes.Item> = []
+        let seen_keys: Set<str> = Set.new()
+
+        loop {
+            let rc = Sqlite.step(stmt)
+            if rc == SQLITE_ROW {
+                let row_vals: Vec<SqlValue> = Vec.with_capacity(col_count)
+                for col_i in 0u64..col_count {
+                    let v = stmt_read_value(stmt, col_i.to_i32())?
+                    row_vals.push(move v)
+                }
+
+                let key_encoded: Vec<EncodedValue> = Vec.with_capacity(key_count)
+                for k_i in 0u64..key_count {
+                    let ridx = table.key_column_indexes[k_i]
+                    key_encoded.push(encode_sql_value(row_vals[ridx])?)
+                }
+                let encoded_key = encode_key_from_encoded(table.name, key_encoded)?
+                if seen_keys.contains(encoded_key) {
+                    fail make_failure("duplicate_natural_key: table ${table.name}: $encoded_key")
+                }
+                let _ = seen_keys.insert(encoded_key.clone())
+
+                let encoded_value = encode_row(table.name, table.sorted_columns, row_vals)?
+                table_items.push(ftypes.Item { key: encoded_key, value: encoded_value })
+            } else if rc == SQLITE_DONE {
+                break
+            } else {
+                fail sqlite_failure(db, "scan_step", rc)
+            }
+        }
+
+        table_items.sort_by { a, b => compare_code_units(a.key, b.key) }
+        out.append_move(move table_items)
+    }
+
+    db_exec(db, "COMMIT")?
+    committed = true
+    out
+}
+
+priv fn validate_and_collapse_changes(schema: ValidatedSchema, changes: Vec<ftypes.Change>) -> Vec<ParsedChange> fails { ftypes.Failure } {
+    // Validate ALL changes upfront before collapsing or touching the database.
+    // Later entries for the same canonical key supersede earlier ones after validation.
+    let index_by_key: Map<str, u64> = Map.new()
+    let parsed_list: Vec<ParsedChange> = []
+
+    for i in 0u64..changes.len() {
+        let ch = changes[i]
+        let decoded_key = decode_key(ch.key)?
+        let .Some(tidx) = schema.index_by_name.get_view(decoded_key.table_name) else {
+            fail make_failure("allowlist_rejected: table ${decoded_key.table_name} is not in allowlist")
+        }
+        let table = schema.tables[tidx]
+        if decoded_key.key_values.len() != table.keys.len() {
+            fail make_failure("key_arity_mismatch: table ${table.name}")
+        }
+
+        let row_values: Option<Vec<SqlValue>> = if ch.deleted {
+            .None
+        } else {
+            let decoded_row = decode_row(ch.value)?
+            if decoded_row.table_name != table.name {
+                fail make_failure("row_table_mismatch: row ${decoded_row.table_name} vs key ${table.name}")
+            }
+            if !columns_match_exact(decoded_row.columns, table.sorted_columns) {
+                fail make_failure("row_columns_mismatch: table ${table.name}")
+            }
+            for k in 0u64..table.key_column_indexes.len() {
+                let row_key_enc = decoded_row.encoded_values[table.key_column_indexes[k]]
+                if !encoded_values_equal(decoded_key.encoded_keys[k], row_key_enc) {
+                    fail make_failure("key_value_mismatch: column ${table.keys[k]} in table ${table.name}")
+                }
+            }
+            .Some(move decoded_row.values)
+        }
+
+        let entry = ParsedChange {
+            canonical_key: ch.key.clone()
+            table_idx: tidx
+            key_values: move decoded_key.key_values
+            row_values
+        }
+
+        if index_by_key.get_view(ch.key) is .Some(existing_idx) {
+            let _ = std.mem.replace(mut parsed_list[existing_idx], move entry)
+        } else {
+            let slot = parsed_list.len()
+            index_by_key.insert(ch.key.clone(), slot)
+            parsed_list.push(move entry)
+        }
+    }
+
+    parsed_list
+}
+
+priv fn run_update_item(
+    db: u64,
+    stmt: u64,
+    table: ValidatedTable,
+    item: ParsedChange,
+) -> i32 needs { Sqlite } fails { ftypes.Failure } {
+    stmt_reset_quiet(stmt)
+    let .Some(vals) = item.row_values else {
+        fail make_failure("internal_update_missing_row")
+    }
+    let idx: i32 = 1
+    for i in 0u64..table.non_key_column_indexes.len() {
+        let col_idx = table.non_key_column_indexes[i]
+        idx = bind_value_triplet(db, stmt, idx, vals[col_idx])?
+    }
+    let _ = bind_where_params(db, stmt, idx, item.key_values)?
+    Sqlite.step(stmt)
+}
+
+pub fn apply(c: ftypes.Config, changes: Vec<ftypes.Change>) needs { Sqlite } fails { ftypes.Failure } {
+    let (db, schema) = open_and_validate(c)?
+    defer db_close_quiet(db)
+
+    if changes.is_empty() {
+        return
+    }
+
+    let collapsed = validate_and_collapse_changes(schema, changes)?
+    let n_tables = schema.tables.len()
+
+    db_exec(db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            db_exec_quiet(db, "ROLLBACK")
+        }
+    }
+
+    db_exec(db, "PRAGMA defer_foreign_keys = ON")?
+
+    // Classify collapsed changes into updates, deletes, and inserts per table (by index into collapsed)
+    let updates_by_table: Vec<Vec<u64>> = Vec.with_capacity(n_tables)
+    let deletes_by_table: Vec<Vec<u64>> = Vec.with_capacity(n_tables)
+    let inserts_by_table: Vec<Vec<u64>> = Vec.with_capacity(n_tables)
+    let count_stmts: Vec<u64> = Vec.filled(n_tables, 0u64)
+    defer {
+        for i in 0u64..count_stmts.len() {
+            stmt_finalize_quiet(count_stmts[i])
+        }
+    }
+
+    for _ in 0u64..n_tables {
+        updates_by_table.push([])
+        deletes_by_table.push([])
+        inserts_by_table.push([])
+    }
+
+    for ci in 0u64..collapsed.len() {
+        let item = collapsed[ci]
+        let tidx = item.table_idx
+        if item.row_values.is_none() {
+            deletes_by_table[tidx].push(ci)
+        } else {
+            if count_stmts[tidx] == 0 {
+                let csql = build_count_sql(schema.tables[tidx])?
+                count_stmts[tidx] = stmt_prepare(db, csql)?
+            }
+            let cstmt = count_stmts[tidx]
+            stmt_reset_quiet(cstmt)
+            let _ = bind_where_params(db, cstmt, 1, item.key_values)?
+            let rc = Sqlite.step(cstmt)
+            if rc != SQLITE_ROW {
+                fail sqlite_failure(db, "count_by_key", rc)
+            }
+            let count = Sqlite.column_int64(cstmt, 0)
+            if count > 1 {
+                fail make_failure("ambiguous_natural_key: table ${schema.tables[tidx].name} matched $count rows")
+            }
+            if count == 1 {
+                updates_by_table[tidx].push(ci)
+            } else {
+                inserts_by_table[tidx].push(ci)
+            }
+        }
+    }
+
+    let update_stmts: Vec<u64> = Vec.filled(n_tables, 0u64)
+    defer {
+        for i in 0u64..update_stmts.len() {
+            stmt_finalize_quiet(update_stmts[i])
+        }
+    }
+
+    let deferred_updates: Vec<u64> = []
+
+    // Phase 1: UPDATE existing rows in parent-first FK order.
+    for p in 0u64..schema.parent_first_order.len() {
+        let tidx = schema.parent_first_order[p]
+        let table = schema.tables[tidx]
+        if updates_by_table[tidx].is_empty() || table.non_key_columns.is_empty() {
+            continue
+        }
+
+        let usql = build_update_sql(table)?
+        let ustmt = stmt_prepare(db, usql)?
+        update_stmts[tidx] = ustmt
+
+        updates_by_table[tidx].sort_by { a, b => compare_code_units(collapsed[a].canonical_key, collapsed[b].canonical_key) }
+        let can_defer_unique = updates_by_table[tidx].len() > 1 || !deletes_by_table[tidx].is_empty()
+
+        for u in 0u64..updates_by_table[tidx].len() {
+            let ci = updates_by_table[tidx][u]
+            let rc = run_update_item(db, ustmt, table, collapsed[ci])?
+            if rc == SQLITE_DONE {
+                let nch = Sqlite.changes(db)
+                if nch != 1 {
+                    fail make_failure("unexpected_update_count: table ${table.name} affected $nch")
+                }
+            } else if can_defer_unique && is_unique_constraint_rc(rc) {
+                deferred_updates.push(ci)
+            } else {
+                fail sqlite_failure(db, "update", rc)
+            }
+        }
+    }
+
+    // Phase 2: DELETE removed rows in child-first reverse FK order.
+    for d in 0u64..schema.child_first_order.len() {
+        let tidx = schema.child_first_order[d]
+        let table = schema.tables[tidx]
+        if deletes_by_table[tidx].is_empty() {
+            continue
+        }
+
+        let dsql = build_delete_sql(table)?
+        let dstmt = stmt_prepare(db, dsql)?
+        defer stmt_finalize_quiet(dstmt)
+
+        deletes_by_table[tidx].sort_by { a, b => compare_code_units(collapsed[a].canonical_key, collapsed[b].canonical_key) }
+
+        for k in 0u64..deletes_by_table[tidx].len() {
+            let ci = deletes_by_table[tidx][k]
+            stmt_reset_quiet(dstmt)
+            let _ = bind_where_params(db, dstmt, 1, collapsed[ci].key_values)?
+            let rc = Sqlite.step(dstmt)
+            if rc != SQLITE_DONE {
+                fail sqlite_failure(db, "delete", rc)
+            }
+            let nch = Sqlite.changes(db)
+            if nch > 1 {
+                fail make_failure("ambiguous_delete: table ${table.name} matched $nch rows")
+            }
+        }
+    }
+
+    // Phase 2b: Retry updates that collided on a UNIQUE constraint with a deleted or reassigned row.
+    let pending = deferred_updates
+    while !pending.is_empty() {
+        let next_pending: Vec<u64> = []
+        let last_rc: i32 = SQLITE_CONSTRAINT_UNIQUE
+        for i in 0u64..pending.len() {
+            let ci = pending[i]
+            let tidx = collapsed[ci].table_idx
+            let table = schema.tables[tidx]
+            let ustmt = update_stmts[tidx]
+            let rc = run_update_item(db, ustmt, table, collapsed[ci])?
+            if rc == SQLITE_DONE {
+                let nch = Sqlite.changes(db)
+                if nch != 1 {
+                    fail make_failure("unexpected_deferred_update_count: table ${table.name} affected $nch")
+                }
+            } else if is_unique_constraint_rc(rc) {
+                last_rc = rc
+                next_pending.push(ci)
+            } else {
+                fail sqlite_failure(db, "deferred_update", rc)
+            }
+        }
+        if next_pending.len() == pending.len() {
+            fail sqlite_failure(db, "deferred_update_unique", last_rc)
+        }
+        pending = next_pending
+    }
+
+    // Phase 3: INSERT new rows in parent-first FK order.
+    for p in 0u64..schema.parent_first_order.len() {
+        let tidx = schema.parent_first_order[p]
+        let table = schema.tables[tidx]
+        if inserts_by_table[tidx].is_empty() {
+            continue
+        }
+
+        let isql = build_insert_sql(table)?
+        let istmt = stmt_prepare(db, isql)?
+        defer stmt_finalize_quiet(istmt)
+
+        inserts_by_table[tidx].sort_by { a, b => compare_code_units(collapsed[a].canonical_key, collapsed[b].canonical_key) }
+
+        for k in 0u64..inserts_by_table[tidx].len() {
+            let ci = inserts_by_table[tidx][k]
+            stmt_reset_quiet(istmt)
+            let .Some(vals) = collapsed[ci].row_values else {
+                fail make_failure("internal_insert_missing_row")
+            }
+            let idx: i32 = 1
+            for col_i in 0u64..vals.len() {
+                idx = bind_value_triplet(db, istmt, idx, vals[col_i])?
+            }
+            let rc = Sqlite.step(istmt)
+            if rc != SQLITE_DONE {
+                fail sqlite_failure(db, "insert", rc)
+            }
+        }
+    }
+
+    db_exec(db, "COMMIT")?
+    committed = true
+}
+
+pub fn merge(base: str, left: str, right: str) -> Option<str> {
+    let .Ok(parsed_left) = try decode_row(left) else { return .None }
+    let .Ok(parsed_right) = try decode_row(right) else { return .None }
+
+    if parsed_left.table_name != parsed_right.table_name {
+        return .None
+    }
+    if !columns_match_exact(parsed_left.columns, parsed_right.columns) {
+        return .None
+    }
+
+    let col_count = parsed_left.columns.len()
+
+    // Convergent concurrent insert with empty base: conflict-free iff left and right are identical.
+    if base.is_empty() {
+        for i in 0u64..col_count {
+            if !encoded_values_equal(parsed_left.encoded_values[i], parsed_right.encoded_values[i]) {
+                return .None
+            }
+        }
+        return .Some(encode_row_from_encoded(parsed_left.table_name, parsed_left.columns, parsed_left.encoded_values))
+    }
+
+    let .Ok(parsed_base) = try decode_row(base) else { return .None }
+    if parsed_base.table_name != parsed_left.table_name {
+        return .None
+    }
+    if !columns_match_exact(parsed_base.columns, parsed_left.columns) {
+        return .None
+    }
+
+    let merged: Vec<EncodedValue> = Vec.with_capacity(col_count)
+    for i in 0u64..col_count {
+        let b_val = parsed_base.encoded_values[i]
+        let l_val = parsed_left.encoded_values[i]
+        let r_val = parsed_right.encoded_values[i]
+
+        if encoded_values_equal(l_val, r_val) {
+            merged.push(clone_encoded_value(l_val))
+        } else if encoded_values_equal(l_val, b_val) {
+            merged.push(clone_encoded_value(r_val))
+        } else if encoded_values_equal(r_val, b_val) {
+            merged.push(clone_encoded_value(l_val))
+        } else {
+            return .None
+        }
+    }
+
+    .Some(encode_row_from_encoded(parsed_left.table_name, parsed_left.columns, merged))
+}

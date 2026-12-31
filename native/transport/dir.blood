@@ -1,0 +1,173 @@
+namespace ftransport
+
+priv fn exchange_dir(target: str, scope: str) -> str fails { ftypes.Failure } {
+    if target.is_empty() || !is_valid_scope(scope) {
+        fail fail_code("invalid_endpoint")
+    }
+    std.path.join(target, scope)
+}
+
+priv fn ensure_dir_700(dir: str) needs { std.sys.Fs } fails { ftypes.Failure } {
+    let exists = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail fail_code("io_error")
+    }
+    if exists {
+        let st = try {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?
+        } catch {
+            std.sys.IoError { .. } => fail fail_code("io_error")
+        }
+        if st.kind != .Dir {
+            fail fail_code("io_error")
+        }
+        return
+    }
+    if std.path.parent_view(dir) is .Some(parent_view) {
+        let parent = parent_view.to_owned()
+        if !parent.is_empty() && parent != dir {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { .. } => fail fail_code("io_error")
+            }
+        }
+    }
+    try {
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Exists {
+                let st = try {
+                    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?
+                } catch {
+                    std.sys.IoError { .. } => fail fail_code("io_error")
+                }
+                if st.kind != .Dir {
+                    fail fail_code("io_error")
+                }
+            } else {
+                fail fail_code("io_error")
+            }
+        }
+    }
+}
+
+priv struct ParsedBlockName {
+    id: str
+    kind: str
+}
+
+priv fn parse_block_filename(name: str) -> Option<ParsedBlockName> {
+    if name.len() <= 65 || name.byte(64) != 46 {
+        return .None
+    }
+    let id = name[0..64].clone()
+    let kind = name[65..name.len()].clone()
+    if is_valid_hex64(id) && is_valid_kind(kind) {
+        .Some(ParsedBlockName { id: id, kind: kind })
+    } else {
+        .None
+    }
+}
+
+priv fn compare_str(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn dir_list(c: ftypes.Config, target: str) -> Vec<ftypes.Block> needs { std.sys.Fs } fails { ftypes.Failure } {
+    let dir = exchange_dir(target, c.scope)?
+    ensure_dir_700(dir)?
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail fail_code("io_error")
+    }
+    entries.sort_by { a, b => compare_str(a.name, b.name) }
+    let out: Vec<ftypes.Block> = []
+    for entry in entries {
+        if parse_block_filename(entry.name) is .Some(parsed) {
+            let full = std.path.join(dir, entry.name)
+            let st = try {
+                std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))?
+            } catch {
+                std.sys.IoError { .. } => fail fail_code("io_error")
+            }
+            out.push(ftypes.Block { id: parsed.id, kind: parsed.kind, size: st.len })
+        }
+    }
+    out
+}
+
+priv fn dir_get(c: ftypes.Config, target: str, block: ftypes.Block) -> std.bytes.Bytes needs { std.sys.Fs } fails { ftypes.Failure } {
+    if !is_valid_hex64(block.id) || !is_valid_kind(block.kind) {
+        fail fail_code("invalid_block")
+    }
+    let dir = exchange_dir(target, c.scope)?
+    ensure_dir_700(dir)?
+    let file_path = std.path.join(dir, "${block.id}.${block.kind}")
+    try {
+        std.sys.Fs.read_regular_bounded(file_path, HARD_LIMIT)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                fail fail_code("not_found")
+            } else if kind == .Invalid {
+                fail fail_code("response_too_large")
+            } else {
+                fail fail_code("io_error")
+            }
+        }
+    }
+}
+
+priv fn dir_put(c: ftypes.Config, target: str, kind: str, id: str, data: [u8]) needs { std.sys.Fs } fails { ftypes.Failure } {
+    if !is_valid_hex64(id) {
+        fail fail_code("invalid_hash")
+    }
+    if !is_valid_kind(kind) {
+        fail fail_code("invalid_kind")
+    }
+    if data.len > HARD_LIMIT {
+        fail fail_code("batch_too_large")
+    }
+    if sha256_hex(data) != id {
+        fail fail_code("invalid_hash")
+    }
+    let dir = exchange_dir(target, c.scope)?
+    ensure_dir_700(dir)?
+    let file_path = std.path.join(dir, "$id.$kind")
+    let exists = try {
+        std.sys.Fs.exists(file_path)?
+    } catch {
+        std.sys.IoError { .. } => fail fail_code("io_error")
+    }
+    if exists {
+        let same = try {
+            let existing = std.sys.Fs.read_regular_bounded(file_path, HARD_LIMIT)?
+            sha256_hex(existing.view_of()) == id
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if same { return }
+    }
+    try {
+        std.sys.Fs.write(file_path, data.to_vec())?
+    } catch {
+        std.sys.IoError { .. } => fail fail_code("io_error")
+    }
+}

@@ -1,0 +1,475 @@
+namespace folio_md
+
+priv const MAX_SEGMENT_BYTES: u64 = 255
+
+pub fn is_hidden_segment(seg: str) -> bool {
+    seg.starts_with(".")
+}
+
+pub fn is_selected_file_name(file_name: str) -> bool {
+    let lower = std.text.ascii_lower_str(file_name)
+    if lower.ends_with(".md") && lower.len() > 3 {
+        return true
+    }
+    if lower.ends_with(".markdown") && lower.len() > 9 {
+        return true
+    }
+    false
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn has_drive_prefix(key: str) -> bool {
+    key.len() >= 2 && is_ascii_alpha(key.byte(0)) && key.byte(1) == 58
+}
+
+/// Validates a relative POSIX Markdown key and returns its path segments.
+/// Rejects empty strings, control/NUL characters, backslashes, absolute paths,
+/// trailing slashes, Windows drive prefixes, `.` / `..` traversal, empty segments,
+/// hidden dot-prefixed segments, segments over 255 UTF-8 bytes, and unselected extensions.
+pub fn validate_key(key: str) -> Vec<str> fails { ftypes.Failure } {
+    if key.is_empty() {
+        fail ftypes.Failure { code: "INVALID_KEY" }
+    }
+
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b == 0 || b < 32 || b == 127 {
+            fail ftypes.Failure { code: "INVALID_KEY" }
+        }
+        if b == 92 {
+            fail ftypes.Failure { code: "PATH_TRAVERSAL" }
+        }
+    }
+
+    if key.starts_with("/") {
+        fail ftypes.Failure { code: "PATH_TRAVERSAL" }
+    }
+
+    if key.ends_with("/") {
+        fail ftypes.Failure { code: "INVALID_KEY" }
+    }
+
+    if has_drive_prefix(key) {
+        fail ftypes.Failure { code: "PATH_TRAVERSAL" }
+    }
+
+    let segments = key.split("/")
+    if segments.is_empty() {
+        fail ftypes.Failure { code: "INVALID_KEY" }
+    }
+
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        if seg.is_empty() {
+            fail ftypes.Failure { code: "INVALID_KEY" }
+        }
+        if seg == "." || seg == ".." {
+            fail ftypes.Failure { code: "PATH_TRAVERSAL" }
+        }
+        if is_hidden_segment(seg) {
+            fail ftypes.Failure { code: "UNSELECTED_PATH" }
+        }
+        if seg.len() > MAX_SEGMENT_BYTES {
+            fail ftypes.Failure { code: "INVALID_KEY" }
+        }
+    }
+
+    let file_name = segments[segments.len() - 1]
+    if !is_selected_file_name(file_name) {
+        fail ftypes.Failure { code: "UNSELECTED_PATH" }
+    }
+
+    segments
+}
+
+/// Resolves and validates the Markdown root directory.
+/// Refuses missing paths, non-directories, and symlinks at the root itself.
+pub fn resolve_canonical_root(directory: str) -> str needs { std.sys.Fs } fails { ftypes.Failure } {
+    if directory.trim().is_empty() {
+        fail ftypes.Failure { code: "ROOT_UNAVAILABLE" }
+    }
+
+    let st = try {
+        std.sys.Fs.lstat(directory)?
+    } catch {
+        std.sys.IoError { .. } => fail ftypes.Failure { code: "ROOT_UNAVAILABLE" }
+    }
+
+    if st.kind is std.sys.FileKind.Symlink {
+        fail ftypes.Failure { code: "SYMLINK_FORBIDDEN" }
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail ftypes.Failure { code: "ROOT_UNAVAILABLE" }
+    }
+
+    try {
+        std.sys.Fs.resolve(directory)?
+    } catch {
+        std.sys.IoError { .. } => fail ftypes.Failure { code: "ROOT_UNAVAILABLE" }
+    }
+}
+
+pub fn is_same_path(a: str, b: str) -> bool {
+    let flavor = std.path.host_flavor()
+    let na = std.path.normalize_in(flavor, a)
+    let nb = std.path.normalize_in(flavor, b)
+    if flavor is std.path.PathFlavor.Windows {
+        std.text.ascii_lower_str(na) == std.text.ascii_lower_str(nb)
+    } else {
+        na == nb
+    }
+}
+
+pub fn is_within_root(canonical_root: str, candidate: str) -> bool {
+    let flavor = std.path.host_flavor()
+    let root = std.path.normalize_in(flavor, canonical_root)
+    let cand = std.path.normalize_in(flavor, candidate)
+    if is_same_path(root, cand) {
+        return true
+    }
+    std.path.is_under_in(flavor, cand, root)
+}
+
+pub fn join_host(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+pub fn join_segments(base: str, segments: Vec<str>) -> str {
+    let cur = base.clone()
+    for i in 0..segments.len() {
+        cur = join_host(cur, segments[i])
+    }
+    cur
+}
+
+pub fn posix_parent(key: str) -> str {
+    let idx = try {
+        std.text.rfind(key, "/")?
+    } catch {
+        NotFound => return ""
+    }
+    key[0..idx]
+}
+
+pub fn host_parent(p: str) -> Option<str> {
+    let flavor = std.path.host_flavor()
+    let par = try {
+        std.path.parent_in(flavor, p)?
+    } catch {
+        NotFound => return .None
+    }
+    .Some(par)
+}
+
+pub struct SegmentCheck {
+    pub full_path: str
+    pub target_stat: Option<std.sys.Stat>
+}
+
+/// Verifies every existing segment from `canonical_root` down to `segments` contains
+/// no symlinks and no file-vs-directory type conflict.
+pub fn assert_safe_segments(
+    canonical_root: str,
+    segments: Vec<str>,
+) -> SegmentCheck needs { std.sys.Fs } fails { ftypes.Failure } {
+    let cur = canonical_root.clone()
+    let last_idx = segments.len() - 1
+
+    for i in 0..last_idx {
+        cur = join_host(cur, segments[i])
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(cur)?)
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None
+            std.sys.IoError { .. } => fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+        }
+        let .Some(st) = st_opt else {
+            return SegmentCheck {
+                full_path: join_segments(canonical_root, segments)
+                target_stat: .None
+            }
+        }
+        if st.kind is std.sys.FileKind.Symlink {
+            fail ftypes.Failure { code: "SYMLINK_FORBIDDEN" }
+        }
+        if !(st.kind is std.sys.FileKind.Dir) {
+            fail ftypes.Failure { code: "PATH_CONFLICT" }
+        }
+    }
+
+    let full_path = join_host(cur, segments[last_idx])
+    let target_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(full_path)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None
+        std.sys.IoError { .. } => fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+    }
+
+    if target_opt is .Some(st) {
+        if st.kind is std.sys.FileKind.Symlink {
+            fail ftypes.Failure { code: "SYMLINK_FORBIDDEN" }
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            fail ftypes.Failure { code: "PATH_CONFLICT" }
+        }
+    }
+
+    SegmentCheck {
+        full_path: move full_path
+        target_stat: target_opt
+    }
+}
+
+/// Ensures parent directories exist segment-by-segment without following symlinks,
+/// and verifies the resolved parent remains strictly inside `canonical_root`.
+pub fn ensure_safe_parent_dirs(
+    canonical_root: str,
+    segments: Vec<str>,
+) -> str needs { std.sys.Fs } fails { ftypes.Failure } {
+    let cur = canonical_root.clone()
+    let last_idx = segments.len() - 1
+
+    for i in 0..last_idx {
+        cur = join_host(cur, segments[i])
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(cur)?)
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None
+            std.sys.IoError { .. } => fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+        }
+
+        let st = if st_opt is .Some(existing) {
+            existing
+        } else {
+            let _ = try {
+                std.sys.Fs.create_dir(cur)?
+                true
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => false
+                std.sys.IoError { .. } => fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+            }
+            try {
+                std.sys.Fs.lstat(cur)?
+            } catch {
+                std.sys.IoError { .. } => fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+            }
+        }
+
+        if st.kind is std.sys.FileKind.Symlink {
+            fail ftypes.Failure { code: "SYMLINK_FORBIDDEN" }
+        }
+        if !(st.kind is std.sys.FileKind.Dir) {
+            fail ftypes.Failure { code: "PATH_CONFLICT" }
+        }
+    }
+
+    let real_parent = try {
+        std.sys.Fs.resolve(cur)?
+    } catch {
+        std.sys.IoError { .. } => fail ftypes.Failure { code: "APPLY_IO_ERROR" }
+    }
+    if !is_within_root(canonical_root, real_parent) {
+        fail ftypes.Failure { code: "PATH_TRAVERSAL" }
+    }
+    cur
+}
+
+priv fn flip_one_ascii_letter(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let flipped = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !flipped && b >= 97 && b <= 122 {
+            out.push_byte(b - 32)
+            flipped = true
+        } else if !flipped && b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+            flipped = true
+        } else {
+            out.push_byte(b)
+        }
+    }
+    if !flipped {
+        return .None
+    }
+    let res = try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(res)
+}
+
+priv fn stats_same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi && (a.inode != 0 || a.inode_hi != 0)
+}
+
+/// Detects whether `canonical_root` sits on a case-insensitive filesystem.
+/// Prefers a read-only probe against an existing entry; falls back to an exclusive temp probe.
+pub fn detect_case_insensitive_fs(canonical_root: str) -> bool needs { std.sys.Fs } {
+    // Pass 1: read-only check using any existing entry with an ASCII letter.
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(canonical_root)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if entries_opt is .Some(entries) {
+        for i in 0..entries.len() {
+            let name = entries[i].name
+            if flip_one_ascii_letter(name) is .Some(alt_name) {
+                let p_a = join_host(canonical_root, name)
+                let p_b = join_host(canonical_root, alt_name)
+                let st_a_opt: Option<std.sys.Stat> = try {
+                    .Some(std.sys.Fs.lstat(p_a)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                let st_b_opt: Option<std.sys.Stat> = try {
+                    .Some(std.sys.Fs.lstat(p_b)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if st_a_opt is .Some(sa) {
+                    if st_b_opt is .Some(sb) {
+                        if stats_same_file(sa, sb) {
+                            return true
+                        }
+                        // Both names exist as distinct inodes -> case-sensitive
+                        return false
+                    } else {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: empty directory or no ASCII letters -> exclusive sibling probe file.
+    let (pid, nonce) = std.sys.Fs.temp_seed("folio-case-probe")
+    let base_name = ".folio-case-probe-${pid}-${nonce}-a"
+    let alt_name = ".folio-case-probe-${pid}-${nonce}-A"
+    let probe_a = join_host(canonical_root, base_name)
+    let probe_b = join_host(canonical_root, alt_name)
+
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(probe_a, std.sys.OpenHow.CreateNew)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(fd) = fd_opt else {
+        return std.path.host_flavor() is std.path.PathFlavor.Windows
+    }
+    std.sys.Fs.close_quiet(move fd)
+
+    let result = try {
+        let sa = std.sys.Fs.lstat(probe_a)?
+        let sb = std.sys.Fs.lstat(probe_b)?
+        stats_same_file(sa, sb)
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let _ = try {
+        std.sys.Fs.remove(probe_a)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    result
+}
+
+pub fn find_actual_entry_name(parent_dir: str, expected_base: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(parent_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    for i in 0..entries.len() {
+        if entries[i].name == expected_base {
+            return .Some(entries[i].name.clone())
+        }
+    }
+    let lower = std.text.ascii_lower_str(expected_base)
+    for i in 0..entries.len() {
+        if std.text.ascii_lower_str(entries[i].name) == lower {
+            return .Some(entries[i].name.clone())
+        }
+    }
+    .None
+}
+
+pub struct CasingCheck {
+    pub exact_match: bool
+    pub actual_relative_path: Option<str>
+}
+
+pub fn has_exact_disk_casing(
+    canonical_root: str,
+    segments: Vec<str>,
+) -> CasingCheck needs { std.sys.Fs } {
+    let cur = canonical_root.clone()
+    let actual_segs: Vec<str> = []
+    let exact = true
+
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        let .Some(actual) = find_actual_entry_name(cur, seg) else {
+            return CasingCheck {
+                exact_match: true
+                actual_relative_path: .None
+            }
+        }
+        if actual != seg {
+            exact = false
+        }
+        cur = join_host(cur, actual)
+        actual_segs.push(move actual)
+    }
+
+    CasingCheck {
+        exact_match: exact
+        actual_relative_path: .Some(std.text.join(actual_segs, "/"))
+    }
+}
+
+/// Checks for file-vs-directory prefix collisions and (on case-insensitive FS)
+/// case-insensitive collisions within a batch of put keys.
+pub fn assert_no_batch_collisions(
+    keys: Vec<str>,
+    case_insensitive: bool,
+) fails { ftypes.Failure } {
+    let seen: Map<str, str> = Map.new()
+    let normalized: Vec<str> = Vec.with_capacity(keys.len())
+
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let norm = if case_insensitive {
+            std.text.ascii_lower_str(k)
+        } else {
+            k.clone()
+        }
+        if seen.lookup(norm) is .Some(prev) {
+            if prev != k {
+                fail ftypes.Failure { code: "CASE_COLLISION" }
+            }
+        } else {
+            seen.insert(norm.clone(), k.clone())
+        }
+        normalized.push(move norm)
+    }
+
+    normalized.sort_by { a, b => std.text.cmp(a, b) }
+    for i in 0..normalized.len() {
+        if i + 1 < normalized.len() {
+            let curr = normalized[i]
+            let next = normalized[i + 1]
+            let prefix = "${curr}/"
+            if next.starts_with(prefix) {
+                fail ftypes.Failure { code: "PATH_CONFLICT" }
+            }
+        }
+    }
+}

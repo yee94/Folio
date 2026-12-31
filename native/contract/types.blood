@@ -1,0 +1,19 @@
+namespace ftypes
+
+pub struct Failure { pub code: str }
+@derive(std.Json)
+pub struct Item { pub key: str, pub value: str }
+pub struct Change { pub key: str, pub value: str, pub deleted: bool }
+pub struct Config {
+    pub scope: str
+    pub path: str
+    pub tables: str
+    pub key: str
+    pub token: str
+    pub public_key: str
+    pub private_key: str
+    pub writers: Vec<str>
+    pub mode: str
+    pub url: str
+}
+pub struct Block { pub id: str, pub kind: str, pub size: u64 }

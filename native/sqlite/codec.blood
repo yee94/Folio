@@ -1,0 +1,504 @@
+namespace folio_sql
+
+priv const FORMAT_VERSION: u64 = 1
+
+priv enum SqlValue {
+    Null
+    Int(i64)
+    Real(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+priv enum EncodedValue {
+    Null
+    Tagged { tag: str, payload: str }
+}
+
+priv struct DecodedValPair {
+    encoded: EncodedValue
+    value: SqlValue
+}
+
+priv struct DecodedKey {
+    table_name: str
+    key_values: Vec<SqlValue>
+    encoded_keys: Vec<EncodedValue>
+}
+
+priv struct DecodedRow {
+    table_name: str
+    columns: Vec<str>
+    encoded_values: Vec<EncodedValue>
+    values: Vec<SqlValue>
+}
+
+priv fn utf16_order_key(u: u32) -> u32 {
+    if u >= 0xE000u32 && u <= 0xFFFFu32 {
+        u + 0x110000u32
+    } else {
+        u
+    }
+}
+
+priv fn compare_code_units(a: str, b: str) -> Ordering {
+    let ai: u64 = 0
+    let bi: u64 = 0
+    let alen = a.len()
+    let blen = b.len()
+    while ai < alen && bi < blen {
+        let da = std.text.decode_char(a, ai)
+        let db = std.text.decode_char(b, bi)
+        let ua: u32 = da.c
+        let ub: u32 = db.c
+        let ka = utf16_order_key(ua)
+        let kb = utf16_order_key(ub)
+        if ka < kb {
+            return .Less
+        }
+        if ka > kb {
+            return .Greater
+        }
+        ai += da.len
+        bi += db.len
+    }
+    if ai < alen {
+        .Greater
+    } else if bi < blen {
+        .Less
+    } else {
+        .Equal
+    }
+}
+
+priv fn sqlite_type_of(val: SqlValue) -> str {
+    match val {
+        .Null => "null"
+        .Int(_) => "integer"
+        .Real(_) => "real"
+        .Text(_) => "text"
+        .Blob(_) => "blob"
+    }
+}
+
+priv fn is_canonical_int(s: str) -> bool {
+    let n = s.len()
+    if n == 0 {
+        return false
+    }
+    if s == "0" {
+        return true
+    }
+    let idx: u64 = if s.byte(0) == 45u8 { 1u64 } else { 0u64 }
+    if idx >= n {
+        return false
+    }
+    let first = s.byte(idx)
+    if first < 49u8 || first > 57u8 {
+        return false
+    }
+    let i = idx + 1
+    while i < n {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn format_real(v: f64) -> str fails { ftypes.Failure } {
+    if v != v {
+        fail make_failure("invalid_real: SQLite REAL does not support NaN")
+    }
+    if v == 0.0 {
+        return "0"
+    }
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    if v == pos_inf {
+        return "Infinity"
+    }
+    if v == neg_inf {
+        return "-Infinity"
+    }
+
+    let raw = std.text.show<f64>(v)
+    let raw_len = raw.len()
+    let pos: u64 = 0
+    let neg = false
+    if raw_len > 0 && raw.byte(0) == 45u8 {
+        neg = true
+        pos = 1
+    }
+
+    let digits: Vec<u8> = []
+    let dot_pos: u64 = 0
+    let saw_dot = false
+    let exp_part: i64 = 0
+
+    let i = pos
+    while i < raw_len {
+        let b = raw.byte(i)
+        if b == 46u8 {
+            saw_dot = true
+            dot_pos = digits.len()
+            i += 1
+        } else if b == 101u8 || b == 69u8 {
+            let exp_str: view str = raw[(i + 1)..raw_len]
+            exp_part = std.num.parse_i64(exp_str.to_owned()) catch {
+                std.Malformed { .. } => fail make_failure("invalid_real_exponent")
+                std.Overflow { .. } => fail make_failure("invalid_real_exponent")
+            }
+            i = raw_len
+        } else {
+            digits.push(b)
+            i += 1
+        }
+    }
+    if !saw_dot {
+        dot_pos = digits.len()
+    }
+
+    let first_nz: u64 = 0
+    while first_nz < digits.len() && digits[first_nz] == 48u8 {
+        first_nz += 1
+    }
+    if first_nz == digits.len() {
+        return "0"
+    }
+    let last_nz = digits.len() - 1
+    while last_nz > first_nz && digits[last_nz] == 48u8 {
+        last_nz -= 1
+    }
+
+    let sig_len = last_nz - first_nz + 1
+    let k: i64 = sig_len.to_i64()
+    let e: i64 = exp_part + dot_pos.to_i64() - 1 - first_nz.to_i64()
+    let n: i64 = e + 1
+
+    let out = std.bytes.Bytes.new()
+    if neg {
+        out.push_byte(45u8)
+    }
+
+    if k <= n && n <= 21 {
+        for idx in first_nz..=last_nz {
+            out.push_byte(digits[idx])
+        }
+        let zeros = (n - k).to_u64()
+        for _ in 0u64..zeros {
+            out.push_byte(48u8)
+        }
+    } else if 0 < n && n <= 21 {
+        let int_digits = n.to_u64()
+        for off in 0u64..int_digits {
+            out.push_byte(digits[first_nz + off])
+        }
+        out.push_byte(46u8)
+        for off in int_digits..sig_len {
+            out.push_byte(digits[first_nz + off])
+        }
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.")
+        let zeros = (-n).to_u64()
+        for _ in 0u64..zeros {
+            out.push_byte(48u8)
+        }
+        for idx in first_nz..=last_nz {
+            out.push_byte(digits[idx])
+        }
+    } else {
+        out.push_byte(digits[first_nz])
+        if sig_len > 1 {
+            out.push_byte(46u8)
+            for idx in (first_nz + 1)..=last_nz {
+                out.push_byte(digits[idx])
+            }
+        }
+        out.push_byte(101u8)
+        if e >= 0 {
+            out.push_byte(43u8)
+            out.push_i64(e)
+        } else {
+            out.push_i64(e)
+        }
+    }
+
+    out.to_str() catch {
+        std.Malformed { .. } => fail make_failure("invalid_real_utf8")
+    }
+}
+
+priv fn encode_sql_value(val: SqlValue) -> EncodedValue fails { ftypes.Failure } {
+    match val {
+        .Null => EncodedValue.Null
+        .Int(n) => EncodedValue.Tagged { tag: "i", payload: std.text.show<i64>(n) }
+        .Real(f) => EncodedValue.Tagged { tag: "r", payload: format_real(f)? }
+        .Text(s) => EncodedValue.Tagged { tag: "t", payload: s.clone() }
+        .Blob(bs) => EncodedValue.Tagged { tag: "b", payload: std.enc.base64_str(bs, .Standard) }
+    }
+}
+
+priv fn encoded_values_equal(a: EncodedValue, b: EncodedValue) -> bool {
+    match a {
+        .Null => b is .Null
+        .Tagged { tag: ta, payload: pa } => match b {
+            .Null => false
+            .Tagged { tag: tb, payload: pb } => ta == tb && pa == pb
+        }
+    }
+}
+
+priv fn clone_encoded_value(v: EncodedValue) -> EncodedValue {
+    match v {
+        .Null => EncodedValue.Null
+        .Tagged { tag, payload } => EncodedValue.Tagged { tag: tag.clone(), payload: payload.clone() }
+    }
+}
+
+priv fn push_encoded_value_json(mut out: std.bytes.Bytes, v: EncodedValue) {
+    match v {
+        .Null => out.push_str("null")
+        .Tagged { tag, payload } => {
+            out.push_byte(91u8)
+            std.json.push_str(mut out, tag)
+            out.push_byte(44u8)
+            std.json.push_str(mut out, payload)
+            out.push_byte(93u8)
+        }
+    }
+}
+
+priv fn encode_key_from_encoded(table_name: str, encoded_keys: Vec<EncodedValue>) -> str fails { ftypes.Failure } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    out.push_u64(FORMAT_VERSION)
+    out.push_byte(44u8)
+    std.json.push_str(mut out, table_name)
+    out.push_str(",[")
+    for i in 0u64..encoded_keys.len() {
+        if i > 0 {
+            out.push_byte(44u8)
+        }
+        push_encoded_value_json(mut out, encoded_keys[i])
+    }
+    out.push_str("]]")
+    out.to_str() catch {
+        std.Malformed { .. } => fail make_failure("encode_key_utf8_failed")
+    }
+}
+
+priv fn encode_key(table_name: str, key_values: Vec<SqlValue>) -> str fails { ftypes.Failure } {
+    let encoded_keys: Vec<EncodedValue> = Vec.with_capacity(key_values.len())
+    for i in 0u64..key_values.len() {
+        encoded_keys.push(encode_sql_value(key_values[i])?)
+    }
+    encode_key_from_encoded(table_name, encoded_keys)?
+}
+
+priv fn encode_row_from_encoded(table_name: str, sorted_columns: Vec<str>, encoded_values: Vec<EncodedValue>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    out.push_u64(FORMAT_VERSION)
+    out.push_byte(44u8)
+    std.json.push_str(mut out, table_name)
+    out.push_str(",[")
+    for i in 0u64..sorted_columns.len() {
+        if i > 0 {
+            out.push_byte(44u8)
+        }
+        out.push_byte(91u8)
+        std.json.push_str(mut out, sorted_columns[i])
+        out.push_byte(44u8)
+        push_encoded_value_json(mut out, encoded_values[i])
+        out.push_byte(93u8)
+    }
+    out.push_str("]]")
+    out.to_str() ?? ""
+}
+
+priv fn encode_row(table_name: str, sorted_columns: Vec<str>, column_values: Vec<SqlValue>) -> str fails { ftypes.Failure } {
+    let encoded_values: Vec<EncodedValue> = Vec.with_capacity(column_values.len())
+    for i in 0u64..column_values.len() {
+        encoded_values.push(encode_sql_value(column_values[i])?)
+    }
+    encode_row_from_encoded(table_name, sorted_columns, encoded_values)
+}
+
+priv fn decode_sql_value(node: std.json.DocNode) -> DecodedValPair fails { ftypes.Failure } {
+    if node.is_null() {
+        return DecodedValPair { encoded: EncodedValue.Null, value: SqlValue.Null }
+    }
+    if !node.is_array() || node.len() != 2 {
+        fail make_failure("malformed_encoded_value: expected null or 2-element array")
+    }
+    let .Some(tag_node) = node.at(0) else { fail make_failure("malformed_encoded_value") }
+    let .Some(pay_node) = node.at(1) else { fail make_failure("malformed_encoded_value") }
+    let .Some(tag) = tag_node.as_str() else { fail make_failure("malformed_encoded_value: tag must be string") }
+    let .Some(payload) = pay_node.as_str() else { fail make_failure("malformed_encoded_value: payload must be string") }
+
+    match tag {
+        "i" => {
+            if !is_canonical_int(payload) {
+                fail make_failure("non_canonical_int: $payload")
+            }
+            let n = std.num.parse_i64(payload) catch {
+                std.Malformed { .. } => fail make_failure("invalid_int: $payload")
+                std.Overflow { .. } => fail make_failure("int64_overflow: $payload")
+            }
+            DecodedValPair {
+                encoded: EncodedValue.Tagged { tag: "i", payload }
+                value: SqlValue.Int(n)
+            }
+        }
+        "r" => {
+            if payload == "-0" || payload == "NaN" || payload == "inf" || payload == "-inf" || payload.is_empty() {
+                fail make_failure("invalid_real: $payload")
+            }
+            let f = std.num.parse_f64(payload) catch {
+                std.Malformed { .. } => fail make_failure("invalid_real: $payload")
+            }
+            if f != f {
+                fail make_failure("invalid_real: NaN")
+            }
+            let canon = format_real(f)?
+            if canon != payload {
+                fail make_failure("non_canonical_real: $payload")
+            }
+            DecodedValPair {
+                encoded: EncodedValue.Tagged { tag: "r", payload }
+                value: SqlValue.Real(f)
+            }
+        }
+        "t" => {
+            let text_val = payload.clone()
+            DecodedValPair {
+                encoded: EncodedValue.Tagged { tag: "t", payload }
+                value: SqlValue.Text(text_val)
+            }
+        }
+        "b" => {
+            let raw_b64 = std.bytes.of_str(payload)
+            let decoded = std.enc.base64_decode_vec_with(raw_b64, .Standard, .Strict) catch {
+                std.Malformed { .. } => fail make_failure("non_canonical_base64")
+            }
+            let reencoded = std.enc.base64_str(decoded, .Standard)
+            if reencoded != payload {
+                fail make_failure("non_canonical_base64_roundtrip")
+            }
+            DecodedValPair {
+                encoded: EncodedValue.Tagged { tag: "b", payload }
+                value: SqlValue.Blob(decoded)
+            }
+        }
+        _ => fail make_failure("unknown_encoded_value_tag: $tag")
+    }
+}
+
+priv fn decode_key(raw: str) -> DecodedKey fails { ftypes.Failure } {
+    if raw.is_empty() {
+        fail make_failure("invalid_key: encoded key must be non-empty")
+    }
+    let doc = std.json.Doc.parse(raw) catch {
+        std.json.Bad { .. } => fail make_failure("invalid_key: malformed JSON")
+    }
+    let root = doc.root()
+    if !root.is_array() || root.len() != 3 {
+        fail make_failure("invalid_key: expected 3-element tuple")
+    }
+    let .Some(ver_node) = root.at(0) else { fail make_failure("invalid_key") }
+    let .Some(ver) = ver_node.as_u64() else { fail make_failure("invalid_key: bad version") }
+    if ver != FORMAT_VERSION {
+        fail make_failure("invalid_key: unsupported version $ver")
+    }
+    let .Some(tbl_node) = root.at(1) else { fail make_failure("invalid_key") }
+    let .Some(table_name) = tbl_node.as_str() else { fail make_failure("invalid_key: table name must be string") }
+    if table_name.is_empty() {
+        fail make_failure("invalid_key: table name must be non-empty")
+    }
+    let .Some(keys_node) = root.at(2) else { fail make_failure("invalid_key") }
+    if !keys_node.is_array() || keys_node.len() == 0 {
+        fail make_failure("invalid_key: key values must be non-empty array")
+    }
+
+    let key_count = keys_node.len()
+    let encoded_keys: Vec<EncodedValue> = Vec.with_capacity(key_count)
+    let key_values: Vec<SqlValue> = Vec.with_capacity(key_count)
+    for i in 0u64..key_count {
+        let .Some(elem) = keys_node.at(i) else { fail make_failure("invalid_key") }
+        let pair = decode_sql_value(elem)?
+        encoded_keys.push(move pair.encoded)
+        key_values.push(move pair.value)
+    }
+
+    let canonical = encode_key_from_encoded(table_name, encoded_keys)?
+    if canonical != raw {
+        fail make_failure("invalid_key: not in canonical form")
+    }
+
+    DecodedKey { table_name, key_values, encoded_keys }
+}
+
+priv fn decode_row(raw: str) -> DecodedRow fails { ftypes.Failure } {
+    if raw.is_empty() {
+        fail make_failure("invalid_row: encoded row must be non-empty")
+    }
+    let doc = std.json.Doc.parse(raw) catch {
+        std.json.Bad { .. } => fail make_failure("invalid_row: malformed JSON")
+    }
+    let root = doc.root()
+    if !root.is_array() || root.len() != 3 {
+        fail make_failure("invalid_row: expected 3-element tuple")
+    }
+    let .Some(ver_node) = root.at(0) else { fail make_failure("invalid_row") }
+    let .Some(ver) = ver_node.as_u64() else { fail make_failure("invalid_row: bad version") }
+    if ver != FORMAT_VERSION {
+        fail make_failure("invalid_row: unsupported version $ver")
+    }
+    let .Some(tbl_node) = root.at(1) else { fail make_failure("invalid_row") }
+    let .Some(table_name) = tbl_node.as_str() else { fail make_failure("invalid_row: table name must be string") }
+    if table_name.is_empty() {
+        fail make_failure("invalid_row: table name must be non-empty")
+    }
+    let .Some(entries_node) = root.at(2) else { fail make_failure("invalid_row") }
+    if !entries_node.is_array() || entries_node.len() == 0 {
+        fail make_failure("invalid_row: entries must be non-empty array")
+    }
+
+    let entry_count = entries_node.len()
+    let columns: Vec<str> = Vec.with_capacity(entry_count)
+    let encoded_values: Vec<EncodedValue> = Vec.with_capacity(entry_count)
+    let values: Vec<SqlValue> = Vec.with_capacity(entry_count)
+
+    for i in 0u64..entry_count {
+        let .Some(entry) = entries_node.at(i) else { fail make_failure("invalid_row") }
+        if !entry.is_array() || entry.len() != 2 {
+            fail make_failure("invalid_row: malformed column entry")
+        }
+        let .Some(col_node) = entry.at(0) else { fail make_failure("invalid_row") }
+        let .Some(val_node) = entry.at(1) else { fail make_failure("invalid_row") }
+        let .Some(col_name) = col_node.as_str() else { fail make_failure("invalid_row: column name must be string") }
+        if col_name.is_empty() {
+            fail make_failure("invalid_row: column name must be non-empty")
+        }
+        if i > 0 {
+            let cmp = compare_code_units(columns[i - 1], col_name)
+            if cmp is .Equal || cmp is .Greater {
+                fail make_failure("invalid_row: columns must be strictly sorted and unique")
+            }
+        }
+        let pair = decode_sql_value(val_node)?
+        columns.push(col_name)
+        encoded_values.push(move pair.encoded)
+        values.push(move pair.value)
+    }
+
+    let canonical = encode_row_from_encoded(table_name, columns, encoded_values)
+    if canonical != raw {
+        fail make_failure("invalid_row: not in canonical form")
+    }
+
+    DecodedRow { table_name, columns, encoded_values, values }
+}

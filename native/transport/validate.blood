@@ -1,0 +1,152 @@
+namespace ftransport
+
+priv const HARD_LIMIT: u64 = 68_157_440
+priv const PROVISION_MAX_BYTES: u64 = 134_217_728
+priv const HTTP_TIMEOUT_NS: u64 = 65_000_000_000
+
+priv fn fail_code(code: str) -> ftypes.Failure {
+    ftypes.Failure { code: code.clone() }
+}
+
+priv fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_32(digest)
+}
+
+priv fn sha256_str_hex(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    sha256_hex(raw.view_of())
+}
+
+priv fn is_valid_scope(scope: str) -> bool {
+    let n = scope.len()
+    if n == 0 || n > 96 { return false }
+    for i in 0..n {
+        let b = scope.byte(i)
+        let ok = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 95
+            || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_valid_hex64(id: str) -> bool {
+    id.len() == 64 && std.enc.is_lower_hex(id)
+}
+
+priv fn is_valid_kind(kind: str) -> bool {
+    kind == "journal" || kind == "snapshot" || kind == "blob"
+}
+
+priv fn has_ctl_or_space(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 { return true }
+    }
+    false
+}
+
+priv fn is_safe_header_token(token: str) -> bool {
+    !has_ctl_or_space(token)
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+}
+
+priv fn trim_trailing_slash(url: str) -> str {
+    if url.ends_with("/") {
+        url[0..(url.len() - 1)].clone()
+    } else {
+        url.clone()
+    }
+}
+
+priv fn remote_blocks_url(url: str, scope: str) -> str fails { ftypes.Failure } {
+    if !is_valid_scope(scope) || url.is_empty() || has_ctl_or_space(url) {
+        fail fail_code("invalid_endpoint")
+    }
+    let parsed = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => fail fail_code("invalid_endpoint")
+    }
+    if !parsed.userinfo.is_empty()
+        || parsed.host.is_empty()
+        || parsed.query is .Some(_)
+        || parsed.fragment is .Some(_)
+    {
+        fail fail_code("invalid_endpoint")
+    }
+    let allowed = parsed.scheme == "https"
+        || (parsed.scheme == "http" && is_loopback_host(parsed.host))
+    if !allowed {
+        fail fail_code("https_required")
+    }
+    let base = trim_trailing_slash(url)
+    "$base/v1/spaces/$scope/blocks"
+}
+
+priv fn provision_spaces_url(c_url: str, admin_url: str) -> str fails { ftypes.Failure } {
+    let raw = if admin_url.is_empty() { c_url } else { admin_url }
+    if raw.is_empty() || has_ctl_or_space(raw) {
+        fail fail_code("invalid_endpoint")
+    }
+    let parsed = try {
+        std.url.parse(raw)?
+    } catch {
+        std.Malformed { .. } => fail fail_code("invalid_endpoint")
+    }
+    if !parsed.userinfo.is_empty() || parsed.host.is_empty() {
+        fail fail_code("invalid_endpoint")
+    }
+    let local_ok = (parsed.scheme == "http" || parsed.scheme == "https")
+        && is_loopback_host(parsed.host)
+    if !local_ok {
+        fail fail_code("local_admin_only")
+    }
+    let resolved = try {
+        std.url.Url.resolve(parsed, "/v1/spaces")?
+    } catch {
+        std.Malformed { .. } => fail fail_code("invalid_endpoint")
+    }
+    resolved.href()
+}
+
+priv fn push_curl_quoted(mut out: std.bytes.Bytes, value: str) {
+    out.push_byte(34)
+    let n = value.len()
+    for i in 0..n {
+        let b = value.byte(i)
+        if b == 92 {
+            out.push_byte(92)
+            out.push_byte(92)
+        } else if b == 34 {
+            out.push_byte(92)
+            out.push_byte(34)
+        } else if b == 10 {
+            out.push_byte(92)
+            out.push_byte(110)
+        } else if b == 13 {
+            out.push_byte(92)
+            out.push_byte(114)
+        } else if b == 9 {
+            out.push_byte(92)
+            out.push_byte(116)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
+}
+
+priv fn push_curl_kv(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(key)
+    out.push_str(" = ")
+    push_curl_quoted(mut out, value)
+    out.push_byte(10)
+}

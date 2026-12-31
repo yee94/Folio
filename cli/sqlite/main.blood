@@ -1,0 +1,11 @@
+namespace sqlite_cli
+
+priv layer Rows: fengine.Adapter needs { folio_sql.Sqlite } {
+    fn scan(c: ftypes.Config) -> Vec<ftypes.Item> fails { ftypes.Failure } { folio_sql.scan(c)? }
+    fn apply(c: ftypes.Config, changes: Vec<ftypes.Change>) fails { ftypes.Failure } { folio_sql.apply(c, changes)? }
+    fn merge(base: str, left: str, right: str) -> Option<str> { folio_sql.merge(base, left, right) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, folio_sql.Sqlite, Rows } { fengine.run(std.os.args(), "sqlite") }
+}

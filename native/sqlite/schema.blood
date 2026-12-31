@@ -1,0 +1,362 @@
+namespace folio_sql
+
+priv struct TableSpec {
+    name: str
+    keys: Vec<str>
+    columns: Vec<str>
+}
+
+priv struct ValidatedTable {
+    name: str
+    keys: Vec<str>
+    sorted_columns: Vec<str>
+    key_column_indexes: Vec<u64>
+    non_key_columns: Vec<str>
+    non_key_column_indexes: Vec<u64>
+}
+
+priv struct ValidatedSchema {
+    tables: Vec<ValidatedTable>
+    index_by_name: Map<str, u64>
+    scan_order: Vec<u64>
+    parent_first_order: Vec<u64>
+    child_first_order: Vec<u64>
+}
+
+priv fn quote_ident(ident: str) -> str fails { ftypes.Failure } {
+    if ident.is_empty() || has_nul_byte(ident) {
+        fail make_failure("invalid_identifier")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    for i in 0u64..ident.len() {
+        let b = ident.byte(i)
+        if b == 34u8 {
+            out.push_byte(34u8)
+            out.push_byte(34u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+    out.to_str() catch {
+        std.Malformed { .. } => fail make_failure("invalid_identifier_utf8")
+    }
+}
+
+priv fn assert_identifier(value: str, label: str) -> str fails { ftypes.Failure } {
+    if value.is_empty() {
+        fail make_failure("invalid_schema: $label must be non-empty")
+    }
+    if has_nul_byte(value) {
+        fail make_failure("invalid_schema: $label must not contain NUL bytes")
+    }
+    value.clone()
+}
+
+priv fn parse_str_array(node: std.json.DocNode, label: str) -> Vec<str> fails { ftypes.Failure } {
+    if !node.is_array() {
+        fail make_failure("invalid_tables: $label must be array")
+    }
+    let count = node.len()
+    let out: Vec<str> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let .Some(elem) = node.at(i) else { fail make_failure("invalid_tables: $label") }
+        let .Some(s) = elem.as_str() else { fail make_failure("invalid_tables: $label[$i] must be string") }
+        out.push(s)
+    }
+    out
+}
+
+priv fn parse_tables_json(raw: str) -> Vec<TableSpec> fails { ftypes.Failure } {
+    if raw.is_empty() {
+        fail make_failure("invalid_tables: tables JSON must not be empty")
+    }
+    let doc = std.json.Doc.parse(raw) catch {
+        std.json.Bad { .. } => fail make_failure("invalid_tables: malformed JSON")
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        fail make_failure("invalid_tables: tables must be a JSON array")
+    }
+    let count = root.len()
+    let specs: Vec<TableSpec> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let .Some(item) = root.at(i) else { fail make_failure("invalid_tables") }
+        if !item.is_object() {
+            fail make_failure("invalid_tables: tables[$i] must be object")
+        }
+        let .Some(name_node) = item.get("name") else {
+            fail make_failure("invalid_tables: tables[$i].name missing")
+        }
+        let .Some(name) = name_node.as_str() else {
+            fail make_failure("invalid_tables: tables[$i].name must be string")
+        }
+        let .Some(keys_node) = item.get("keys") else {
+            fail make_failure("invalid_tables: tables[$i].keys missing")
+        }
+        let .Some(cols_node) = item.get("columns") else {
+            fail make_failure("invalid_tables: tables[$i].columns missing")
+        }
+        let keys = parse_str_array(keys_node, "tables[$i].keys")?
+        let columns = parse_str_array(cols_node, "tables[$i].columns")?
+        specs.push(TableSpec { name, keys, columns })
+    }
+    specs
+}
+
+priv fn table_exists_in_db(db: u64, table_name: str) -> bool needs { Sqlite } fails { ftypes.Failure } {
+    let stmt = stmt_prepare(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")?
+    defer stmt_finalize_quiet(stmt)
+    let name_bytes = std.bytes.of_str(table_name)
+    let brc = Sqlite.bind_text(stmt, 1, name_bytes)
+    if brc != SQLITE_OK {
+        fail sqlite_failure(db, "bind_table_name", brc)
+    }
+    let rc = Sqlite.step(stmt)
+    if rc == SQLITE_ROW {
+        let found = stmt_read_text(stmt, 0)?
+        found == table_name
+    } else if rc == SQLITE_DONE {
+        false
+    } else {
+        fail sqlite_failure(db, "step_sqlite_master", rc)
+    }
+}
+
+priv fn inspect_table_columns(db: u64, table_name: str) -> Map<str, i64> needs { Sqlite } fails { ftypes.Failure } {
+    let quoted = quote_ident(table_name)?
+    let sql = "PRAGMA table_xinfo($quoted)"
+    let stmt = stmt_prepare(db, sql)?
+    defer stmt_finalize_quiet(stmt)
+
+    let cols: Map<str, i64> = Map.new()
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SQLITE_ROW {
+            // table_xinfo columns: 0=cid, 1=name, 2=type, 3=notnull, 4=dflt_value, 5=pk, 6=hidden
+            let col_name = stmt_read_text(stmt, 1)?
+            let hidden = Sqlite.column_int64(stmt, 6)
+            cols.insert(move col_name, hidden)
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            fail sqlite_failure(db, "step_table_xinfo", rc)
+        }
+    }
+    cols
+}
+
+priv fn inspect_foreign_key_parents(db: u64, table_name: str) -> Vec<str> needs { Sqlite } fails { ftypes.Failure } {
+    let quoted = quote_ident(table_name)?
+    let sql = "PRAGMA foreign_key_list($quoted)"
+    let stmt = stmt_prepare(db, sql)?
+    defer stmt_finalize_quiet(stmt)
+
+    let parents: Vec<str> = []
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SQLITE_ROW {
+            // foreign_key_list columns: 0=id, 1=seq, 2=table, 3=from, 4=to, ...
+            if Sqlite.column_type(stmt, 2) == SQLITE_TEXT {
+                let parent_name = stmt_read_text(stmt, 2)?
+                parents.push(parent_name)
+            }
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            fail sqlite_failure(db, "step_fk_list", rc)
+        }
+    }
+    parents
+}
+
+priv fn validate_and_inspect_tables(db: u64, specs: Vec<TableSpec>) -> ValidatedSchema needs { Sqlite } fails { ftypes.Failure } {
+    let tables: Vec<ValidatedTable> = Vec.with_capacity(specs.len())
+    let index_by_name: Map<str, u64> = Map.new()
+    let lower_to_idx: Map<str, u64> = Map.new()
+
+    for i in 0u64..specs.len() {
+        let raw_table = specs[i]
+        let table_name = assert_identifier(raw_table.name, "tables[$i].name")?
+        let lower_name = std.text.ascii_lower_str(table_name)
+        if lower_name.starts_with("sqlite_") {
+            fail make_failure("invalid_schema: SQLite internal table is not allowed: $table_name")
+        }
+        if lower_to_idx.contains(lower_name) {
+            fail make_failure("invalid_schema: duplicate table in allowlist: $table_name")
+        }
+        if !table_exists_in_db(db, table_name)? {
+            fail make_failure("invalid_schema: table does not exist in database: $table_name")
+        }
+        if raw_table.keys.is_empty() {
+            fail make_failure("invalid_schema: table $table_name must declare at least one key column")
+        }
+        if raw_table.columns.is_empty() {
+            fail make_failure("invalid_schema: table $table_name must declare at least one column")
+        }
+
+        let keys: Vec<str> = Vec.with_capacity(raw_table.keys.len())
+        let key_set: Set<str> = Set.new()
+        for k in 0u64..raw_table.keys.len() {
+            let col = assert_identifier(raw_table.keys[k], "tables[$i].keys[$k]")?
+            if key_set.contains(col) {
+                fail make_failure("invalid_schema: duplicate key column $col in table $table_name")
+            }
+            let _ = key_set.insert(col.clone())
+            keys.push(col)
+        }
+
+        let columns: Vec<str> = Vec.with_capacity(raw_table.columns.len())
+        let col_set: Set<str> = Set.new()
+        for c in 0u64..raw_table.columns.len() {
+            let col = assert_identifier(raw_table.columns[c], "tables[$i].columns[$c]")?
+            if col_set.contains(col) {
+                fail make_failure("invalid_schema: duplicate column $col in table $table_name")
+            }
+            let _ = col_set.insert(col.clone())
+            columns.push(col)
+        }
+
+        for k in 0u64..keys.len() {
+            if !col_set.contains(keys[k]) {
+                fail make_failure("invalid_schema: key column ${keys[k]} must be included in columns for table $table_name")
+            }
+        }
+
+        let schema_cols = inspect_table_columns(db, table_name)?
+        for c in 0u64..columns.len() {
+            let col = columns[c]
+            let .Some(hidden) = schema_cols.get_view(col) else {
+                fail make_failure("invalid_schema: column $col does not exist in table $table_name")
+            }
+            if hidden != 0 {
+                fail make_failure("invalid_schema: generated or hidden column $col in table $table_name is not writable")
+            }
+        }
+
+        let sorted_columns = columns
+        sorted_columns.sort_by { a, b => compare_code_units(a, b) }
+
+        let col_idx_map: Map<str, u64> = Map.new()
+        for idx in 0u64..sorted_columns.len() {
+            col_idx_map.insert(sorted_columns[idx].clone(), idx)
+        }
+
+        let key_column_indexes: Vec<u64> = Vec.with_capacity(keys.len())
+        for k in 0u64..keys.len() {
+            let .Some(idx_v) = col_idx_map.get_view(keys[k]) else {
+                fail make_failure("invalid_schema: internal key index missing")
+            }
+            key_column_indexes.push(idx_v)
+        }
+
+        let non_key_columns: Vec<str> = []
+        let non_key_column_indexes: Vec<u64> = []
+        for idx in 0u64..sorted_columns.len() {
+            let col = sorted_columns[idx]
+            if !key_set.contains(col) {
+                non_key_columns.push(col.clone())
+                non_key_column_indexes.push(idx)
+            }
+        }
+
+        let table_idx = tables.len()
+        lower_to_idx.insert(move lower_name, table_idx)
+        index_by_name.insert(table_name.clone(), table_idx)
+        tables.push(ValidatedTable {
+            name: table_name
+            keys
+            sorted_columns
+            key_column_indexes
+            non_key_columns
+            non_key_column_indexes
+        })
+    }
+
+    let n_tables = tables.len()
+    let scan_order: Vec<u64> = Vec.with_capacity(n_tables)
+    for idx in 0u64..n_tables {
+        scan_order.push(idx)
+    }
+    scan_order.sort_by { a, b => compare_code_units(tables[a].name, tables[b].name) }
+
+    // Build FK dependency graph among allowlisted tables: parent_idx -> children
+    let children_by_parent: Vec<Vec<u64>> = Vec.with_capacity(n_tables)
+    let in_degree: Vec<u64> = Vec.filled(n_tables, 0u64)
+    for _ in 0u64..n_tables {
+        children_by_parent.push([])
+    }
+
+    for s in 0u64..n_tables {
+        let child_idx = scan_order[s]
+        let fk_parents = inspect_foreign_key_parents(db, tables[child_idx].name)?
+        let seen_parents: Set<u64> = Set.new()
+        for p in 0u64..fk_parents.len() {
+            let parent_lower = std.text.ascii_lower_str(fk_parents[p])
+            if lower_to_idx.get_view(parent_lower) is .Some(parent_idx) {
+                if parent_idx != child_idx && !seen_parents.contains(parent_idx) {
+                    let _ = seen_parents.insert(parent_idx)
+                    children_by_parent[parent_idx].push(child_idx)
+                    in_degree[child_idx] += 1
+                }
+            }
+        }
+    }
+
+    // Deterministic Kahn's topological sort (parents before children)
+    let ready: Vec<u64> = []
+    for s in 0u64..n_tables {
+        let idx = scan_order[s]
+        if in_degree[idx] == 0 {
+            ready.push(idx)
+        }
+    }
+
+    let parent_first_order: Vec<u64> = Vec.with_capacity(n_tables)
+    let visited: Vec<bool> = Vec.filled(n_tables, false)
+
+    while !ready.is_empty() {
+        // Keep ready sorted descending so pop() extracts the lexicographically smallest table name in O(1)
+        ready.sort_by { a, b => compare_code_units(tables[b].name, tables[a].name) }
+        let current = ready.pop() catch {
+            NotFound {} => break
+        }
+        visited[current] = true
+        parent_first_order.push(current)
+
+        let children = children_by_parent[current]
+        for c in 0u64..children.len() {
+            let child_idx = children[c]
+            in_degree[child_idx] -= 1
+            if in_degree[child_idx] == 0 {
+                ready.push(child_idx)
+            }
+        }
+    }
+
+    // Append any remaining tables involved in mutual FK cycles in deterministic scan order
+    if parent_first_order.len() < n_tables {
+        for s in 0u64..n_tables {
+            let idx = scan_order[s]
+            if !visited[idx] {
+                parent_first_order.push(idx)
+            }
+        }
+    }
+
+    let child_first_order: Vec<u64> = Vec.with_capacity(n_tables)
+    let rev_i = parent_first_order.len()
+    while rev_i > 0 {
+        rev_i -= 1
+        child_first_order.push(parent_first_order[rev_i])
+    }
+
+    ValidatedSchema {
+        tables
+        index_by_name
+        scan_order
+        parent_first_order
+        child_first_order
+    }
+}

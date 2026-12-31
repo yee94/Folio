@@ -30,14 +30,21 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
           bun-version: 1.5.0
+      - if: runner.os == 'Linux'
+        run: sudo apt-get install -y sqlite3 libsqlite3-dev
       - run: bun run check
       - run: blood check && blood lint && blood test
-      - run: bash bindings/scripts/build-c.sh && build/bindings/c/folio_test
-      - run: bun scripts/verify-readme.ts
+      - name: Build and test each Blood CLI independently
+        run: |
+          bash scripts/build-cli.sh markdown
+          bash scripts/build-cli.sh sqlite
+          python3 scripts/package-cli.py
+          python3 scripts/verify-readme.py
       - if: runner.os == 'Linux'
         run: |
           docker build -f deploy/Dockerfile -t folio-server:ci .
-          bun scripts/hosted-e2e.ts
+          python3 scripts/test-native-hosted.py
+      - run: bash bindings/scripts/build-c.sh && build/bindings/c/folio_test
       - run: bash scripts/package.sh
       - if: runner.os == 'Linux'
         name: Build Android arm64 SDK and verify Kotlin against packaged classes
@@ -83,6 +90,15 @@ jobs:
           if ($LASTEXITCODE) { throw 'Native build failed' }
           bun test --timeout 30000 core/ integration/
           if ($LASTEXITCODE) { throw 'Windows tests failed' }
+      - name: Standalone Windows CLIs
+        shell: pwsh
+        run: |
+          foreach ($kind in 'markdown','sqlite') {
+            & "$env:RUNNER_TEMP/blood/bin/blood.exe" build "${kind}_cli.main" --release -o "build/folio-$kind.exe"
+            if ($LASTEXITCODE) { throw "Build failed for $kind" }
+          }
+          python scripts/package-cli.py
+          if ($LASTEXITCODE) { throw 'Independent CLI verification failed' }
       - name: Package Windows and retest extracted contents
         shell: pwsh
         run: |
@@ -96,7 +112,9 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: native-windows
-          path: folio-windows-x64.tar.gz
+          path: |
+            folio-windows-x64.tar.gz
+            dist/folio-*.tar.gz
           if-no-files-found: error
   container:
     strategy:
@@ -150,5 +168,11 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
           test -s Folio.aar
           test -s folio-apple-arm64.tar.gz
+          if test -d dist; then mv dist/folio-*.tar.gz .; fi
+          for kind in markdown sqlite; do
+            for target in linux-x86_64 darwin-arm64 windows-x86_64; do
+              test -s "folio-$kind-$target.tar.gz"
+            done
+          done
           sha256sum *.tar.gz Folio.aar > SHA256SUMS
           gh release create "$tag" --prerelease --target "$GITHUB_SHA" --title "Folio $tag" --notes-file ../RELEASE.md *.tar.gz Folio.aar SHA256SUMS

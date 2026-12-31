@@ -1,0 +1,141 @@
+namespace fengine
+
+priv struct Replica {
+    dir: str
+    actor: str
+    sip: std.crypto.SipKey
+    st: folio.State
+    book: Ledger
+}
+
+priv fn load(c: ftypes.Config, file: str, adapter: str) -> Replica needs { std.sys.Random, std.sys.Fs } fails { ftypes.Failure } {
+    if exists("$file.db")? { fail bad("existing_bun_metadata_use_new_device_invitation") }
+    let dir = "$file.folio"
+    let actor = fwire.digest(c.public_key)
+    let sip = std.crypto.SipKey.random() ?? fail bad("random_failed")
+    let fields: Vec<str> = [adapter.clone(), c.scope.clone(), actor.clone(), c.mode.clone(), c.tables.clone(), fwire.digest(c.key), c.path.clone()]
+    let binding = fwire.digest(std.json.encode(fields))
+    let path = "$dir/state.json"
+    if !exists(dir)? {
+        std.sys.Fs.create_dir_mode(dir, 448) ?? fail bad("create_state_directory_failed")
+        let st = folio.State.empty(c.scope, sip)
+        let book = Ledger { binding: binding.clone(), state: folio.encode_state_only(st).to_str() ?? fail bad("state_encode_failed"), seen: [], outgoing: [], sent: [], previous: [], pending: false, before: [] }
+        persist(path, std.json.encode(book), true)?
+        return Replica { dir: dir.clone(), actor: actor.clone(), sip: sip, st: move st, book: move book }
+    }
+    let book = std.json.decode<Ledger>(read(path)?) ?? fail bad("invalid_ledger")
+    if book.binding != binding { fail bad("storage_identity_mismatch") }
+    let state = folio.parse_state_json(book.state, sip) ?? fail bad("invalid_state")
+    let st = folio.normalize_and_validate_state(move state, sip) ?? fail bad("invalid_state")
+    if st.scope != c.scope { fail bad("wrong_space") }
+    Replica { dir: move dir, actor: move actor, sip: sip, st: move st, book: move book }
+}
+
+priv fn save(mut r: Replica) needs { std.sys.Fs, std.sys.Random } fails { ftypes.Failure } {
+    r.book.state = folio.encode_state_only(r.st).to_str() ?? fail bad("invalid_state")
+    persist("${r.dir}/state.json", std.json.encode(r.book), false)?
+}
+
+// Reconcile a pending external write before capturing new edits. Only replay
+// changes whose on-disk value is still the old value or the intended result.
+priv fn recover(mut r: Replica, c: ftypes.Config) needs { Adapter, std.sys.Fs, std.sys.Random } fails { ftypes.Failure } {
+    if !r.book.pending { return }
+    let actual = index(Adapter.scan(c)?, r.sip)?
+    let before = index(r.book.before, r.sip)?
+    let changes = diff(r.book.before, view_items(r.st), r.sip)?
+    let todo: Vec<ftypes.Change> = []
+    for i in 0..changes.len() {
+        let change = changes[i]
+        let current = actual.get_cloned_str(change.key)
+        if change.deleted && current is .None { continue }
+        if current is .Some(v) { if !change.deleted && v == change.value { continue } }
+        if current != before.get_cloned_str(change.key) { fail bad("external_edit_during_apply") }
+        todo.push(change.clone())
+    }
+    if !todo.is_empty() { Adapter.apply(c, todo)? }
+    r.book.pending = false
+    r.book.before = []
+    save(mut r)?
+}
+
+priv fn queue(mut r: Replica, c: ftypes.Config, changes: Vec<ftypes.Change>, resolving: bool) needs { std.sys.Fs, std.sys.Random } fails { ftypes.Failure } {
+    if changes.is_empty() { return }
+    let ops: Vec<folio.Op> = []
+    let deps = r.st.vector.clone()
+    let touched = std.SecureMap.with_key<str, bool>(r.sip)
+    let history: Vec<Previous> = []
+    for i in 0..changes.len() {
+        let ch = changes[i]
+        let seq = folio.map_u64_get(deps, r.actor) + 1
+        let kind: folio.OpKind = if ch.deleted { .Delete } else if resolving { .Resolve } else { .Put }
+        if r.st.heads.get_view_str(ch.key) is .Some(tips) {
+            if !resolving && conflict(tips) { fail bad("explicit_resolution_required") }
+            if !resolving && !ch.deleted && tips.len() == 1 && tips[0].kind != .Delete {
+                history.push(Previous { key: ch.key.clone(), seq: seq, value: tips[0].value.clone() })
+            }
+        }
+        touched.insert(ch.key.clone(), true)
+        ops.push(folio.Op { scope: c.scope.clone(), actor: r.actor.clone(), seq: seq, deps: deps.clone(), key: ch.key.clone(), kind: kind, value: ch.value.clone() })
+        deps.insert(r.actor.clone(), seq)
+    }
+    for i in 0..r.book.previous.len() {
+        if touched.get_view_str(r.book.previous[i].key) is .None { history.push(r.book.previous[i].clone()) }
+    }
+    r.book.previous = move history
+    let packet = "{\"kind\":\"journal\",\"ops\":${folio.encode_ops(ops)}}"
+    let bytes = fwire.pack(c, "journal", packet)?
+    let hash = fwire.digest(bytes)
+    let old = std.mem.replace(mut r.st, folio.State.empty(c.scope, r.sip))
+    r.st = folio.apply_ops_to_validated(move old, move ops, r.sip) ?? fail bad("invalid_local_operation")
+    persist("${r.dir}/$hash.journal", bytes, true)?
+    r.book.outgoing.push(hash.clone())
+    r.book.seen.push(move hash)
+}
+
+priv fn capture(mut r: Replica, c: ftypes.Config) -> u64 needs { std.sys.Fs, Adapter, std.sys.Random } fails { ftypes.Failure } {
+    recover(mut r, c)?
+    let changes = diff(view_items(r.st), Adapter.scan(c)?, r.sip)?
+    if !changes.is_empty() {
+        queue(mut r, c, changes, false)?
+        save(mut r)?
+    }
+    changes.len()
+}
+
+priv fn reconcile(mut r: Replica, c: ftypes.Config) needs { std.sys.Fs, Adapter, std.sys.Random } fails { ftypes.Failure } {
+    let changes: Vec<ftypes.Change> = []
+    for i in 0..r.book.previous.len() {
+        let prev = r.book.previous[i]
+        let .Some(tips) = r.st.heads.get_view_str(prev.key) else { continue }
+        if tips.len() != 2 || !conflict(tips) || tips[0].kind != .Put || tips[1].kind != .Put { continue }
+        let local: u64 = if tips[0].actor == r.actor { 0 } else { 1 }
+        if tips[local].actor != r.actor || tips[local].seq != prev.seq || !folio.deps_equivalent(tips[0].deps, tips[1].deps) { continue }
+        if Adapter.merge(prev.value, tips[0].value, tips[1].value) is .Some(value) {
+            changes.push(ftypes.Change { key: prev.key.clone(), value: move value, deleted: false })
+        }
+    }
+    queue(mut r, c, changes, true)?
+}
+
+priv fn apply_intent(mut r: Replica, c: ftypes.Config, move before: Vec<ftypes.Item>) needs { std.sys.Fs, Adapter, std.sys.Random } fails { ftypes.Failure } {
+    r.book.pending = true
+    r.book.before = move before
+    save(mut r)?
+    recover(mut r, c)?
+}
+
+priv fn resolve_choice(mut r: Replica, c: ftypes.Config, path: str) needs { std.sys.Fs, Adapter, std.sys.Random } fails { ftypes.Failure } {
+    let d = parse(read(path)?)?
+    let root = d.root()
+    let key = text(root, "key")?
+    let expected = std.json.decode<Vec<str>>(raw(field(root, "branches")?)?) ?? fail bad("invalid_branches")
+    expected.sort()
+    let .Some(tips) = r.st.heads.get_view_str(key) else { fail bad("stale_conflict") }
+    if !conflict(tips) || expected != branches(tips) { fail bad("stale_conflict") }
+    let deleted = field(root, "value")?.is_null()
+    let value = if deleted { "" } else { text(root, "value")? }
+    let before = view_items(r.st)
+    let changes: Vec<ftypes.Change> = [ftypes.Change { key: move key, value: move value, deleted: deleted }]
+    queue(mut r, c, changes, true)?
+    apply_intent(mut r, c, move before)?
+}

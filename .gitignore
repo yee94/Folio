@@ -17,3 +17,6 @@ node_modules/
 **/.swiftpm/
 **/local.properties
 **/build/
+__pycache__/
+*.folio/
+*.json.lock

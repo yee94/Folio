@@ -1,0 +1,79 @@
+namespace fengine
+
+priv fn usage(adapter: str) -> str {
+    let location = if adapter == "markdown" { "DIRECTORY" } else { "DATABASE TABLES_JSON" }
+    "folio-$adapter\n  init CONFIG SPACE $location [--join INVITATION] [--hosted URL | --journal URL]\n  public CONFIG\n  invite CONFIG PRIVATE_FILE\n  trust CONFIG PEER_PUBLIC_JSON\n  status|capture|conflicts CONFIG\n  resolve CONFIG DECISION_JSON\n  sync CONFIG EXCHANGE_DIRECTORY|--server [--snapshot | --bootstrap HASH]\n  provision CONFIG ADMIN_TOKEN_FILE [LOCAL_ADMIN_URL]\n  capabilities\n"
+}
+
+priv fn execute(args: Vec<str>, adapter: str) -> (str, u8) needs { Adapter, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" { return (usage(adapter), 0) }
+    let cmd = args[0]
+    if cmd == "capabilities" {
+        return ("{\"version\":1,\"adapter\":\"$adapter\",\"runtime\":\"blood\",\"commands\":[\"init\",\"public\",\"invite\",\"trust\",\"status\",\"capture\",\"conflicts\",\"resolve\",\"sync\",\"provision\"]}", 0)
+    }
+    if args.len() < 2 || args[1].is_empty() { fail bad("config_required") }
+    let file = args[1]
+    if cmd == "init" { return (initialize(args, adapter)?, 0) }
+    if !exists(file)? { fail bad("config_missing") }
+    let .Some(lock) = std.sys.Fs.try_lock_path("$file.lock") ?? fail bad("lock_failed") else { fail bad("busy") }
+    defer std.sys.Fs.Lock.release(move lock)
+    let c = config(file, adapter)?
+    match cmd {
+        "public" if args.len() == 2 => return (public_json(c), 0)
+        "invite" if args.len() == 3 => {
+            if adapter == "markdown" { outside(c.path, args[2])? }
+            persist(args[2], json_config(c, adapter, true)?, true)?
+            return ("{\"scope\":\"${c.scope}\",\"created\":true,\"containsSecrets\":true}", 0)
+        }
+        "trust" if args.len() == 3 => {
+            let peer = parse(read(args[2])?)?
+            if text(peer.root(), "scope")? != c.scope { fail bad("wrong_space") }
+            let pk = text(peer.root(), "publicKey")?
+            check_hex(pk)?
+            if !c.writers.contains(pk) {
+                c.writers.push(pk.clone())
+                persist(file, json_config(c, adapter, false)?, false)?
+            }
+            return ("{\"scope\":\"${c.scope}\",\"trusted\":\"${fwire.digest(pk)}\"}", 0)
+        }
+        "provision" if args.len() == 3 || args.len() == 4 => {
+            if c.mode == "peer" { fail bad("destination_forbidden") }
+            let url = if args.len() == 4 { args[3].clone() } else { c.url.clone() }
+            ftransport.provision(c, args[2], url)?
+            return ("{\"scope\":\"${c.scope}\",\"provisioned\":true}", 0)
+        }
+        "status" | "capture" | "conflicts" if args.len() == 2 => ()
+        "resolve" if args.len() == 3 => ()
+        "sync" if args.len() == 3 || args.len() == 4 && args[3] == "--snapshot" || args.len() == 5 && args[3] == "--bootstrap" => {
+            if args[2].is_empty() { fail bad("destination_required") }
+            if args[2] == "--server" && c.mode == "peer" { fail bad("destination_forbidden") }
+            if args[2] != "--server" && adapter == "markdown" {
+                let target = args[2]
+                if exists(target)? { outside(c.path, std.path.join(target, c.scope))? } else { outside(c.path, target)? }
+            }
+        }
+        _ => fail bad("invalid_arguments")
+    }
+    let r = load(c, file, adapter)?
+    if cmd == "status" { return (status(r, c, 0, 0, 0, 0, "")?, 0) }
+    if cmd == "conflicts" { return (report_conflicts(r.st), 0) }
+    let count = capture(mut r, c)?
+    if cmd == "sync" { return exchange(mut r, c, args, count)? }
+    if cmd == "resolve" { resolve_choice(mut r, c, args[2])? }
+    (status(r, c, count, 0, 0, 0, "")?, 0)
+}
+
+pub fn run(args: Vec<str>, adapter: str) -> u8 needs { Adapter, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    let result: Result<(str, u8), ftypes.Failure> = try { execute(args, adapter)? }
+    match move result {
+        .Ok(pair) => {
+            let (message, code) = move pair
+            std.sys.Stdio.write_out("$message\n") ?? return 1
+            code
+        }
+        .Err(err) => {
+            std.sys.Stdio.write_err_bytes("{\"error\":${std.json.encode(err.code)}}\n") ?? return 1
+            1
+        }
+    }
+}

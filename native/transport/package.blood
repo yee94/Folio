@@ -1,0 +1,8 @@
+Package {
+    name: "folio_transport"
+    caps: [.Fs, .Process, .Env]
+    test_caps: [.Fs, .Process, .Env, .Net, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "folio_types", source: .Path { path: "../contract" }, caps: [] }
+    ]
+}

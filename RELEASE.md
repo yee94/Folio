@@ -1,5 +1,5 @@
-Folio 无界面同步候选版。面向测试副本，包含 Blood 合并核心、Bun 宿主、Markdown 与 SQLite 适配器、加密交换和可选自托管服务。RC2 将 Android 构建固定到 Gradle 8.11.1 内置的 Kotlin 2.0.20，解决 RC1 在 Kotlin 2.0 宿主上的元数据版本不兼容。
+Folio RC3 将 Markdown 和 SQLite 拆成两个独立 Blood 命令行包。按平台下载 `folio-markdown-*` 或 `folio-sqlite-*`，校验 `SHA256SUMS` 后解压运行。每包只有一个程序和对应的 README。无需 Bun、Node 或 Blood 编译器。SQLite 使用系统库，远端服务模式调用系统 curl。
 
-下载匹配平台的附件，使用 `SHA256SUMS` 校验。桌面包解压后从包目录执行 `bun test integration`，然后使用 README 中的两个示例。Bun 版本为 1.5.0。源码构建使用 Blood 0.0.28。Android 使用 `Folio.aar`，Apple 包提供 XCFramework 和 Swift 封装。`folio-server-*` 为离线 Docker 镜像，通过 `docker load -i` 导入。
+旧设备请用 RC2 导出邀请，以新身份在空目录或预建空表的数据库中恢复。保留旧进度和原数据。同步格式兼容，元数据存储不同。请先在数据副本上试用，Blood 0.0.28 的标准加密库尚未经生产安全审计。
 
-本次为预发布。尚未通过五端完整验收和 100 倍性能门槛。请使用数据副本，保留原始数据和设备密钥备份。不要将管理入口暴露到公网。已知限制见 README。
+另附嵌入式 SDK、Apple XCFramework、Android AAR 和两种架构的 Docker 服务镜像。Bun 仍用于独立的 TypeScript 宿主和服务。整体 100 倍性能门槛尚未达标。

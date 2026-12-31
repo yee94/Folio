@@ -1,12 +1,33 @@
 # Folio
 
-Folio 是一个可嵌入的离线同步库。Blood 核心按因果关系合并操作，Bun 宿主负责 SQLite 持久化、文件读写、签名加密和网络交换。Runmark、Yuri 等应用可以只嵌入原生库，自行决定数据如何保存和传输。
+Folio 是一套无界面离线同步库。两个命令行程序分别用 Blood 实现，共用因果合并、签名、加密和传输逻辑。两者都可以独立下载安装，运行不需要 Bun、Node 或 Blood 编译器。
 
-**当前为候选版。请先用数据副本试用。** 现在适合验证两端交换、冲突和恢复。尚未达到 100 倍性能目标或完成五端正式验收。规格描述的是目标范围，见[本版限制](#本版限制)。
+## 选择一个 CLI
+
+从[私有 Release](https://github.com/yee94/Folio/releases)下载对应平台的单独压缩包，核对 `SHA256SUMS` 后解压。每包包含一个原生可执行文件和操作示例。Windows 命令带 `.exe` 后缀。
+
+| 场景 | 独立包 | 使用指南 |
+| --- | --- | --- |
+| 笔记目录 | `folio-markdown-<平台>-<架构>.tar.gz` | [Markdown 双端同步](cli/markdown/README.md) |
+| 已有 SQLite 数据库 | `folio-sqlite-<平台>-<架构>.tar.gz` | [SQLite 双端同步](cli/sqlite/README.md) |
+
+从源码构建使用 [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)。两个包可以任选一个构建。SQLite 需要系统开发库，Linux 可安装 `libsqlite3-dev`。目录交换无外部命令依赖，`--server` 调用系统 `curl`。
+
+```sh
+bash scripts/build-cli.sh markdown
+./build/folio-markdown help
+
+bash scripts/build-cli.sh sqlite
+./build/folio-sqlite help
+```
+
+**请先使用数据副本。** RC2 已有设备应从旧程序导出邀请，再在空目录或已建表的空库中用 `init --join` 新建独立身份。新程序可读取旧版邀请和签名密文，但不会复用旧元数据库。配对时仅经可信加密渠道交付邀请，核对对方公钥后再执行 `trust`。每一轮 `sync` 都可能传播删除。
+
+## 嵌入式 SDK 和可选服务
 
 | 使用方式 | 发布附件 | 入口 |
 | --- | --- | --- |
-| macOS arm64、Linux x64、Windows x64 | `folio-darwin-arm64.tar.gz`、`folio-linux-x86_64.tar.gz`、`folio-windows-x64.tar.gz` | Bun CLI、SDK 和 C ABI |
+| macOS arm64、Linux x64、Windows x64 | `folio-darwin-arm64.tar.gz`、`folio-linux-x86_64.tar.gz`、`folio-windows-x64.tar.gz` | Bun 参考宿主和 C ABI |
 | iOS 17.4+、Apple Silicon | `folio-apple-arm64.tar.gz` | [XCFramework 和 Swift 源码](bindings/README.md) |
 | Android arm64-v8a，API 28+ | `Folio.aar` | [Kotlin 接入](bindings/android/README.md)，Kotlin 2.0 宿主请使用 RC2 或更高版本 |
 | Linux amd64、arm64 自托管 | `folio-server-x86_64.tar.gz`、`folio-server-aarch64.tar.gz` | [Docker 离线导入](deploy/README.md) |
@@ -63,7 +84,7 @@ sqlite3 "$demo/b.db" 'SELECT * FROM notes;'
 
 预期输出 `n1|Folio|`。删除和更新也会传播。不要让两个不同的同步工具同时改写同一数据集。
 
-## 接入自己的应用
+### 以 TypeScript 宿主为例
 
 ```ts
 import { Replica, generateIdentity, generateKey } from './sdk'
@@ -91,24 +112,24 @@ try {
 - 用 `status CONFIG` 查询连续进度、冲突数和是否有待恢复的写入。`sent` 只表示本轮已交付的块数，`peerApplied: unknown` 表示没有接收端的应用证明。`missing` 非零时先补齐前驱，CLI 返回状态码 2。
 - `conflicts CONFIG` 返回对象键和分支 ID。SDK 的 `conflicts()` 另含分支内容。保存选择为 JSON 文件，字段为 `key`、当前完整 `branches` 列表和 `value`。Markdown 的值是完整正文，SQLite 使用适配器编码后的整条记录，`null` 表示删除。`resolve CONFIG DECISION_JSON` 提交新操作，下轮同步传播裁决。
 - `sync CONFIG DIRECTORY --snapshot` 发布加密快照，返回其哈希。新建空目标用 `sync CONFIG DIRECTORY --bootstrap HASH` 安装指定基线并补尾部。已有数据的目标会拒绝直接恢复。快照和操作都必须来自可信写入者。
-- 配置文件包含私钥、空间密钥和访问令牌。旁边的 `.db` 含本地明文视图、进度及待发记录。二者放在私有目录，随业务数据一起做一致性备份。不要在写入身份不变时删除或回滚元数据。
+- 配置文件包含私钥、空间密钥和访问令牌。原生 CLI 的 `CONFIG.folio/` 含明文状态、进度及待发记录。二者放在私有目录，随业务数据一起做一致性备份。不要在写入身份不变时删除或回滚元数据。
 
 ## 可选的自托管服务
 
 参见 [Docker 部署](deploy/README.md)。服务只需运行 Bun 容器。公网使用由部署方提供的 HTTPS 反向代理，私网可经已有网络访问。Folio 不要求 Tandem，也不提供组网或任意端口中继。
 
-CLI 配置默认 `peer`。使用服务器时在首次打开元数据库之前为两个设备的配置设置相同的 `mode` 和 `url`。`hosted` 可发布快照，`journal` 仅托管增量，不能单独保证新机恢复。管理入口应仅限本机。客户端和管理员同机时，可用 `provision CONFIG ADMIN_TOKEN_FILE http://127.0.0.1:8081` 初始化空间。异机时只交付令牌摘要，按部署指南开户。普通设备调用 `sync CONFIG --server`。严禁把管理令牌放进设备配置或上传客户端私钥。Agent 说明见 [同步](skills/folio/SKILL.md) 与 [部署](skills/folio-deploy/SKILL.md)。
+CLI 配置默认 `peer`。使用服务器时在两端 `init` 都传入相同的 `--hosted URL` 或 `--journal URL`。`hosted` 可发布快照，`journal` 仅托管增量，不能单独保证新机恢复。管理入口应仅限本机。客户端和管理员同机时，可用 `provision CONFIG ADMIN_TOKEN_FILE http://127.0.0.1:8081` 初始化空间。异机时只交付令牌摘要，按部署指南开户。普通设备调用 `sync CONFIG --server`。严禁把管理令牌放进设备配置或上传客户端私钥。Agent 说明见 [同步](skills/folio/SKILL.md) 与 [部署](skills/folio-deploy/SKILL.md)。
 
 ## 本版限制
 
 - 宿主使用批量扫描和本地写入意图，业务库与元数据库之间没有分布式事务。外部编辑器并发写入时请先备份。Markdown 以相对路径识别文件，改名和编辑并发需要人工核对。
 - SDK 以 1 MiB 为单位传输大型密文快照。同一清单重复下载时会复用本机已验证块。生成与恢复仍需在内存里处理完整快照，未压缩批次或快照上限 64 MiB，实际可用大小还受内存与服务限额约束。尚未完成超大库流式恢复、历史裁剪、冷热分区或自动快照选择。同步时会列举块索引。
 - 设备公钥列表由宿主管理。配置中的空间访问令牌是共享凭据，当前 CLI 未提供完整账号审批、在线密钥轮换或模式迁移。仅在互信设备和隔离测试数据上使用。
-- 原生库提供合并原语。CLI 及两种适配器依赖 Bun。尚未验证真实 Runmark、Yuri 产品接入。CI 候选包不代表所有平台和性能规格达标。
+- 原生库提供合并原语。原生 CLI 使用 Blood 0.0.28 的标准加密库，尚未经过生产安全审计。TypeScript SDK 和可选服务仍使用 Bun。尚未验证真实 Runmark、Yuri 产品接入。CI 候选包不代表所有平台和性能规格达标。
 
 ## 规格与验收
 
-执行 `bun run check` 编译原生库并运行宿主测试。`bun scripts/verify-readme.ts` 在临时目录执行上面的两个示例。运行 `bun scripts/hosted-e2e.ts` 前先本地构建 `folio-server:ci` 镜像。脚本会创建两个测试空间，在服务重启后验证第二端恢复，最后移除测试容器和卷。
+用 `blood test` 运行原生单测。构建两个 CLI 后，执行 `python3 scripts/test_native.py` 在空 PATH 下进行三端同步测试。`python3 scripts/verify-readme.py` 执行两个包的示例。运行 `python3 scripts/test-native-hosted.py` 前先本地构建 `folio-server:ci` 镜像。脚本会创建两个测试空间，在服务重启后验证第二端恢复，最后移除测试容器和卷。
 
 [缩比基准报告](benchmarks/results/baseline.md) 记录 10 轮配对测量、原始耗时和置信区间。该报告使用内核测试与回环网络探针，无法推断真实公网端到端倍数。完整命令见 [benchmarks](benchmarks/README.md)。
 

@@ -1,0 +1,534 @@
+namespace fwire
+
+pub const LIMIT: u64 = 64 * 1024 * 1024
+pub const HARD_LIMIT: u64 = LIMIT + 1024 * 1024
+
+priv const AEAD_VERSION: u8 = 1u8
+priv const AEAD_SALT_LEN: u64 = 16
+priv const AEAD_IV_LEN: u64 = 12
+priv const AEAD_TAG_LEN: u64 = 16
+priv const AEAD_HEADER_LEN: u64 = 1 + 4 + AEAD_SALT_LEN + AEAD_IV_LEN
+priv const AEAD_OVERHEAD: u64 = AEAD_HEADER_LEN + AEAD_TAG_LEN
+priv const DEFAULT_KEY_EPOCH: u32 = 1u32
+priv const BATCH_ENVELOPE_VERSION: u8 = 1u8
+priv const BATCH_HEADER_LEN: u64 = 1 + 32 + 64
+priv const MAX_FRAME_LEN: u64 = 4294967295
+priv const MAX_MANIFEST_CHUNKS: u64 = 128
+
+priv fn bad(code: str) -> ftypes.Failure {
+    ftypes.Failure { code: code.clone() }
+}
+
+priv fn validate_scope(scope: str) fails { ftypes.Failure } {
+    if scope.is_empty() {
+        fail bad("invalid_scope")
+    }
+}
+
+priv fn kind_to_byte(kind: str) -> u8 fails { ftypes.Failure } {
+    match kind {
+        "journal" => 0u8
+        "snapshot" => 1u8
+        "manifest" => 2u8
+        _ => fail bad("invalid_kind")
+    }
+}
+
+priv fn byte_to_kind(b: u8) -> str fails { ftypes.Failure } {
+    match b {
+        0u8 => "journal"
+        1u8 => "snapshot"
+        2u8 => "manifest"
+        _ => fail bad("invalid_kind")
+    }
+}
+
+priv fn is_lower_hex_64(s: str) -> bool {
+    s.len() == 64 && std.enc.is_lower_hex(s)
+}
+
+priv fn normalize_hex32(s: str, code: str) -> str fails { ftypes.Failure } {
+    if s.len() != 64 {
+        fail bad(code)
+    }
+    for i in 0..64 {
+        if std.enc.hex_nibble(s.byte(i)).is_none() {
+            fail bad(code)
+        }
+    }
+    std.text.ascii_lower_str(s)
+}
+
+priv fn parse_hex32(s: str, code: str) -> [u8; 32] fails { ftypes.Failure } {
+    if s.len() != 64 {
+        fail bad(code)
+    }
+    let out: [u8; 32] = std.crypto.Wipe.wipe_blank()
+    let n = std.enc.hex_decode(s, mut out) catch {
+        std.Malformed { .. } => fail bad(code)
+    }
+    if n != 32 {
+        std.crypto.Wipe.wipe_in_place(mut out)
+        fail bad(code)
+    }
+    out
+}
+
+priv fn copy_slice_32(src: [u8]) -> [u8; 32] requires src.len == 32 {
+    let out: [u8; 32] = std.crypto.Wipe.wipe_blank()
+    for i in 0..32 {
+        out[i] = src[i]
+    }
+    out
+}
+
+priv fn push_frame_bytes(mut out: std.bytes.Bytes, data: [u8]) fails { ftypes.Failure } {
+    if data.len() > MAX_FRAME_LEN {
+        fail bad("frame_too_large")
+    }
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+priv fn push_frame_str(mut out: std.bytes.Bytes, s: str) fails { ftypes.Failure } {
+    if s.len() > MAX_FRAME_LEN {
+        fail bad("frame_too_large")
+    }
+    out.push_u32_be(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn build_key_info(version: u8, epoch: u32, scope: str, content_type: str) -> std.bytes.Bytes fails { ftypes.Failure } {
+    let ver_s = "${version}"
+    let ep_s = "${epoch}"
+    let out = std.bytes.Bytes.with_capacity(64 + scope.len() + content_type.len())
+    push_frame_str(mut out, "folio:aead-key")?
+    push_frame_str(mut out, ver_s)?
+    push_frame_str(mut out, ep_s)?
+    push_frame_str(mut out, scope)?
+    push_frame_str(mut out, content_type)?
+    out
+}
+
+priv fn build_aad(header: [u8], scope: str, content_type: str) -> std.bytes.Bytes fails { ftypes.Failure } {
+    let out = std.bytes.Bytes.with_capacity(64 + header.len() + scope.len() + content_type.len())
+    push_frame_str(mut out, "folio:aead-aad")?
+    push_frame_bytes(mut out, header)?
+    push_frame_str(mut out, scope)?
+    push_frame_str(mut out, content_type)?
+    out
+}
+
+priv fn build_batch_signing_input(
+    scope: str,
+    epoch: u32,
+    content_type: str,
+    writer_pub_hex: str,
+    payload: [u8],
+) -> std.bytes.Bytes fails { ftypes.Failure } {
+    let ep_s = "${epoch}"
+    let out = std.bytes.Bytes.with_capacity(128 + scope.len() + content_type.len() + payload.len())
+    push_frame_str(mut out, "folio:batch:v1")?
+    push_frame_str(mut out, scope)?
+    push_frame_str(mut out, ep_s)?
+    push_frame_str(mut out, content_type)?
+    push_frame_str(mut out, writer_pub_hex)?
+    push_frame_bytes(mut out, payload)?
+    out
+}
+
+priv fn actor_id_lower(pub_lower_hex: str) -> str {
+    let raw = std.bytes.of_str(pub_lower_hex)
+    digest(raw.view_of())
+}
+
+/// Pure lowercase SHA-256 hex digest of `data`.
+pub fn digest(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// Generates 32 cryptographically secure random bytes as 64 lowercase hex characters.
+pub fn fresh() -> str needs { std.sys.Random } fails { ftypes.Failure } {
+    let raw = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => fail bad("random_failed")
+    }
+    if raw.len() != 32 {
+        std.crypto.Wipe.wipe_in_place(mut raw)
+        fail bad("random_failed")
+    }
+    let hex = std.enc.hex_str(raw.view_of())
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    hex
+}
+
+/// Derives the 64-char lowercase hex Ed25519 public key from a 32-byte hex private key seed.
+pub fn public_key(private_key: str) -> str fails { ftypes.Failure } {
+    let seed = parse_hex32(private_key, "invalid_private_key")?
+    defer std.crypto.Wipe.wipe_in_place(mut seed)
+    let pub_bytes = std.crypto.ed25519_public(seed)
+    std.enc.hex_32(pub_bytes)
+}
+
+/// Compresses, signs, and AEAD-encrypts a Folio packet into the wire format compatible with sdk/wire.ts.
+pub fn pack(c: ftypes.Config, kind: str, packet_json: str) -> std.bytes.Bytes needs { std.sys.Random } fails { ftypes.Failure } {
+    validate_scope(c.scope)?
+    let kind_byte = kind_to_byte(kind)?
+
+    // Validate packet_json is a JSON object whose "kind" matches `kind`.
+    let pdoc = std.json.Doc.parse(packet_json) catch {
+        std.json.Bad { .. } => fail bad("invalid_packet")
+    }
+    let proot = pdoc.root()
+    if !proot.is_object() {
+        fail bad("invalid_packet")
+    }
+    let .Some(pkind_node) = proot.get("kind") else {
+        fail bad("invalid_kind")
+    }
+    let .Some(pkind) = pkind_node.as_str() else {
+        fail bad("invalid_kind")
+    }
+    if pkind != kind {
+        fail bad("invalid_kind")
+    }
+
+    let clean_packet = std.text.from_utf8_slice(proot.raw_bytes()) catch {
+        std.Malformed { .. } => fail bad("invalid_packet")
+    }
+
+    // Validate keys before compressing or drawing randomness.
+    let master_key = parse_hex32(c.key, "invalid_key")?
+    defer std.crypto.Wipe.wipe_in_place(mut master_key)
+
+    let writer_pub_hex = normalize_hex32(c.public_key, "invalid_public_key")?
+    let seed = parse_hex32(c.private_key, "invalid_private_key")?
+    defer std.crypto.Wipe.wipe_in_place(mut seed)
+
+    let derived_pub_bytes = std.crypto.ed25519_public(seed)
+    let derived_pub_hex = std.enc.hex_32(derived_pub_bytes)
+    if derived_pub_hex != writer_pub_hex {
+        fail bad("identity_key_mismatch")
+    }
+
+    // Build {"v":1,"scope":c.scope,"packet":<packet_json>}.
+    let env = std.json.Writer.with_capacity(clean_packet.len() + c.scope.len() + 32)
+    env.begin_object()
+    env.field_u64("v", 1)
+    env.field_str("scope", c.scope)
+    env.field_raw("packet", clean_packet) catch {
+        std.json.Bad { .. } => fail bad("invalid_packet")
+    }
+    env.end_object()
+    let raw = env.finish_bytes()
+    defer raw.zeroize()
+    if raw.len() > LIMIT {
+        fail bad("batch_too_large")
+    }
+
+    // Gzip compress at level 3 (matching sdk/wire.ts).
+    let body = std.compress.gzip.compress_level(raw.view_of(), 3u8)
+
+    // Sign compressed bytes bound to (scope, epoch=1, contentType=kind, writerPubHex).
+    let signing_input = build_batch_signing_input(
+        c.scope,
+        DEFAULT_KEY_EPOCH,
+        kind,
+        writer_pub_hex,
+        body.view_of(),
+    )?
+    let sig = std.crypto.ed25519_sign_bytes(seed, signing_input.view_of())
+
+    // Inner envelope: [0x01][writerPub: 32B][sig: 64B][payload: body]
+    let inner = std.bytes.Bytes.with_capacity(BATCH_HEADER_LEN + body.len())
+    defer inner.zeroize()
+    inner.push_byte(BATCH_ENVELOPE_VERSION)
+    inner.push_bytes(derived_pub_bytes)
+    inner.push_bytes(sig)
+    inner.push_bytes(body.view_of())
+
+    // Draw 16-byte salt + 12-byte IV from OS CSPRNG.
+    let rnd = std.sys.Random.bytes(AEAD_SALT_LEN + AEAD_IV_LEN) catch {
+        std.os.Errno { .. } => fail bad("random_failed")
+    }
+    if rnd.len() != AEAD_SALT_LEN + AEAD_IV_LEN {
+        fail bad("random_failed")
+    }
+    let rnd_bytes = std.bytes.Bytes.from_vec(move rnd)
+    let salt = rnd_bytes.view_range(0, AEAD_SALT_LEN)
+    let iv = rnd_bytes.view_range(AEAD_SALT_LEN, AEAD_SALT_LEN + AEAD_IV_LEN)
+
+    // Build AEAD header: [version: 1B][epoch: 4B BE][salt: 16B][iv: 12B]
+    let header = std.bytes.Bytes.with_capacity(AEAD_HEADER_LEN)
+    header.push_byte(AEAD_VERSION)
+    header.push_u32_be(DEFAULT_KEY_EPOCH)
+    header.push_bytes(salt)
+    header.push_bytes(iv)
+
+    let info = build_key_info(AEAD_VERSION, DEFAULT_KEY_EPOCH, c.scope, kind)?
+    let aad = build_aad(header.view_of(), c.scope, kind)?
+
+    // HKDF-SHA256 per-message subkey derivation.
+    let prk = std.crypto.hkdf_sha256_extract(salt, master_key)
+    defer std.crypto.Wipe.wipe_in_place(mut prk)
+    let derived_key: [u8; 32] = std.crypto.Wipe.wipe_blank()
+    defer std.crypto.Wipe.wipe_in_place(mut derived_key)
+    std.crypto.hkdf_sha256_expand_into(prk, info.view_of(), mut derived_key) catch {
+        std.crypto.HkdfError.OutputTooLong => fail bad("hkdf_failed")
+    }
+
+    // Final wire output: [kind_byte: 1B][header: 33B][ciphertext][tag: 16B]
+    let out = std.bytes.Bytes.with_capacity(1 + AEAD_HEADER_LEN + inner.len() + AEAD_TAG_LEN)
+    out.push_byte(kind_byte)
+    out.push_bytes(header.view_of())
+    std.crypto.aes_gcm_seal(derived_key, iv, aad.view_of(), inner.view_of(), mut out) catch {
+        std.crypto.AeadError.InvalidKeyLength => fail bad("invalid_key")
+        std.crypto.AeadError.InvalidNonceLength => fail bad("invalid_nonce")
+        std.crypto.AeadError.InputTooLong => fail bad("batch_too_large")
+        std.crypto.AeadError.BadTag => fail bad("seal_failed")
+    }
+    out
+}
+
+priv fn validate_journal_packet(p: std.json.DocNode, actor: str, scope: str) fails { ftypes.Failure } {
+    let .Some(ops) = p.get("ops") else {
+        fail bad("invalid_journal")
+    }
+    if !ops.is_array() || ops.len() == 0 {
+        fail bad("invalid_journal")
+    }
+    let it = ops.elems()
+    while it.next(ops) is .Some(op) {
+        if !op.is_object() {
+            fail bad("invalid_journal")
+        }
+        let .Some(a_node) = op.get("actor") else {
+            fail bad("invalid_journal")
+        }
+        let .Some(a_str) = a_node.as_str() else {
+            fail bad("invalid_journal")
+        }
+        let .Some(s_node) = op.get("scope") else {
+            fail bad("invalid_journal")
+        }
+        let .Some(s_str) = s_node.as_str() else {
+            fail bad("invalid_journal")
+        }
+        if a_str != actor || s_str != scope {
+            fail bad("invalid_journal")
+        }
+    }
+}
+
+priv fn validate_manifest_packet(p: std.json.DocNode) fails { ftypes.Failure } {
+    let .Some(len_node) = p.get("length") else {
+        fail bad("invalid_manifest")
+    }
+    let .Some(len) = len_node.as_u64() else {
+        fail bad("invalid_manifest")
+    }
+    if len < 1 || len > HARD_LIMIT {
+        fail bad("invalid_manifest")
+    }
+    let .Some(chunks) = p.get("chunks") else {
+        fail bad("invalid_manifest")
+    }
+    if !chunks.is_array() || chunks.len() == 0 || chunks.len() > MAX_MANIFEST_CHUNKS {
+        fail bad("invalid_manifest")
+    }
+    let .Some(hash_node) = p.get("hash") else {
+        fail bad("invalid_manifest")
+    }
+    let .Some(hash_str) = hash_node.as_str() else {
+        fail bad("invalid_manifest")
+    }
+    if !is_lower_hex_64(hash_str) {
+        fail bad("invalid_manifest")
+    }
+    let it = chunks.elems()
+    while it.next(chunks) is .Some(ch) {
+        let .Some(ch_str) = ch.as_str() else {
+            fail bad("invalid_manifest")
+        }
+        if !is_lower_hex_64(ch_str) {
+            fail bad("invalid_manifest")
+        }
+    }
+}
+
+priv fn validate_snapshot_packet(p: std.json.DocNode, scope: str) fails { ftypes.Failure } {
+    let .Some(st) = p.get("state") else {
+        fail bad("invalid_snapshot")
+    }
+    if !st.is_object() {
+        fail bad("invalid_snapshot")
+    }
+    let .Some(s_node) = st.get("scope") else {
+        fail bad("invalid_snapshot")
+    }
+    let .Some(s_str) = s_node.as_str() else {
+        fail bad("invalid_snapshot")
+    }
+    if s_str != scope {
+        fail bad("invalid_snapshot")
+    }
+}
+
+/// Decrypts, verifies trusted writer and Ed25519 signature before decompression, validates
+/// packet structure and actor/scope binding, and returns only the inner JSON packet string.
+pub fn unpack(c: ftypes.Config, wire: [u8]) -> str fails { ftypes.Failure } {
+    if wire.len() > HARD_LIMIT {
+        fail bad("block_too_large")
+    }
+    if wire.len() == 0 {
+        fail bad("invalid_kind")
+    }
+    let content_type = byte_to_kind(wire[0])?
+    validate_scope(c.scope)?
+
+    let master_key = parse_hex32(c.key, "invalid_key")?
+    defer std.crypto.Wipe.wipe_in_place(mut master_key)
+
+    // Collect trusted writer public keys: [c.public_key (if non-empty), ...c.writers].
+    let trusted: Vec<str> = Vec.with_capacity(1 + c.writers.len())
+    if !c.public_key.is_empty() {
+        trusted.push(normalize_hex32(c.public_key, "invalid_public_key")?)
+    }
+    for i in 0..c.writers.len() {
+        trusted.push(normalize_hex32(c.writers[i], "invalid_public_key")?)
+    }
+
+    let aead_wire = wire[1..wire.len()]
+    if aead_wire.len() < AEAD_OVERHEAD {
+        fail bad("invalid_ciphertext")
+    }
+    let version = aead_wire[0]
+    if version != AEAD_VERSION {
+        fail bad("unsupported_cipher_version")
+    }
+    let epoch = std.bytes.load_u32_be(aead_wire, 1)
+    if epoch < 1u32 {
+        fail bad("invalid_ciphertext")
+    }
+    if epoch != DEFAULT_KEY_EPOCH {
+        fail bad("missing_epoch_key")
+    }
+
+    let header = aead_wire[0..AEAD_HEADER_LEN]
+    let salt = aead_wire[5..5 + AEAD_SALT_LEN]
+    let iv = aead_wire[5 + AEAD_SALT_LEN..AEAD_HEADER_LEN]
+    let sealed = aead_wire[AEAD_HEADER_LEN..aead_wire.len()]
+
+    let info = build_key_info(version, epoch, c.scope, content_type)?
+    let aad = build_aad(header, c.scope, content_type)?
+
+    let prk = std.crypto.hkdf_sha256_extract(salt, master_key)
+    defer std.crypto.Wipe.wipe_in_place(mut prk)
+    let derived_key: [u8; 32] = std.crypto.Wipe.wipe_blank()
+    defer std.crypto.Wipe.wipe_in_place(mut derived_key)
+    std.crypto.hkdf_sha256_expand_into(prk, info.view_of(), mut derived_key) catch {
+        std.crypto.HkdfError.OutputTooLong => fail bad("hkdf_failed")
+    }
+
+    let inner = std.bytes.Bytes.with_capacity(sealed.len() - AEAD_TAG_LEN)
+    defer inner.zeroize()
+    std.crypto.aes_gcm_open(derived_key, iv, aad.view_of(), sealed, mut inner) catch {
+        std.crypto.AeadError.InvalidKeyLength => fail bad("invalid_key")
+        std.crypto.AeadError.InvalidNonceLength => fail bad("invalid_ciphertext")
+        std.crypto.AeadError.InputTooLong => fail bad("block_too_large")
+        std.crypto.AeadError.BadTag => fail bad("authentication_failed")
+    }
+
+    if inner.len() < BATCH_HEADER_LEN {
+        fail bad("invalid_batch_envelope")
+    }
+    let inner_view = inner.view_of()
+    if inner_view[0] != BATCH_ENVELOPE_VERSION {
+        fail bad("unsupported_batch_version")
+    }
+
+    let writer_pub_slice = inner_view[1..33]
+    let writer_pub_bytes = copy_slice_32(writer_pub_slice)
+    let writer_pub_hex = std.enc.hex_32(writer_pub_bytes)
+    let sig_slice = inner_view[33..BATCH_HEADER_LEN]
+    let payload_slice = inner_view[BATCH_HEADER_LEN..inner_view.len()]
+
+    // Check trusted writer authorization BEFORE signature verification & decompression.
+    if !trusted.contains(writer_pub_hex) {
+        fail bad("untrusted_writer")
+    }
+
+    // Verify Ed25519 signature over compressed bytes BEFORE decompression.
+    let signing_input = build_batch_signing_input(
+        c.scope,
+        epoch,
+        content_type,
+        writer_pub_hex,
+        payload_slice,
+    )?
+    match std.crypto.ed25519_verify_bytes(writer_pub_bytes, signing_input.view_of(), sig_slice) {
+        .Valid => ()
+        .Invalid => fail bad("invalid_signature")
+    }
+
+    let actor = actor_id_lower(writer_pub_hex)
+
+    // Decompress gzip with strict output bound.
+    let raw = std.compress.gzip.decompress(payload_slice, LIMIT) catch {
+        std.compress.gzip.Error.OutputTooLarge => fail bad("batch_too_large")
+        std.compress.gzip.Error.BadMagic => fail bad("invalid_gzip")
+        std.compress.gzip.Error.Corrupt => fail bad("invalid_gzip")
+        std.compress.gzip.Error.Truncated => fail bad("invalid_gzip")
+        std.compress.gzip.Error.ChecksumMismatch => fail bad("invalid_gzip")
+    }
+
+    // Parse envelope JSON.
+    let doc = std.json.Doc.parse_bytes(raw.view_of()) catch {
+        std.json.Bad { .. } => fail bad("incompatible_packet")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail bad("incompatible_packet")
+    }
+    let .Some(v_node) = root.get("v") else {
+        fail bad("incompatible_packet")
+    }
+    let .Some(v_num) = v_node.as_u64() else {
+        fail bad("incompatible_packet")
+    }
+    let .Some(scope_node) = root.get("scope") else {
+        fail bad("incompatible_packet")
+    }
+    let .Some(scope_str) = scope_node.as_str() else {
+        fail bad("incompatible_packet")
+    }
+    if v_num != 1 || scope_str != c.scope {
+        fail bad("incompatible_packet")
+    }
+
+    let .Some(p) = root.get("packet") else {
+        fail bad("invalid_kind")
+    }
+    if !p.is_object() {
+        fail bad("invalid_kind")
+    }
+    let .Some(pk_node) = p.get("kind") else {
+        fail bad("invalid_kind")
+    }
+    let .Some(pk_str) = pk_node.as_str() else {
+        fail bad("invalid_kind")
+    }
+    if pk_str != content_type {
+        fail bad("invalid_kind")
+    }
+
+    match content_type {
+        "journal" => validate_journal_packet(p, actor, c.scope)?
+        "manifest" => validate_manifest_packet(p)?
+        "snapshot" => validate_snapshot_packet(p, c.scope)?
+        _ => fail bad("invalid_kind")
+    }
+
+    std.text.from_utf8_slice(p.raw_bytes()) catch {
+        std.Malformed { .. } => fail bad("incompatible_packet")
+    }
+}

@@ -15,10 +15,9 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$name/build"
 cp "$lib" "$stage/$name/build/"
-git ls-files -z -- README.md RELEASE.md specs benchmarks package.json workspace.blood package.lock core bindings sdk cli adapters crypto server integration skills deploy scripts examples | tar --null -T - -cf - | tar -xf - -C "$stage/$name"
+git ls-files -z -- README.md RELEASE.md specs benchmarks package.json workspace.blood package.lock core bindings sdk cli native adapters crypto server integration skills deploy scripts examples | tar --null -T - -cf - | tar -xf - -C "$stage/$name"
 (
   cd "$stage/$name"
-  bun cli/main.ts capabilities
   bun test integration
 )
 tar -czf "dist/$name.tar.gz" -C "$stage" "$name"

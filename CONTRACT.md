@@ -8,6 +8,8 @@ Shared TS types exported from sdk/types.ts. Scope is a nonempty string represent
 
 ## Adapters
 
+The `folio_markdown_cli` and `folio_sqlite_cli` packages use Blood directly. Each supplies one `fengine.Adapter` implementation and shares the native state and wire layers. Their private `.folio` directories are distinct from the Bun SDK metadata databases. Use a new device identity and invitation when changing hosts.
+
 Shared types live in `sdk/types.ts`. Each adapter exports class implementing `Adapter` with `scan(): Record<string,string>` current selected key->value, `apply(changes:Change[]):void` batch set/delete, optional `merge(base:string,left:string,right:string):string|null` conflict-free three-way merge else null. `Change={key:string,value:string|null}`. Never erase unselected data. The host maintains a durable previous scan, log, conflicts and pending writes. Markdown `adapters/markdown/index.ts` exports `MarkdownAdapter` constructor `(directory:string)` keys relative POSIX paths, utf8 contents. SQLite `adapters/sqlite/index.ts` exports `SQLiteAdapter` constructor `(filename:string,tables:Table[])`, `Table={name:string,keys:string[],columns:string[]}` columns include keys. Provide `close()`. Use bun:sqlite. Adapter tests independent.
 
 ## Server and crypto

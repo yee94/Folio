@@ -1,0 +1,767 @@
+namespace folio_md
+
+priv fn make_config(path: str) -> ftypes.Config {
+    ftypes.Config {
+        scope: "test-scope"
+        path: path.clone()
+        tables: "[]"
+        key: ""
+        token: ""
+        public_key: ""
+        private_key: ""
+        writers: []
+        mode: "peer"
+        url: ""
+    }
+}
+
+priv fn write_raw_file(root: str, rel_posix: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let segs = rel_posix.split("/")
+    let cur = root.clone()
+    for i in 0..(segs.len() - 1) {
+        cur = join_host(cur, segs[i])
+        std.sys.Fs.make_dir_all(cur)?
+    }
+    let full = join_host(cur, segs[segs.len() - 1])
+    std.sys.Fs.write(full, bytes.to_vec())?
+}
+
+priv fn write_text_file(root: str, rel_posix: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_raw_file(root, rel_posix, std.bytes.of_str(content))?
+}
+
+priv fn read_text_file(root: str, rel_posix: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let full = join_segments(root, rel_posix.split("/"))
+    std.sys.Fs.read_text(full)?
+}
+
+priv fn file_exists(root: str, rel_posix: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = join_segments(root, rel_posix.split("/"))
+    std.sys.Fs.exists(full)?
+}
+
+priv fn find_item(items: Vec<ftypes.Item>, key: str) -> Option<str> {
+    for i in 0..items.len() {
+        if items[i].key == key {
+            return .Some(items[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn scan_error_code(c: ftypes.Config) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let _ = scan(c)?
+        .None
+    } catch {
+        ftypes.Failure { code } => .Some(code)
+    }
+}
+
+priv fn apply_error_code(c: ftypes.Config, changes: Vec<ftypes.Change>) -> Option<str> needs { std.sys.Fs } {
+    try {
+        apply(c, changes)?
+        .None
+    } catch {
+        ftypes.Failure { code } => .Some(code)
+    }
+}
+
+priv fn validate_error_code(key: str) -> Option<str> {
+    try {
+        let _ = validate_key(key)?
+        .None
+    } catch {
+        ftypes.Failure { code } => .Some(code)
+    }
+}
+
+priv fn apply_edits_to_lines(base_lines: Vec<str>, edits: Vec<LineEdit>) -> str {
+    let out = std.text.Builder.new()
+    let cursor: u64 = 0
+    for i in 0..edits.len() {
+        let e = edits[i]
+        for k in cursor..e.base_start {
+            out.push_str(base_lines[k])
+        }
+        for r in 0..e.replacement.len() {
+            out.push_str(e.replacement[r])
+        }
+        cursor = e.base_end
+    }
+    for k in cursor..base_lines.len() {
+        out.push_str(base_lines[k])
+    }
+    out.finish()
+}
+
+// ---------- Adapter scan & apply tests ----------
+
+test "scan and apply contract compliance with POSIX keys and UTF-8" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("folio-md-basic")?
+        let root = tmp.path()
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        write_text_file(root, "README.md", "# Hello\n\n世界 🚀\n")?
+        write_text_file(root, "nested/sub/note.markdown", "nested content\n")?
+        write_text_file(root, "UPPER.MD", "uppercase extension\n")?
+
+        let cfg = make_config(root)
+        let items = scan(cfg)?
+        assert items.len() == 3
+        assert items[0].key == "README.md"
+        assert items[0].value == "# Hello\n\n世界 🚀\n"
+        assert items[1].key == "UPPER.MD"
+        assert items[1].value == "uppercase extension\n"
+        assert items[2].key == "nested/sub/note.markdown"
+        assert items[2].value == "nested content\n"
+
+        apply(
+            cfg,
+            [
+                ftypes.Change { key: "notes/new.md", value: "created\n", deleted: false }
+                ftypes.Change { key: "UPPER.MD", value: "", deleted: true }
+            ],
+        )?
+
+        let after = scan(cfg)?
+        assert after.len() == 3
+        assert after[0].key == "README.md"
+        assert after[1].key == "nested/sub/note.markdown"
+        assert after[2].key == "notes/new.md"
+        assert after[2].value == "created\n"
+        assert !file_exists(root, "UPPER.MD")?
+    }
+}
+
+test "unselected files and hidden directories are never read modified or erased" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("folio-md-unselected")?
+        let root = tmp.path()
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        write_text_file(root, "doc.md", "hello\n")?
+        write_raw_file(root, "image.png", [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x00u8, 0xffu8])?
+        write_text_file(root, "data.json", "{\"keep\":true}")?
+        write_text_file(root, "notes/todo.txt", "keep txt")?
+        write_text_file(root, ".hidden.md", "hidden markdown")?
+        write_text_file(root, ".git/README.md", "git internal")?
+        write_text_file(root, ".obsidian/workspace.md", "obsidian config")?
+
+        let cfg = make_config(root)
+        let items = scan(cfg)?
+        assert items.len() == 1
+        assert items[0].key == "doc.md"
+        assert items[0].value == "hello\n"
+
+        // Deleting a markdown file in notes/ must keep notes/todo.txt intact
+        write_text_file(root, "notes/temp.md", "temp")?
+        apply(cfg, [ftypes.Change { key: "notes/temp.md", value: "", deleted: true }])?
+        assert !file_exists(root, "notes/temp.md")?
+        assert read_text_file(root, "notes/todo.txt")? == "keep txt"
+        assert read_text_file(root, "data.json")? == "{\"keep\":true}"
+        assert read_text_file(root, ".hidden.md")? == "hidden markdown"
+        assert read_text_file(root, ".git/README.md")? == "git internal"
+        assert read_text_file(root, ".obsidian/workspace.md")? == "obsidian config"
+
+        // Deleting the only file in an empty subdir cleans up empty parent dirs
+        apply(cfg, [ftypes.Change { key: "deep/empty/a.md", value: "x\n", deleted: false }])?
+        assert file_exists(root, "deep/empty/a.md")?
+        apply(cfg, [ftypes.Change { key: "deep/empty/a.md", value: "", deleted: true }])?
+        assert !file_exists(root, "deep/empty/a.md")?
+        assert !file_exists(root, "deep/empty")?
+        assert !file_exists(root, "deep")?
+        assert std.sys.Fs.exists(root)?
+
+        // Applying to unselected paths must fail with UNSELECTED_PATH without mutation
+        assert apply_error_code(cfg, [ftypes.Change { key: "data.json", value: "", deleted: true }]) == .Some("UNSELECTED_PATH")
+        assert apply_error_code(cfg, [ftypes.Change { key: ".hidden.md", value: "overwrite", deleted: false }]) == .Some("UNSELECTED_PATH")
+        assert apply_error_code(cfg, [ftypes.Change { key: ".git/README.md", value: "", deleted: true }]) == .Some("UNSELECTED_PATH")
+        assert read_text_file(root, "data.json")? == "{\"keep\":true}"
+    }
+}
+
+test "coalesces duplicate keys last-write-wins and suppresses no-op writes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("folio-md-coalesce")?
+        let root = tmp.path()
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        let cfg = make_config(root)
+
+        apply(
+            cfg,
+            [
+                ftypes.Change { key: "a.md", value: "first\n", deleted: false }
+                ftypes.Change { key: "a.md", value: "second\n", deleted: false }
+                ftypes.Change { key: "b.md", value: "temp\n", deleted: false }
+                ftypes.Change { key: "b.md", value: "", deleted: true }
+            ],
+        )?
+
+        let items = scan(cfg)?
+        assert items.len() == 1
+        assert items[0].key == "a.md"
+        assert items[0].value == "second\n"
+        assert !file_exists(root, "b.md")?
+
+        // Re-applying identical content suppresses rewrite (inode and modified stay identical)
+        let a_path = join_host(root, "a.md")
+        let st_before = std.sys.Fs.lstat(a_path)?
+        apply(cfg, [ftypes.Change { key: "a.md", value: "second\n", deleted: false }])?
+        let st_after = std.sys.Fs.lstat(a_path)?
+        assert st_after.inode == st_before.inode
+        assert st_after.modified == st_before.modified
+
+        // Deleting a non-existent file is idempotent
+        apply(cfg, [ftypes.Change { key: "never-existed.md", value: "", deleted: true }])?
+    }
+}
+
+test "handles empty files and large multi-chunk UTF-8 files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("folio-md-large")?
+        let root = tmp.path()
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        let b = std.text.Builder.new()
+        for i in 0..1200u64 {
+            b.push_str("第 ")
+            b.push_u64(i)
+            b.push_str(" 行: Hello Markdown 🚀\n")
+        }
+        let large = b.finish()
+
+        let cfg = make_config(root)
+        apply(
+            cfg,
+            [
+                ftypes.Change { key: "empty.md", value: "", deleted: false }
+                ftypes.Change { key: "large.md", value: large.clone(), deleted: false }
+            ],
+        )?
+
+        let items = scan(cfg)?
+        assert items.len() == 2
+        assert find_item(items, "empty.md") == .Some("")
+        assert find_item(items, "large.md") == .Some(large)
+    }
+}
+
+test "rejects missing file or symlink root directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("folio-md-root")?
+        let parent = tmp.path()
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        let real_dir = join_host(parent, "real")
+        std.sys.Fs.create_dir(real_dir)?
+        let missing_dir = join_host(parent, "does-not-exist")
+        let regular_file = join_host(parent, "regular.txt")
+        std.sys.Fs.write(regular_file, std.bytes.of_str("hi"))?
+
+        assert scan_error_code(make_config("")) == .Some("ROOT_UNAVAILABLE")
+        assert scan_error_code(make_config(missing_dir)) == .Some("ROOT_UNAVAILABLE")
+        assert scan_error_code(make_config(regular_file)) == .Some("ROOT_UNAVAILABLE")
+
+        let link_root = join_host(parent, "link-root")
+        let made_link = try {
+            std.sys.Fs.symlink(real_dir, link_root)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if made_link {
+            assert scan_error_code(make_config(link_root)) == .Some("SYMLINK_FORBIDDEN")
+            assert apply_error_code(
+                make_config(link_root),
+                [ftypes.Change { key: "a.md", value: "x", deleted: false }],
+            ) == .Some("SYMLINK_FORBIDDEN")
+        }
+    }
+}
+
+test "rejects traversal absolute backslash drive control oversized and unselected keys atomically" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("folio-md-keys")?
+        let root = tmp.path()
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        let cfg = make_config(root)
+
+        let long_seg = "${std.text.repeat("a", 260)}.md"
+        let cases: Vec<(str, str)> = [
+            ("", "INVALID_KEY")
+            ("/etc/passwd.md", "PATH_TRAVERSAL")
+            ("../escape.md", "PATH_TRAVERSAL")
+            ("a/../../escape.md", "PATH_TRAVERSAL")
+            ("a/./b.md", "PATH_TRAVERSAL")
+            ("a\\b.md", "PATH_TRAVERSAL")
+            ("C:note.md", "PATH_TRAVERSAL")
+            ("a//b.md", "INVALID_KEY")
+            ("dir/", "INVALID_KEY")
+            ("bad\u{0}name.md", "INVALID_KEY")
+            ("bad\nname.md", "INVALID_KEY")
+            (move long_seg, "INVALID_KEY")
+            (".env.md", "UNSELECTED_PATH")
+            ("dir/.secret/a.md", "UNSELECTED_PATH")
+            ("note.txt", "UNSELECTED_PATH")
+            (".md", "UNSELECTED_PATH")
+            (".markdown", "UNSELECTED_PATH")
+        ]
+
+        for i in 0..cases.len() {
+            let (bad_key, expected_code) = cases[i]
+            assert validate_error_code(bad_key) == .Some(expected_code.clone())
+            // Batch validation must reject BEFORE applying any valid sibling change
+            let err = apply_error_code(
+                cfg,
+                [
+                    ftypes.Change { key: "valid.md", value: "should not be written", deleted: false }
+                    ftypes.Change { key: bad_key.clone(), value: "bad", deleted: false }
+                ],
+            )
+            assert err == .Some(expected_code.clone())
+            assert !file_exists(root, "valid.md")?
+        }
+    }
+}
+
+test "scan skips symlinks and apply refuses to overwrite delete or traverse symlinks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp_root = std.r#test.TempDir.with_prefix("folio-md-sym-root")?
+        let root = tmp_root.path()
+        defer { std.r#test.TempDir.close_quiet(move tmp_root) }
+
+        let tmp_out = std.r#test.TempDir.with_prefix("folio-md-sym-out")?
+        let outside = tmp_out.path()
+        defer { std.r#test.TempDir.close_quiet(move tmp_out) }
+
+        write_text_file(outside, "secret.md", "TOP SECRET")?
+        write_text_file(outside, "nested/outside.md", "OUTSIDE DIR")?
+        write_text_file(root, "normal.md", "ok\n")?
+
+        let secret_path = join_host(outside, "secret.md")
+        let made_links = try {
+            std.sys.Fs.symlink(secret_path, join_host(root, "link-file.md"))?
+            std.sys.Fs.symlink(outside, join_host(root, "link-dir"))?
+            std.sys.Fs.symlink(root, join_host(root, "loop-dir"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+
+        if made_links {
+            let cfg = make_config(root)
+            let items = scan(cfg)?
+            assert items.len() == 1
+            assert items[0].key == "normal.md"
+            assert items[0].value == "ok\n"
+
+            assert apply_error_code(
+                cfg,
+                [ftypes.Change { key: "link-file.md", value: "pwned", deleted: false }],
+            ) == .Some("SYMLINK_FORBIDDEN")
+            assert apply_error_code(
+                cfg,
+                [ftypes.Change { key: "link-file.md", value: "", deleted: true }],
+            ) == .Some("SYMLINK_FORBIDDEN")
+            assert apply_error_code(
+                cfg,
+                [ftypes.Change { key: "link-dir/escape.md", value: "pwned", deleted: false }],
+            ) == .Some("SYMLINK_FORBIDDEN")
+
+            assert read_text_file(outside, "secret.md")? == "TOP SECRET"
+            assert !file_exists(outside, "escape.md")?
+        }
+    }
+}
+
+test "rejects file-vs-directory path conflicts in batch and on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("folio-md-conflict")?
+        let root = tmp.path()
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        let cfg = make_config(root)
+
+        assert apply_error_code(
+            cfg,
+            [
+                ftypes.Change { key: "sub.md", value: "file", deleted: false }
+                ftypes.Change { key: "sub.md/child.md", value: "child", deleted: false }
+            ],
+        ) == .Some("PATH_CONFLICT")
+        assert !file_exists(root, "sub.md")?
+
+        // Existing directory at target file path
+        std.sys.Fs.create_dir(join_host(root, "folder.md"))?
+        assert apply_error_code(
+            cfg,
+            [ftypes.Change { key: "folder.md", value: "file", deleted: false }],
+        ) == .Some("PATH_CONFLICT")
+
+        // Existing regular file at parent directory path
+        write_text_file(root, "parent", "not a dir")?
+        assert apply_error_code(
+            cfg,
+            [ftypes.Change { key: "parent/child.md", value: "file", deleted: false }],
+        ) == .Some("PATH_CONFLICT")
+    }
+}
+
+test "scan fails INVALID_UTF8 on corrupt markdown file instead of omitting it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("folio-md-utf8")?
+        let root = tmp.path()
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        write_text_file(root, "good.md", "good\n")?
+        write_raw_file(root, "corrupt.md", [0xffu8, 0xfeu8, 0xfdu8])?
+
+        let cfg = make_config(root)
+        assert scan_error_code(cfg) == .Some("INVALID_UTF8")
+    }
+}
+
+test "case-only rename and case collision handling on case-insensitive FS" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("folio-md-case")?
+        let root = tmp.path()
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        let cfg = make_config(root)
+
+        write_text_file(root, "notes/readme.md", "# Title\n\nBody\n")?
+
+        // Case-only rename: delete notes/readme.md + put notes/README.md
+        apply(
+            cfg,
+            [
+                ftypes.Change { key: "notes/readme.md", value: "", deleted: true }
+                ftypes.Change { key: "notes/README.md", value: "# Title\n\nUpdated\n", deleted: false }
+            ],
+        )?
+
+        let entries = std.sys.Fs.list(join_host(root, "notes"))?
+        assert entries.len() == 1
+        assert entries[0].name == "README.md"
+        let items = scan(cfg)?
+        assert items.len() == 1
+        assert items[0].key == "notes/README.md"
+        assert items[0].value == "# Title\n\nUpdated\n"
+
+        // On case-insensitive FS, conflicting case in batch or against disk must fail CASE_COLLISION
+        if detect_case_insensitive_fs(root) {
+            assert apply_error_code(
+                cfg,
+                [
+                    ftypes.Change { key: "dup.md", value: "a", deleted: false }
+                    ftypes.Change { key: "DUP.md", value: "b", deleted: false }
+                ],
+            ) == .Some("CASE_COLLISION")
+            assert apply_error_code(
+                cfg,
+                [ftypes.Change { key: "notes/readme.md", value: "conflict", deleted: false }],
+            ) == .Some("CASE_COLLISION")
+        }
+    }
+}
+
+test "works cleanly under virtual MemFs layer" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/vault")?
+        let cfg = make_config("/vault")
+        apply(
+            cfg,
+            [
+                ftypes.Change { key: "a.md", value: "alpha\n", deleted: false }
+                ftypes.Change { key: "sub/b.markdown", value: "beta\n", deleted: false }
+            ],
+        )?
+        let items = scan(cfg)?
+        assert items.len() == 2
+        assert items[0].key == "a.md"
+        assert items[0].value == "alpha\n"
+        assert items[1].key == "sub/b.markdown"
+        assert items[1].value == "beta\n"
+
+        // Empty batch is a validated no-op
+        apply(cfg, [])?
+        assert scan(cfg)?.len() == 2
+
+        // Move across directories and confirm no leftover temp files
+        apply(
+            cfg,
+            [
+                ftypes.Change { key: "sub/b.markdown", value: "", deleted: true }
+                ftypes.Change { key: "archive/b.md", value: "beta updated\n", deleted: false }
+            ],
+        )?
+        let moved = scan(cfg)?
+        assert moved.len() == 2
+        assert moved[0].key == "a.md"
+        assert moved[1].key == "archive/b.md"
+        assert moved[1].value == "beta updated\n"
+        let root_entries = std.sys.Fs.list("/vault")?
+        for i in 0..root_entries.len() {
+            assert !root_entries[i].name.starts_with(".folio-tmp-")
+        }
+    }
+}
+
+priv layer DenyRestrictedList: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir.ends_with("/restricted") {
+            fail std.sys.io(std.sys.IoKind.Denied, dir)
+        }
+        std.sys.Fs.list(dir)?
+    }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        if dir.ends_with("/restricted") {
+            fail std.sys.io(std.sys.IoKind.Denied, dir)
+        }
+        std.sys.Fs.list_lossless(dir)?
+    }
+    ..
+}
+
+test "scan fails SCAN_IO_ERROR on unreadable subdirectory instead of omitting files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/vault/restricted")?
+        std.sys.Fs.write("/vault/ok.md", std.bytes.of_str("ok\n"))?
+        std.sys.Fs.write("/vault/restricted/secret.md", std.bytes.of_str("hidden\n"))?
+
+        provide { DenyRestrictedList } {
+            assert scan_error_code(make_config("/vault")) == .Some("SCAN_IO_ERROR")
+        }
+    }
+}
+
+// ---------- Three-way merge tests ----------
+
+test "split_lines_preserving_endings and diff_lines roundtrip edge cases" {
+    let samples: Vec<str> = [
+        ""
+        "single"
+        "single\n"
+        "a\nb\nc\n"
+        "a\r\nb\r\nc"
+        "\n\n\n"
+        "中文第一行\n🚀 emoji\r\nlast"
+    ]
+    for i in 0..samples.len() {
+        let s = samples[i]
+        let lines = split_lines_preserving_endings(s)
+        assert std.text.join(lines, "") == s
+    }
+
+    let pairs: Vec<(str, str)> = [
+        ("", "a\nb\n")
+        ("a\nb\n", "")
+        ("a\n", "b\n")
+        ("a\n", "x\ny\nz\nw\n")
+        ("w\nx\ny\nz\n", "a\n")
+        ("a\nx\n", "x\nb\n")
+        ("a\nb\nc\nd\n", "a\nc\nb\nd\n")
+        ("1\n2\n3\n4\n5\n", "0\n2\n3a\n3b\n5\n6\n")
+    ]
+    for i in 0..pairs.len() {
+        let (base, target) = pairs[i]
+        let b_lines = split_lines_preserving_endings(base)
+        let t_lines = split_lines_preserving_endings(target)
+        let edits = diff_lines(b_lines, t_lines)
+        assert apply_edits_to_lines(b_lines, edits) == target
+    }
+}
+
+test "merge fast paths and non-overlapping edits" {
+    assert merge("a\nb\n", "a\nb\n", "a\nb\n") == .Some("a\nb\n")
+    assert merge("a\nb\n", "A\nb\n", "a\nb\n") == .Some("A\nb\n")
+    assert merge("a\nb\n", "a\nb\n", "a\nB\n") == .Some("a\nB\n")
+    assert merge("a\nb\n", "X\nY\n", "X\nY\n") == .Some("X\nY\n")
+
+    let base = "# Title\n\nSection 1\n\nSection 2\n\nSection 3\n"
+    let left = "# Title\n\nSection 1 (left)\n\nSection 2\n\nSection 3\n"
+    let right = "# Title\n\nSection 1\n\nSection 2\n\nSection 3 (right)\n"
+    let expected = "# Title\n\nSection 1 (left)\n\nSection 2\n\nSection 3 (right)\n"
+    assert merge(base, left, right) == .Some(expected.clone())
+    assert merge(base, right, left) == .Some(expected)
+
+    // Top and bottom insertions
+    assert merge("line1\nline2\n", "header\nline1\nline2\n", "line1\nline2\nfooter\n")
+        == .Some("header\nline1\nline2\nfooter\n")
+    assert merge("line1\nline2\n", "line1\nline2\nfooter\n", "header\nline1\nline2\n")
+        == .Some("header\nline1\nline2\nfooter\n")
+
+    // Single unchanged anchor separating insertions
+    assert merge("anchor\n", "before\nanchor\n", "anchor\nafter\n") == .Some("before\nanchor\nafter\n")
+    assert merge("anchor\n", "anchor\nafter\n", "before\nanchor\n") == .Some("before\nanchor\nafter\n")
+}
+
+test "merge converges identical overlapping edits and rejects conflicts" {
+    // Adjacent lines 3 and 4 edited differently -> conflict
+    assert merge("a\nb\nc\nd\ne\n", "A\nb\nc\nD\ne\n", "A\nb\nc\nd\nE\n") == .None
+
+    // Separated by unchanged line d -> merges cleanly
+    assert merge("a\nb\nc\nd\ne\nf\n", "A\nb\nC\nd\ne\nf\n", "A\nb\nc\nd\nE\nf\n")
+        == .Some("A\nb\nC\nd\nE\nf\n")
+    assert merge("a\nb\nc\nd\ne\nf\n", "A\nb\nc\nd\nE\nf\n", "A\nb\nC\nd\ne\nf\n")
+        == .Some("A\nb\nC\nd\nE\nf\n")
+
+    // Identical concurrent insertion & identical concurrent deletion
+    assert merge("a\nb\n", "a\nX\nb\n", "a\nX\nb\n") == .Some("a\nX\nb\n")
+    assert merge("a\nb\nc\nd\n", "a\nc\nd\n", "a\nc\nD\n") == .Some("a\nc\nD\n")
+
+    // Same-line conflict, touching adjacent-line conflict, same-point insertion, delete vs adjacent edit
+    assert merge("a\nb\nc\n", "a\nLEFT\nc\n", "a\nRIGHT\nc\n") == .None
+    assert merge("a\nb\nc\n", "a\nRIGHT\nc\n", "a\nLEFT\nc\n") == .None
+    assert merge("a\nb\n", "A\nb\n", "a\nB\n") == .None
+    assert merge("a\nb\n", "a\nB\n", "A\nb\n") == .None
+    assert merge("a\nb\n", "a\nL\nb\n", "a\nR\nb\n") == .None
+    assert merge("", "left\n", "right\n") == .None
+    assert merge("a\nb\nc\n", "b\nc\n", "a\nB\nc\n") == .None
+    assert merge("a\nb\nc\n", "a\nB\nc\n", "b\nc\n") == .None
+}
+
+test "merge preserves CRLF CJK emoji and trailing newline conflicts" {
+    assert merge("one\r\ntwo\r\nthree\r\n", "ONE\r\ntwo\r\nthree\r\n", "one\r\ntwo\r\nTHREE\r\n")
+        == .Some("ONE\r\ntwo\r\nTHREE\r\n")
+    assert merge("a\n", "a", "a\nb\n") == .None
+
+    let base = "# 项目笔记\n\n```blood\nlet x = 1\n```\n\n| 列1 | 列2 |\n| --- | --- |\n| 甲 | 乙 |\n\n结尾段落 🎉\n"
+    let left = base.replace("let x = 1", "let x = 42")
+    let right = base.replace("结尾段落 🎉", "结尾段落已更新 🚀")
+    let lr = merge(base, left, right)
+    let rl = merge(base, right, left)
+    assert lr == rl
+    let .Some(merged) = lr else {
+        assert false
+        return
+    }
+    assert merged.contains("let x = 42")
+    assert merged.contains("结尾段落已更新 🚀")
+}
+
+test "merge handles 2000-line document deterministically" {
+    let base_lines: Vec<str> = Vec.with_capacity(2000)
+    let left_lines: Vec<str> = Vec.with_capacity(2000)
+    let right_lines: Vec<str> = Vec.with_capacity(2000)
+    for i in 0..2000u64 {
+        let line = "Line ${i}: content block\n"
+        base_lines.push(line.clone())
+        left_lines.push(line.clone())
+        right_lines.push(move line)
+    }
+    left_lines[10] = "Line 10: edited by left\n"
+    left_lines[500] = "Line 500: edited by left\n"
+    right_lines[1200] = "Line 1200: edited by right\n"
+    right_lines[1990] = "Line 1990: edited by right\n"
+
+    let base = std.text.join(base_lines, "")
+    let left = std.text.join(left_lines, "")
+    let right = std.text.join(right_lines, "")
+
+    let lr = merge(base, left, right)
+    let rl = merge(base, right, left)
+    assert lr == rl
+    let .Some(merged) = lr else {
+        assert false
+        return
+    }
+    assert merged.contains("Line 10: edited by left\n")
+    assert merged.contains("Line 500: edited by left\n")
+    assert merged.contains("Line 1200: edited by right\n")
+    assert merged.contains("Line 1990: edited by right\n")
+}
+
+@overflow(wrap)
+priv fn next_lcg(state: u64) -> u64 {
+    state * 6364136223846793005 + 1442695040888963407
+}
+
+priv fn random_doc(mut rng: u64, len: u64) -> Vec<str> {
+    let vocab: [str; 8] = ["alpha", "beta", "gamma", "delta", "epsilon", "中文", "🚀", "line"]
+    let out: Vec<str> = Vec.with_capacity(len)
+    for _ in 0..len {
+        rng = next_lcg(rng)
+        let w = vocab[(rng >> 33) % 8]
+        rng = next_lcg(rng)
+        let n = (rng >> 33) % 12
+        out.push("${w}-${n}\n")
+    }
+    out
+}
+
+priv fn mutate_doc(mut rng: u64, base_lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(base_lines.len() + 4)
+    for i in 0..base_lines.len() {
+        out.push(base_lines[i].clone())
+    }
+    rng = next_lcg(rng)
+    let ops = (rng >> 33) % 5
+    for _ in 0..ops {
+        rng = next_lcg(rng)
+        let kind = (rng >> 33) % 3
+        if kind == 0 && !out.is_empty() {
+            rng = next_lcg(rng)
+            let idx = (rng >> 33) % out.len()
+            rng = next_lcg(rng)
+            let v = (rng >> 33) % 20
+            out[idx] = "mod-${v}\n"
+        } else if kind == 1 {
+            rng = next_lcg(rng)
+            let idx = (rng >> 33) % (out.len() + 1)
+            rng = next_lcg(rng)
+            let v = (rng >> 33) % 20
+            let next: Vec<str> = Vec.with_capacity(out.len() + 1)
+            for k in 0..idx {
+                next.push(out[k].clone())
+            }
+            next.push("ins-${v}\n")
+            for k in idx..out.len() {
+                next.push(out[k].clone())
+            }
+            out = move next
+        } else if !out.is_empty() {
+            rng = next_lcg(rng)
+            let idx = (rng >> 33) % out.len()
+            let next: Vec<str> = Vec.with_capacity(out.len() - 1)
+            for k in 0..out.len() {
+                if k != idx {
+                    next.push(out[k].clone())
+                }
+            }
+            out = move next
+        }
+    }
+    out
+}
+
+test "merge seeded property test symmetry idempotence and diff roundtrip" {
+    let rng: u64 = 20261231
+    for _ in 0..250u64 {
+        rng = next_lcg(rng)
+        let len = (rng >> 33) % 18
+        let base_lines = random_doc(mut rng, len)
+        let left_lines = mutate_doc(mut rng, base_lines)
+        let right_lines = mutate_doc(mut rng, base_lines)
+
+        let base = std.text.join(base_lines, "")
+        let left = std.text.join(left_lines, "")
+        let right = std.text.join(right_lines, "")
+
+        // Diff roundtrip invariant
+        assert apply_edits_to_lines(base_lines, diff_lines(base_lines, left_lines)) == left
+        assert apply_edits_to_lines(base_lines, diff_lines(base_lines, right_lines)) == right
+
+        // Idempotence
+        assert merge(base, base, left) == .Some(left.clone())
+        assert merge(base, left, base) == .Some(left.clone())
+        assert merge(base, left, left) == .Some(left.clone())
+
+        // Strict symmetry
+        assert merge(base, left, right) == merge(base, right, left)
+    }
+}

@@ -1,0 +1,315 @@
+namespace ftransport
+
+priv struct HttpResponse {
+    status: u64
+    body: std.bytes.Bytes
+}
+
+priv fn parse_status_code(bytes: [u8], at: u64) -> Option<u64> {
+    if at + 3 > bytes.len { return .None }
+    let d0 = bytes[at]
+    let d1 = bytes[at + 1]
+    let d2 = bytes[at + 2]
+    if d0 < 48 || d0 > 57 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 {
+        return .None
+    }
+    let code = (d0 - 48).to_u64() * 100 + (d1 - 48).to_u64() * 10 + (d2 - 48).to_u64()
+    if code == 0 { .None } else { .Some(code) }
+}
+
+priv fn build_curl_command() -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--globoff")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--proto-redir")
+    std.sys.arg(mut cmd, "-all")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "60")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "68157440")
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "%{http_code}")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, "-")
+    std.sys.timeout(mut cmd, HTTP_TIMEOUT_NS)
+    cmd
+}
+
+priv fn run_curl(cfg: [u8], max_body: u64) -> HttpResponse needs { std.sys.Process } fails { ftypes.Failure } {
+    let cmd = build_curl_command()
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { .. } => fail fail_code("transport_unavailable")
+    }
+    let write_ok = try {
+        child.write_all(cfg)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok {
+        child.abort()
+        fail fail_code("network_error")
+    }
+    child.close_stdin()
+
+    let out = std.bytes.Bytes.new()
+    let limit_with_status = max_body + 3
+    let read_err: u8 = 0
+    while true {
+        let got: Result<u64, std.sys.IoKind> = try {
+            .Ok(child.read_stdout_some(mut out)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind)
+        }
+        match got {
+            .Ok(n) => {
+                if n == 0 { break }
+                if out.len() > limit_with_status {
+                    read_err = 2
+                    break
+                }
+            }
+            .Err(kind) => {
+                if kind == .TimedOut {
+                    read_err = 1
+                } else {
+                    read_err = 3
+                }
+                break
+            }
+        }
+    }
+    if read_err != 0 {
+        child.abort()
+        if read_err == 1 {
+            fail fail_code("request_timeout")
+        } else if read_err == 2 {
+            fail fail_code("response_too_large")
+        } else {
+            fail fail_code("network_error")
+        }
+    }
+
+    let exit = try {
+        child.close_exit()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut {
+                fail fail_code("request_timeout")
+            } else {
+                fail fail_code("network_error")
+            }
+        }
+    }
+    match exit {
+        .Code { code } => {
+            if code == 63 {
+                fail fail_code("response_too_large")
+            } else if code == 28 {
+                fail fail_code("request_timeout")
+            } else if code != 0 {
+                fail fail_code("network_error")
+            }
+        }
+        _ => fail fail_code("network_error")
+    }
+
+    if out.len() < 3 {
+        fail fail_code("network_error")
+    }
+    let body_len = out.len() - 3
+    let .Some(status) = parse_status_code(out.view_of(), body_len) else {
+        fail fail_code("network_error")
+    }
+    if body_len > max_body {
+        fail fail_code("response_too_large")
+    }
+    out.truncate(body_len)
+    HttpResponse { status: status, body: out }
+}
+
+priv fn parse_blocks_json(bytes: [u8]) -> Vec<ftypes.Block> fails { ftypes.Failure } {
+    try {
+        let root = std.json.Cursor.new(bytes)
+        let arr = root.field("blocks")?
+        if arr.kind()? != .Array {
+            fail fail_code("invalid_response")
+        }
+        let out: Vec<ftypes.Block> = []
+        while arr.next_elem()? is .Some(elem) {
+            let id = elem.field("id")?.as_str()?
+            let kind = elem.field("kind")?.as_str()?
+            let size = elem.field("size")?.as_u64()?
+            out.push(ftypes.Block { id: id, kind: kind, size: size })
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => fail fail_code("invalid_response")
+        _ => ?
+    }
+}
+
+priv fn http_list(c: ftypes.Config) -> Vec<ftypes.Block> needs { std.sys.Process } fails { ftypes.Failure } {
+    if c.url.is_empty() {
+        fail fail_code("server_config_required")
+    }
+    if !is_safe_header_token(c.token) {
+        fail fail_code("invalid_token")
+    }
+    let url = remote_blocks_url(c.url, c.scope)?
+    let cfg = std.bytes.Bytes.new()
+    defer cfg.zeroize()
+    push_curl_kv(mut cfg, "request", "GET")
+    push_curl_kv(mut cfg, "url", url)
+    push_curl_kv(mut cfg, "header", "Authorization: Bearer ${c.token}")
+    let resp = run_curl(cfg.view_of(), HARD_LIMIT)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail fail_code("server_${resp.status}")
+    }
+    parse_blocks_json(resp.body.view_of())?
+}
+
+priv fn http_get(c: ftypes.Config, block: ftypes.Block) -> std.bytes.Bytes needs { std.sys.Process } fails { ftypes.Failure } {
+    if c.url.is_empty() {
+        fail fail_code("server_config_required")
+    }
+    if !is_safe_header_token(c.token) {
+        fail fail_code("invalid_token")
+    }
+    let base = remote_blocks_url(c.url, c.scope)?
+    if !is_valid_hex64(block.id) {
+        fail fail_code("invalid_hash")
+    }
+    let url = "$base/${block.id}"
+    let cfg = std.bytes.Bytes.new()
+    defer cfg.zeroize()
+    push_curl_kv(mut cfg, "request", "GET")
+    push_curl_kv(mut cfg, "url", url)
+    push_curl_kv(mut cfg, "header", "Authorization: Bearer ${c.token}")
+    let resp = run_curl(cfg.view_of(), HARD_LIMIT)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail fail_code("server_${resp.status}")
+    }
+    resp.body
+}
+
+priv fn http_put(c: ftypes.Config, kind: str, id: str, data: [u8]) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
+    if c.url.is_empty() {
+        fail fail_code("server_config_required")
+    }
+    if !is_safe_header_token(c.token) {
+        fail fail_code("invalid_token")
+    }
+    let base = remote_blocks_url(c.url, c.scope)?
+    if !is_valid_hex64(id) {
+        fail fail_code("invalid_hash")
+    }
+    if !is_valid_kind(kind) {
+        fail fail_code("invalid_kind")
+    }
+    if data.len > HARD_LIMIT {
+        fail fail_code("batch_too_large")
+    }
+    let url = "$base/$id"
+    if data.len == 0 {
+        let cfg = std.bytes.Bytes.new()
+        defer cfg.zeroize()
+        push_curl_kv(mut cfg, "request", "PUT")
+        push_curl_kv(mut cfg, "url", url)
+        push_curl_kv(mut cfg, "header", "Authorization: Bearer ${c.token}")
+        push_curl_kv(mut cfg, "header", "x-folio-kind: $kind")
+        push_curl_kv(mut cfg, "header", "Content-Type: application/octet-stream")
+        push_curl_kv(mut cfg, "header", "Content-Length: 0")
+        push_curl_kv(mut cfg, "header", "Expect:")
+        let resp = run_curl(cfg.view_of(), HARD_LIMIT)?
+        if resp.status < 200 || resp.status >= 300 {
+            fail fail_code("server_${resp.status}")
+        }
+        return
+    }
+
+    let tmp = try {
+        std.fs_ops.TempFile.create("folio-put")?
+    } catch {
+        std.sys.IoError { .. } => fail fail_code("io_error")
+    }
+    defer tmp.remove()
+    let tmp_path = tmp.path()
+    try {
+        tmp.write_all(data)?
+    } catch {
+        std.sys.IoError { .. } => fail fail_code("io_error")
+    }
+
+    let cfg = std.bytes.Bytes.new()
+    defer cfg.zeroize()
+    push_curl_kv(mut cfg, "request", "PUT")
+    push_curl_kv(mut cfg, "url", url)
+    push_curl_kv(mut cfg, "header", "Authorization: Bearer ${c.token}")
+    push_curl_kv(mut cfg, "header", "x-folio-kind: $kind")
+    push_curl_kv(mut cfg, "header", "Content-Type: application/octet-stream")
+    push_curl_kv(mut cfg, "header", "Expect:")
+    push_curl_kv(mut cfg, "upload-file", tmp_path)
+    let resp = run_curl(cfg.view_of(), HARD_LIMIT)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail fail_code("server_${resp.status}")
+    }
+}
+
+priv fn build_provision_body(scope: str, token: str, mode: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("space", scope)
+    w.field_str("tokenHash", sha256_str_hex(token))
+    w.field_str("mode", mode)
+    w.field_u64("maxBytes", PROVISION_MAX_BYTES)
+    w.end_object()
+    w.finish()
+}
+
+priv fn http_provision(c: ftypes.Config, admin_file: str, admin_url: str) needs { std.sys.Fs, std.sys.Process } fails { ftypes.Failure } {
+    if c.url.is_empty() || c.mode == "peer" {
+        fail fail_code("server_config_required")
+    }
+    if c.mode != "hosted" && c.mode != "journal" {
+        fail fail_code("invalid_mode")
+    }
+    if !is_valid_scope(c.scope) {
+        fail fail_code("invalid_endpoint")
+    }
+    if c.token.is_empty() || !is_safe_header_token(c.token) {
+        fail fail_code("invalid_token")
+    }
+    let url = provision_spaces_url(c.url, admin_url)?
+    if admin_file.is_empty() {
+        fail fail_code("admin_token_required")
+    }
+    let raw_admin = try {
+        std.sys.Fs.read_text(admin_file)?
+    } catch {
+        std.sys.IoError { .. } => fail fail_code("admin_token_unreadable")
+        std.Malformed { .. } => fail fail_code("admin_token_unreadable")
+    }
+    let admin_token = raw_admin.trim()
+    if admin_token.is_empty() || !is_safe_header_token(admin_token) {
+        fail fail_code("invalid_admin_token")
+    }
+    let body = build_provision_body(c.scope, c.token, c.mode)
+    let cfg = std.bytes.Bytes.new()
+    defer cfg.zeroize()
+    push_curl_kv(mut cfg, "request", "POST")
+    push_curl_kv(mut cfg, "url", url)
+    push_curl_kv(mut cfg, "header", "Authorization: Bearer $admin_token")
+    push_curl_kv(mut cfg, "header", "Content-Type: application/json")
+    push_curl_kv(mut cfg, "header", "Expect:")
+    push_curl_kv(mut cfg, "data-raw", body)
+    let resp = run_curl(cfg.view_of(), HARD_LIMIT)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail fail_code("provision_${resp.status}")
+    }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "folio_markdown"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "folio_types", source: .Path { path: "../contract" }, caps: [] }
+    ]
+}

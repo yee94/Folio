@@ -1,0 +1,199 @@
+namespace folio_sql
+
+pub extern service Sqlite {
+    fn open_existing(path: [u8], mut out_db: u64) -> i32 = "folio_sqlite_open_existing"
+    fn open_create(path: [u8], mut out_db: u64) -> i32 = "folio_sqlite_open_create"
+    fn close(db: u64) -> i32 = "folio_sqlite_close"
+    fn exec(db: u64, sql: [u8]) -> i32 = "folio_sqlite_exec"
+    fn prepare(db: u64, sql: [u8], mut out_stmt: u64) -> i32 = "folio_sqlite_prepare"
+    fn finalize(stmt: u64) -> i32 = "folio_sqlite_finalize"
+    fn reset(stmt: u64) -> i32 = "folio_sqlite_reset"
+    fn step(stmt: u64) -> i32 = "folio_sqlite_step"
+    fn bind_null(stmt: u64, idx: i32) -> i32 = "folio_sqlite_bind_null"
+    fn bind_int64(stmt: u64, idx: i32, val: i64) -> i32 = "folio_sqlite_bind_int64"
+    fn bind_double(stmt: u64, idx: i32, val: f64) -> i32 = "folio_sqlite_bind_double"
+    fn bind_text(stmt: u64, idx: i32, data: [u8]) -> i32 = "folio_sqlite_bind_text"
+    fn bind_blob(stmt: u64, idx: i32, data: [u8]) -> i32 = "folio_sqlite_bind_blob"
+    fn column_count(stmt: u64) -> i32 = "folio_sqlite_column_count"
+    fn column_type(stmt: u64, col: i32) -> i32 = "folio_sqlite_column_type"
+    fn column_int64(stmt: u64, col: i32) -> i64 = "folio_sqlite_column_int64"
+    fn column_double(stmt: u64, col: i32) -> f64 = "folio_sqlite_column_double"
+    fn column_text_len(stmt: u64, col: i32) -> u64 = "folio_sqlite_column_text_len"
+    fn column_text_copy(stmt: u64, col: i32, mut dst: [u8]) -> u64 = "folio_sqlite_column_text_copy"
+    fn column_blob_len(stmt: u64, col: i32) -> u64 = "folio_sqlite_column_blob_len"
+    fn column_blob_copy(stmt: u64, col: i32, mut dst: [u8]) -> u64 = "folio_sqlite_column_blob_copy"
+    fn changes(db: u64) -> i64 = "folio_sqlite_changes"
+    fn extended_errcode(db: u64) -> i32 = "folio_sqlite_extended_errcode"
+    fn errmsg_copy(db: u64, mut dst: [u8]) -> u64 = "folio_sqlite_errmsg_copy"
+    fn libversion() -> i32 = "folio_sqlite_libversion"
+}
+
+priv const SQLITE_OK: i32 = 0
+priv const SQLITE_ROW: i32 = 100
+priv const SQLITE_DONE: i32 = 101
+
+priv const SQLITE_INTEGER: i32 = 1
+priv const SQLITE_FLOAT: i32 = 2
+priv const SQLITE_TEXT: i32 = 3
+priv const SQLITE_BLOB: i32 = 4
+priv const SQLITE_NULL: i32 = 5
+
+priv const SQLITE_CONSTRAINT_CHECK: i32 = 275
+priv const SQLITE_CONSTRAINT_FOREIGNKEY: i32 = 787
+priv const SQLITE_CONSTRAINT_NOTNULL: i32 = 1299
+priv const SQLITE_CONSTRAINT_PRIMARYKEY: i32 = 1555
+priv const SQLITE_CONSTRAINT_UNIQUE: i32 = 2067
+
+priv fn make_failure(code: str) -> ftypes.Failure {
+    ftypes.Failure { code: code.clone() }
+}
+
+priv fn db_errmsg(db: u64) -> str needs { Sqlite } {
+    if db == 0 {
+        return ""
+    }
+    let buf: Vec<u8> = Vec.filled(512, 0u8)
+    let n = Sqlite.errmsg_copy(db, mut buf)
+    if n == 0 {
+        return ""
+    }
+    let view = buf.view_of()[0..n]
+    std.bytes.to_str(view) ?? ""
+}
+
+priv fn sqlite_failure(db: u64, context: str, rc: i32) -> ftypes.Failure needs { Sqlite } {
+    let msg = db_errmsg(db)
+    let tag = match rc {
+        SQLITE_CONSTRAINT_FOREIGNKEY => "FOREIGN KEY constraint failed"
+        SQLITE_CONSTRAINT_UNIQUE => "UNIQUE constraint failed"
+        SQLITE_CONSTRAINT_PRIMARYKEY => "PRIMARY KEY constraint failed"
+        SQLITE_CONSTRAINT_CHECK => "CHECK constraint failed"
+        SQLITE_CONSTRAINT_NOTNULL => "NOT NULL constraint failed"
+        _ => ""
+    }
+    if !msg.is_empty() {
+        make_failure("sqlite_${context}_rc_${rc}: $msg")
+    } else if !tag.is_empty() {
+        make_failure("sqlite_${context}_rc_${rc}: $tag")
+    } else {
+        make_failure("sqlite_${context}_rc_${rc}")
+    }
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn db_open_existing(path: str) -> u64 needs { Sqlite } fails { ftypes.Failure } {
+    if path.is_empty() || has_nul_byte(path) {
+        fail make_failure("invalid_path: filename must be a non-empty string without NUL bytes")
+    }
+    let path_bytes = std.bytes.of_str(path)
+    let db: u64 = 0
+    let rc = Sqlite.open_existing(path_bytes, mut db)
+    if rc != SQLITE_OK || db == 0 {
+        fail make_failure("sqlite_open_rc_${rc}: failed to open existing database")
+    }
+    db
+}
+
+priv fn db_open_create(path: str) -> u64 needs { Sqlite } fails { ftypes.Failure } {
+    if path.is_empty() || has_nul_byte(path) {
+        fail make_failure("invalid_path: filename must be a non-empty string without NUL bytes")
+    }
+    let path_bytes = std.bytes.of_str(path)
+    let db: u64 = 0
+    let rc = Sqlite.open_create(path_bytes, mut db)
+    if rc != SQLITE_OK || db == 0 {
+        fail make_failure("sqlite_open_create_rc_${rc}: failed to open/create database")
+    }
+    db
+}
+
+priv fn db_close_quiet(db: u64) needs { Sqlite } {
+    if db != 0 {
+        let _ = Sqlite.close(db)
+    }
+}
+
+priv fn db_exec(db: u64, sql: str) needs { Sqlite } fails { ftypes.Failure } {
+    let sql_bytes = std.bytes.of_str(sql)
+    let rc = Sqlite.exec(db, sql_bytes)
+    if rc != SQLITE_OK {
+        fail sqlite_failure(db, "exec", rc)
+    }
+}
+
+priv fn db_exec_quiet(db: u64, sql: str) needs { Sqlite } {
+    let sql_bytes = std.bytes.of_str(sql)
+    let _ = Sqlite.exec(db, sql_bytes)
+}
+
+priv fn stmt_prepare(db: u64, sql: str) -> u64 needs { Sqlite } fails { ftypes.Failure } {
+    let sql_bytes = std.bytes.of_str(sql)
+    let stmt: u64 = 0
+    let rc = Sqlite.prepare(db, sql_bytes, mut stmt)
+    if rc != SQLITE_OK || stmt == 0 {
+        fail sqlite_failure(db, "prepare", rc)
+    }
+    stmt
+}
+
+priv fn stmt_finalize_quiet(stmt: u64) needs { Sqlite } {
+    if stmt != 0 {
+        let _ = Sqlite.finalize(stmt)
+    }
+}
+
+priv fn stmt_reset_quiet(stmt: u64) needs { Sqlite } {
+    if stmt != 0 {
+        let _ = Sqlite.reset(stmt)
+    }
+}
+
+priv fn stmt_read_text(stmt: u64, col: i32) -> str needs { Sqlite } fails { ftypes.Failure } {
+    let len = Sqlite.column_text_len(stmt, col)
+    if len == 0 {
+        return ""
+    }
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    let copied = Sqlite.column_text_copy(stmt, col, mut buf)
+    let slice = buf.view_of()[0..copied]
+    std.bytes.to_str(slice) catch {
+        std.Malformed { .. } => fail make_failure("invalid_utf8_in_sqlite_text")
+    }
+}
+
+priv fn stmt_read_blob(stmt: u64, col: i32) -> Vec<u8> needs { Sqlite } {
+    let len = Sqlite.column_blob_len(stmt, col)
+    if len == 0 {
+        return []
+    }
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    let copied = Sqlite.column_blob_copy(stmt, col, mut buf)
+    if copied < len {
+        buf.truncate(copied)
+    }
+    buf
+}
+
+priv fn stmt_read_value(stmt: u64, col: i32) -> SqlValue needs { Sqlite } fails { ftypes.Failure } {
+    let t = Sqlite.column_type(stmt, col)
+    match t {
+        SQLITE_NULL => SqlValue.Null
+        SQLITE_INTEGER => SqlValue.Int(Sqlite.column_int64(stmt, col))
+        SQLITE_FLOAT => SqlValue.Real(Sqlite.column_double(stmt, col))
+        SQLITE_TEXT => SqlValue.Text(stmt_read_text(stmt, col)?)
+        SQLITE_BLOB => SqlValue.Blob(stmt_read_blob(stmt, col))
+        _ => fail make_failure("unsupported_sqlite_column_type_${t}")
+    }
+}
+
+priv fn is_unique_constraint_rc(rc: i32) -> bool {
+    rc == SQLITE_CONSTRAINT_UNIQUE || rc == SQLITE_CONSTRAINT_PRIMARYKEY
+}
