@@ -1,0 +1,260 @@
+namespace fadmin
+
+priv const MAX_SAFE_INT: u64 = 9_007_199_254_740_991
+
+pub struct CliError {
+    pub status: u64
+    pub code: str
+    pub message: str
+}
+
+priv fn cli_err(code: str, message: str) -> CliError {
+    CliError { status: 400, code: code.clone(), message: message.clone() }
+}
+
+priv fn http_err(status: u64, code: str, message: str) -> CliError {
+    CliError { status: status, code: code.clone(), message: message.clone() }
+}
+
+priv enum FlagValue {
+    Bool(bool)
+    Text(str)
+}
+
+priv struct ParsedArgs {
+    positionals: Vec<str>
+    flags: Map<str, FlagValue>
+}
+
+priv fn is_forbidden_secret_flag(key: str) -> bool {
+    key == "admin-token" || key == "token" || key == "secret" || key == "password"
+}
+
+priv fn is_known_bool_flag(key: str) -> bool {
+    key == "help" || key == "admin-token-stdin" || key == "purge"
+}
+
+priv fn parse_args(argv: Vec<str>) -> ParsedArgs fails { CliError } {
+    let positionals: Vec<str> = []
+    let flags: Map<str, FlagValue> = Map.new()
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        if arg == "-h" {
+            flags.insert("help", .Bool(true))
+            i += 1
+            continue
+        }
+        if !arg.starts_with("--") || arg == "--" {
+            positionals.push(move arg)
+            i += 1
+            continue
+        }
+        let eq_opt: Option<u64> = try {
+            .Some(arg.find("=")?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        let key = ""
+        let val = FlagValue.Bool(true)
+        if eq_opt is .Some(eq_idx) && eq_idx > 2 {
+            key = arg[2..eq_idx].clone()
+            let raw_val = arg[(eq_idx + 1)..arg.len()].clone()
+            val = FlagValue.Text(move raw_val)
+            i += 1
+        } else {
+            key = arg[2..arg.len()].clone()
+            if is_forbidden_secret_flag(key) {
+                fail cli_err(
+                    "secret_cli_arg_forbidden",
+                    "Passing --$key on command line is forbidden; use --admin-token-file, --admin-token-stdin, --token-hash, or --generate-token-out",
+                )
+            }
+            if is_known_bool_flag(key) {
+                val = FlagValue.Bool(true)
+                i += 1
+            } else if i + 1 < argv.len() && !argv[i + 1].starts_with("--") && argv[i + 1] != "-h" {
+                val = FlagValue.Text(argv[i + 1].clone())
+                i += 2
+            } else {
+                val = FlagValue.Bool(true)
+                i += 1
+            }
+        }
+        if is_forbidden_secret_flag(key) {
+            fail cli_err(
+                "secret_cli_arg_forbidden",
+                "Passing --$key on command line is forbidden; use --admin-token-file, --admin-token-stdin, --token-hash, or --generate-token-out",
+            )
+        }
+        flags.insert(move key, move val)
+    }
+    ParsedArgs { positionals: move positionals, flags: move flags }
+}
+
+priv fn get_str_flag(flags: Map<str, FlagValue>, name: str) -> Option<str> fails { CliError } {
+    let .Some(val) = flags.lookup(name) else { return .None }
+    match val {
+        .Text(s) => {
+            if s.is_empty() {
+                fail cli_err("invalid_flag", "--$name requires a value")
+            }
+            .Some(s)
+        }
+        .Bool(_) => fail cli_err("invalid_flag", "--$name requires a value")
+    }
+}
+
+priv fn get_bool_flag(flags: Map<str, FlagValue>, name: str) -> bool fails { CliError } {
+    let .Some(val) = flags.lookup(name) else { return false }
+    match val {
+        .Bool(b) => b
+        .Text(s) => {
+            if s == "true" || s == "1" {
+                true
+            } else if s == "false" || s == "0" {
+                false
+            } else {
+                fail cli_err("invalid_flag", "--$name must be a boolean flag")
+            }
+        }
+    }
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+priv fn get_u64_flag(flags: Map<str, FlagValue>, name: str) -> Option<u64> fails { CliError } {
+    let .Some(raw) = get_str_flag(flags, name)? else { return .None }
+    if !is_ascii_digits(raw) {
+        fail cli_err("invalid_flag", "--$name must be a non-negative integer")
+    }
+    let n = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => fail cli_err("invalid_flag", "--$name must be a non-negative integer")
+        std.Overflow { .. } => fail cli_err("invalid_flag", "--$name must be a safe integer")
+    }
+    if n > MAX_SAFE_INT {
+        fail cli_err("invalid_flag", "--$name must be a safe integer")
+    }
+    .Some(n)
+}
+
+priv fn has_ctl_or_space(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 { return true }
+    }
+    false
+}
+
+priv fn is_valid_space_id(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 96 { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        let ok = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 95
+            || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_valid_session_id(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 128 { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        let ok = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 95
+            || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_valid_hex64(s: str) -> bool {
+    s.len() == 64 && std.enc.is_lower_hex(s)
+}
+
+priv fn is_valid_mode(s: str) -> bool {
+    s == "hosted" || s == "journal" || s == "peer"
+}
+
+priv fn is_valid_status(s: str) -> bool {
+    s == "active" || s == "suspended"
+}
+
+priv fn is_valid_filter(s: str) -> bool {
+    s == "all" || s == "disallowed" || s == "expired"
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+}
+
+priv fn validate_base_url(url: str) -> str fails { CliError } {
+    if url.is_empty() || has_ctl_or_space(url) {
+        fail cli_err("invalid_url", "Admin URL must be a valid http:// or https:// base URL")
+    }
+    let parsed = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => fail cli_err("invalid_url", "Admin URL must be a valid http:// or https:// base URL")
+    }
+    let scheme_ok = parsed.scheme == "http" || parsed.scheme == "https"
+    if !scheme_ok
+        || !parsed.userinfo.is_empty()
+        || parsed.host.is_empty()
+        || parsed.query is .Some(_)
+        || parsed.fragment is .Some(_)
+    {
+        fail cli_err("invalid_url", "Admin URL must be a valid http:// or https:// base URL without credentials, query, or fragment")
+    }
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == 47 {
+        end -= 1
+    }
+    url[0..end].clone()
+}
+
+priv fn sha256_str_hex(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let digest = std.crypto.sha256(raw.view_of())
+    std.enc.hex_32(digest)
+}
+
+priv fn random_hex32() -> str needs { std.sys.Random } fails { CliError } {
+    let raw = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        std.os.Errno { .. } => fail cli_err("random_failed", "Failed to read cryptographically secure random bytes")
+    }
+    std.enc.hex_str(raw.view_of())
+}
+
+priv fn random_request_id() -> str needs { std.sys.Random } fails { CliError } {
+    let raw = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        std.os.Errno { .. } => fail cli_err("random_failed", "Failed to generate request id")
+    }
+    let b = raw.view_of().to_vec()
+    // RFC 4122 version 4 UUID bits
+    b[6] = (b[6] & 15) | 64
+    b[8] = (b[8] & 63) | 128
+    let hex = std.enc.hex_str(b.view_of())
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}

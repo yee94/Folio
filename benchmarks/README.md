@@ -5,7 +5,7 @@
 1. **真实同步内核对照（无网络内核组）**：直接调用实际 `core/index.ts` 导出的 `reduce(state, ops)`，与隔离固定版本的社区基准引擎（`@automerge/automerge@3.6.0`、`loro-crdt@1.21.4`）在同一确定性操作轨迹上配对随机轮次实测。
 2. **正确性与语义边界核验**：纯 TS 参考实现（`src/reference.ts`）仅用作正确性预言机（绝不替代 Folio Core 计分），逐轮验证规范化可见值、多值寄存器（MVR）并发分支与版本向量，并如实区分完全可比（`comparable`）与部分语义可比（`partial-semantics`）。
 3. **本机物理上限与链路理论下界（`specs/005 §5`）**：实测回环 HTTP 吞吐/RTT、顺序写与 `fsync` 磁盘写速率，按 LAN（1 Gbit/s, 1 ms RTT）、WAN（100 Mbit/s, 40 ms RTT）、弱网（10 Mbit/s, 150 ms RTT, 1% 丢包）计算不可并行传输下界与 100 倍物理受限判定。
-4. **回环 HTTP 协议与网络效率（`specs/005 F05/F06`、`specs/001 P04`）**：自动接入仓库内真实 `server/index.ts`（SQLite 持久化 + 鉴权）与 `crypto/index.ts`（AEAD + Ed25519 签名），测量无变化确认、单条 vs 批量打包、50% 中断零重传续传与局部覆写流量。
+4. **回环 HTTP 协议与网络效率（`specs/005 F05/F06`、`specs/001 P04`）**：自动接入仓库内真实 `build/folio-server`（SQLite 持久化 + 鉴权）与 `crypto/index.ts`（AEAD + Ed25519 签名），测量无变化确认、单条 vs 批量打包、50% 中断零重传续传与局部覆写流量。
 
 ## 依赖隔离
 
@@ -14,6 +14,7 @@
 ```bash
 cd benchmarks
 bun install
+(cd .. && bash scripts/build-server.sh)
 ```
 
 固定对照版本：

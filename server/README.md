@@ -1,51 +1,17 @@
-# Folio Self-Hosted Server (`server/`)
+# Folio Server
 
-Self-hosted ciphertext block server and headless admin interface for Folio.
-Runs directly on Bun (`bun:sqlite` + Node/Bun built-ins only; zero runtime npm dependencies; imports only `server/*` and runtime built-ins so `deploy/` Docker builds can package `server/` cleanly).
+Build from the repository root with Blood 0.0.28 and the SQLite development library. Run `bash scripts/build-server.sh` and put `build/` on PATH, or unpack the standalone `folio-host` archive. The server only needs the system SQLite and OS libraries. The admin client uses curl.
 
-## Programmatic API
+## Standalone and Docker
 
-```ts
-import { startServer } from './server/index'
-
-const server = startServer({
-  dir: '/var/lib/folio',
-  port: 0, // 0 binds an ephemeral port
-  host: '127.0.0.1',
-  adminToken: '<random-admin-secret>', // omit or empty to disable Admin API
-  // Optional: isolate Admin API onto a dedicated local listener
-  // adminPort: 8081,
-  // adminHost: '127.0.0.1',
-})
-
-console.log(server.url, server.instanceFingerprint)
-server.stop()
-```
-
-### Options (`ServerOptions`)
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `dir` | `string` | required | Persistent data directory (`meta.sqlite` + `spaces/<internalId>/`). |
-| `port` | `number` | required | Sync HTTP listener port (`0` for ephemeral). |
-| `host` | `string` | `'127.0.0.1'` | Sync listener bind address. |
-| `adminToken` | `string?` | disabled | Root admin bearer token. Admin routes return `404` when unconfigured. |
-| `adminPort` | `number?` | shared | If set, Admin API is served ONLY on `adminHost:adminPort`, and sync port returns `404` for admin routes. |
-| `adminHost` | `string?` | `'127.0.0.1'` | Bind address for dedicated admin listener. |
-| `requireExistingIdentity` | `boolean?` | `false` | Fail startup if `meta.sqlite` / instance identity is missing (prevents silent empty-volume re-init). |
-| `sweepIntervalMs` | `number?` | `60000` | Periodic expired-block sweep interval (`0` disables timer; expiration is still enforced on every read/write). |
-| `now` | `() => number` | `Date.now` | Injectable clock for deterministic tests. |
-
-## Standalone & Docker Runtime
-
-Run directly with Bun:
+For a fresh volume set `FOLIO_DIR` to a private directory. To upgrade from RC3, stop the old process, back up the whole volume and set `FOLIO_REQUIRE_EXISTING_IDENTITY=1` with the same directory. Compare the `/readyz` fingerprint before resuming sync. Only one server may own a volume. Clients use HTTP v1. The previous in-process TypeScript `startServer` entry point is removed.
 
 ```bash
 FOLIO_DIR=/var/lib/folio \
-FOLIO_HOST=0.0.0.0 \
+FOLIO_HOST=127.0.0.1 \
 FOLIO_PORT=8080 \
 FOLIO_ADMIN_TOKEN_FILE=/run/secrets/folio-admin-token \
-bun server/index.ts
+FOLIO_ADMIN_PORT=8081 folio-server
 ```
 
 ### Environment Variables
@@ -93,7 +59,7 @@ Authentication uses constant-time SHA-256 comparison (`Authorization: Bearer <sp
 - `PUT /v1/spaces/{space}/blocks/{id}`
   - Required header: `x-folio-kind: journal | snapshot | blob`.
   - Optional header: `x-folio-policy-version: <int>` (returns `409 stale_policy_version` if mismatched).
-  - Streams payload to `tmp/`, enforces `maxBatchBytes` (`413`) and space `maxBytes` (`507`) continuously during streaming, `fsync`s, verifies SHA-256 (`400 hash_mismatch`), then atomically commits.
+  - Buffers one block in memory, enforcing `maxBatchBytes` (`413`). Checks quota (`507`) and SHA-256 (`400 hash_mismatch`) before publishing from `tmp/`. Limit concurrent large uploads at the reverse proxy.
   - Idempotent re-PUT of an existing block with the same `kind` returns `200` without double-counting quota or extending journal TTL; conflicting `kind` returns `409 kind_conflict`.
 - `GET /v1/spaces/{space}/blocks/{id}`
   - Returns `200 application/octet-stream` with exact stored bytes and `x-folio-kind` header.
@@ -106,7 +72,7 @@ Authentication uses constant-time SHA-256 comparison (`Authorization: Bearer <sp
 
 ### Admin Endpoints (Admin Bearer Auth)
 
-Enabled only when `adminToken` / `FOLIO_ADMIN_TOKEN_FILE` is configured. Accepts either the root admin token or an active short-lived admin session token (`<= 30m`, non-sliding). Admin write routes check optional `x-folio-protocol-version` (`426 incompatible_version` if unsupported) and support `Idempotency-Key` (`409 idempotency_conflict` on parameter mismatch).
+Enabled only when `FOLIO_ADMIN_TOKEN_FILE` is configured. Accepts either the root admin token or an active short-lived admin session token (`<= 30m`, non-sliding). Admin write routes check optional `x-folio-protocol-version` (`426 incompatible_version` if unsupported). Space creation and PATCH support `Idempotency-Key` (`409 idempotency_conflict` on parameter mismatch).
 
 - `POST /v1/spaces`
   - Body: `{ space, tokenHash, mode: "hosted"|"journal"|"peer", maxBytes, retentionMs?, maxBatchBytes?, tenant? }`
@@ -135,16 +101,16 @@ Enabled only when `adminToken` / `FOLIO_ADMIN_TOKEN_FILE` is configured. Accepts
 
 Mode downgrades (`hosted` -> `journal` / `peer`) bump `policyVersion`, can purge disallowed blocks (`purge: true`, automatic on `peer`), and record `cleanup_pending` in SQLite so interrupted cleanups automatically finish on restart.
 
-## Admin Provisioning CLI (`server/cli.ts`)
+## Admin Provisioning CLI (`folio-admin`)
 
-Supports both direct local volume provisioning (`--dir` / `FOLIO_DIR`) and remote Admin API calls (`--url` + `--admin-token-file` or `--admin-token-stdin`). Passing raw secret tokens as CLI flags (`--admin-token`, `--token`, `--secret`, `--password`) is explicitly forbidden and rejected.
+Local mode starts a temporary loopback server on a stopped volume. Supports both local provisioning (`--dir` / `FOLIO_DIR`) and remote Admin API calls (`--url` + `--admin-token-file` or `--admin-token-stdin`). Passing raw secret tokens as CLI flags (`--admin-token`, `--token`, `--secret`, `--password`) is explicitly forbidden and rejected.
 
 ```bash
 # Initialize local volume and print instanceFingerprint
-bun server/cli.ts init --dir /var/lib/folio
+folio-admin init --dir /var/lib/folio
 
 # Provision a hosted space locally and write the generated bearer token to a 0600 file
-bun server/cli.ts space create \
+folio-admin space create \
   --dir /var/lib/folio \
   --space notes_main \
   --mode hosted \
@@ -152,7 +118,7 @@ bun server/cli.ts space create \
   --generate-token-out /tmp/notes_main.token
 
 # Provision a journal space remotely via Admin API
-bun server/cli.ts space create \
+folio-admin space create \
   --url http://127.0.0.1:8081 \
   --admin-token-file /run/secrets/folio-admin-token \
   --space runmark_sync \
@@ -163,10 +129,10 @@ bun server/cli.ts space create \
   --token-hash <64-hex-sha256>
 
 # Inspect spaces, suspend/resume, adjust quota, purge, audit, gc
-bun server/cli.ts space list --url http://127.0.0.1:8081 --admin-token-file /run/secrets/folio-admin-token
-bun server/cli.ts space update --url http://127.0.0.1:8081 --admin-token-file /run/secrets/folio-admin-token --space notes_main --status suspended
-bun server/cli.ts audit --url http://127.0.0.1:8081 --admin-token-file /run/secrets/folio-admin-token --limit 50
-bun server/cli.ts gc --url http://127.0.0.1:8081 --admin-token-file /run/secrets/folio-admin-token
+folio-admin space list --url http://127.0.0.1:8081 --admin-token-file /run/secrets/folio-admin-token
+folio-admin space update --url http://127.0.0.1:8081 --admin-token-file /run/secrets/folio-admin-token --space notes_main --status suspended
+folio-admin audit --url http://127.0.0.1:8081 --admin-token-file /run/secrets/folio-admin-token --limit 50
+folio-admin gc --url http://127.0.0.1:8081 --admin-token-file /run/secrets/folio-admin-token
 ```
 
 ## Verification
@@ -174,5 +140,5 @@ bun server/cli.ts gc --url http://127.0.0.1:8081 --admin-token-file /run/secrets
 Run the server test suite:
 
 ```bash
-bun test server/
+python3 scripts/test_server.py
 ```

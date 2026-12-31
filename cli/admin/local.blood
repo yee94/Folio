@@ -1,0 +1,353 @@
+namespace fadmin
+
+priv const LOCAL_SERVER_START_TIMEOUT_NS: u64 = 10_000_000_000
+priv const LOCAL_SERVER_STOP_TIMEOUT_NS: u64 = 2_000_000_000
+priv const MAX_READY_LINE_BYTES: u64 = 65_536
+
+priv struct LocalReadyInfo {
+    url: str
+    instance_fingerprint: str
+}
+
+priv fn find_server_binary(explicit_bin: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if explicit_bin is .Some(path) {
+        if !path.is_empty() {
+            return path.clone()
+        }
+    }
+    if std.sys.Env.var_non_empty("FOLIO_SERVER_BIN") is .Some(env_bin) {
+        return env_bin
+    }
+    let exe_name = "folio-server${std.os.EXE_SUFFIX}"
+    let self_opt: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if self_opt is .Some(self_path) {
+        let parent_opt: Option<str> = try {
+            .Some(std.path.parent(self_path)?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        if parent_opt is .Some(parent_dir) && !parent_dir.is_empty() {
+            let sibling = std.path.join(parent_dir, exe_name)
+            let exists = try {
+                std.sys.Fs.exists(sibling)?
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if exists {
+                return sibling
+            }
+        }
+    }
+    let build_candidate = std.path.join("build", exe_name)
+    let build_exists = try {
+        std.sys.Fs.exists(build_candidate)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if build_exists {
+        return build_candidate
+    }
+    exe_name
+}
+
+priv fn is_overridden_server_env(key: str) -> bool {
+    key == "FOLIO_DIR"
+        || key == "FOLIO_HOST"
+        || key == "FOLIO_PORT"
+        || key == "FOLIO_ADMIN_TOKEN_FILE"
+        || key == "FOLIO_ADMIN_PORT"
+        || key == "FOLIO_ADMIN_HOST"
+        || key == "FOLIO_REQUIRE_EXISTING_IDENTITY"
+}
+
+priv fn build_local_server_env(dir: str, token_file: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    let inherited = std.sys.Env.vars()
+    for i in 0..inherited.len() {
+        let (k, v) = inherited[i]
+        if is_overridden_server_env(k) { continue }
+        env.push("$k=$v")
+    }
+    env.push("FOLIO_DIR=$dir")
+    env.push("FOLIO_HOST=127.0.0.1")
+    env.push("FOLIO_PORT=0")
+    env.push("FOLIO_ADMIN_TOKEN_FILE=$token_file")
+    env
+}
+
+priv fn validate_local_loopback_url(url: str) -> str fails { CliError } {
+    let normalized = validate_base_url(url)?
+    let parsed = try {
+        std.url.parse(normalized)?
+    } catch {
+        std.Malformed { .. } => fail cli_err("invalid_local_url", "Local folio-server emitted an invalid URL")
+    }
+    if !is_loopback_host(parsed.host) {
+        fail cli_err("invalid_local_url", "Local folio-server emitted a non-loopback URL")
+    }
+    normalized
+}
+
+priv fn parse_ready_line(line: str) -> Option<LocalReadyInfo> fails { CliError } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") {
+        return .None
+    }
+    let doc = try {
+        std.json.Doc.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let event = match root.get("event") {
+        .Some(n) => n.as_str() ?? ""
+        .None => ""
+    }
+    if event != "listening" { return .None }
+    let admin_url = match root.get("adminUrl") {
+        .Some(n) => n.as_str() ?? ""
+        .None => ""
+    }
+    let main_url = match root.get("url") {
+        .Some(n) => n.as_str() ?? ""
+        .None => ""
+    }
+    let chosen = if !admin_url.is_empty() { admin_url } else { main_url }
+    if chosen.is_empty() {
+        fail cli_err("local_server_failed", "Local folio-server listening event did not include a URL")
+    }
+    let validated_url = validate_local_loopback_url(chosen)?
+    let fp = match root.get("instanceFingerprint") {
+        .Some(n) => n.as_str() ?? ""
+        .None => ""
+    }
+    .Some(LocalReadyInfo { url: validated_url, instance_fingerprint: fp })
+}
+
+priv fn read_child_stderr_brief(mut child: std.sys.IoChild) -> Option<str> {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < MAX_STDERR_BYTES {
+        let got: Result<u64, std.sys.IoKind> = try {
+            .Ok(child.read_stderr_within(mut buf, 200_000_000)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind)
+        }
+        match got {
+            .Ok(n) => {
+                if n == 0 { break }
+            }
+            .Err(_) => break
+        }
+    }
+    if buf.len() > MAX_STDERR_BYTES {
+        buf.truncate(MAX_STDERR_BYTES)
+    }
+    let text_opt: Option<str> = try {
+        .Some(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(text) = text_opt else { return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn parse_server_startup_error(stderr_opt: Option<str>) -> CliError {
+    if stderr_opt is .Some(stderr_text) {
+        let lines = stderr_text.lines()
+        let i = lines.len()
+        while i > 0 {
+            i -= 1
+            let line = lines[i].trim()
+            if line.starts_with("{") {
+                let parsed: Option<(str, str)> = try {
+                    let doc = std.json.Doc.parse(line)?
+                    let root = doc.root()
+                    if !root.is_object() {
+                        .None
+                    } else {
+                        let code = match root.get("error") {
+                            .Some(n) => n.as_str() ?? "local_server_failed"
+                            .None => "local_server_failed"
+                        }
+                        let msg = match root.get("message") {
+                            .Some(n) => n.as_str() ?? code.clone()
+                            .None => code.clone()
+                        }
+                        .Some((code, msg))
+                    }
+                } catch {
+                    std.json.Bad { .. } => .None
+                }
+                if parsed is .Some((code, msg)) {
+                    return cli_err(code, msg)
+                }
+            }
+        }
+        return cli_err("local_server_failed", stderr_text)
+    }
+    cli_err("local_server_failed", "Local folio-server exited before becoming ready")
+}
+
+priv fn find_newline(bytes: [u8], start: u64) -> Option<u64> {
+    let i = start
+    while i < bytes.len {
+        if bytes[i] == 10 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn decode_line_opt(buf: std.bytes.Bytes, from: u64, to: u64) -> Option<str> {
+    try {
+        .Some(buf.to_str_range(from, to)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn wait_local_ready(mut child: std.sys.IoChild, timeout_ns: u64) -> LocalReadyInfo needs { std.sys.Clock } fails { CliError } {
+    let start_ns = std.sys.Clock.now()
+    let buf = std.bytes.Bytes.new()
+    let scan_from: u64 = 0
+    while true {
+        while find_newline(buf.view_of(), scan_from) is .Some(nl) {
+            let line_opt = decode_line_opt(buf, scan_from, nl)
+            scan_from = nl + 1
+            if line_opt is .Some(line) {
+                if parse_ready_line(line)? is .Some(info) {
+                    return info
+                }
+            }
+        }
+        if buf.len() >= MAX_READY_LINE_BYTES {
+            fail cli_err("local_server_failed", "Local folio-server emitted excessive output without becoming ready")
+        }
+        let elapsed = std.sys.Clock.now() - start_ns
+        if elapsed >= timeout_ns {
+            fail cli_err("local_server_timeout", "Timed out waiting for local folio-server to start")
+        }
+        let remain = timeout_ns - elapsed
+        let step = if remain > 250_000_000 { 250_000_000 } else { remain }
+        let got: Result<u64, std.sys.IoKind> = try {
+            .Ok(child.read_stdout_within(mut buf, step)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind)
+        }
+        match got {
+            .Ok(n) => {
+                if n == 0 {
+                    if scan_from < buf.len() {
+                        if decode_line_opt(buf, scan_from, buf.len()) is .Some(tail) {
+                            if parse_ready_line(tail)? is .Some(info) {
+                                return info
+                            }
+                        }
+                    }
+                    let stderr_opt = read_child_stderr_brief(mut child)
+                    fail parse_server_startup_error(stderr_opt)
+                }
+            }
+            .Err(kind) => {
+                if kind == .TimedOut {
+                    continue
+                }
+                let stderr_opt = read_child_stderr_brief(mut child)
+                fail parse_server_startup_error(stderr_opt)
+            }
+        }
+    }
+    fail cli_err("local_server_timeout", "Timed out waiting for local folio-server to start")
+}
+
+priv fn stop_local_server(move child: std.sys.IoChild) needs { std.sys.Process } {
+    if !std.os.windows() {
+        let pid = child.pid().to_u64()
+        if pid > 0 {
+            let signalled = try {
+                std.sys.Process.kill(pid, 15)?
+                true
+            } catch {
+                std.os.Errno { .. } => false
+            }
+            let _ = signalled
+        }
+        let exited: Option<std.sys.Exit> = try {
+            child.wait_within(LOCAL_SERVER_STOP_TIMEOUT_NS)?
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if exited is .Some(_) {
+            let _ = try {
+                child.close_exit()?
+            } catch {
+                std.sys.IoError { .. } => std.sys.Exit.Code { code: 0 }
+            }
+            return
+        }
+    }
+    child.abort()
+}
+
+priv fn run_with_local_server(
+    dir: str,
+    server_bin_flag: Option<str>,
+    cmd_name: str,
+    sub_name: str,
+    flags: Map<str, FlagValue>,
+    idem_key: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Clock } fails { CliError } {
+    let server_bin = find_server_binary(server_bin_flag)
+    let ephemeral_token = random_hex32()?
+
+    let tmp_token = try {
+        std.fs_ops.TempFile.create("folio-admin-local")?
+    } catch {
+        std.sys.IoError { .. } => fail cli_err("io_error", "Failed to create ephemeral admin token file")
+    }
+    defer tmp_token.remove()
+
+    let token_path = tmp_token.path()
+    try {
+        tmp_token.write_all(std.bytes.of_str("$ephemeral_token\n").view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail cli_err("io_error", "Failed to write ephemeral admin token file")
+    }
+
+    let child_cmd = std.sys.command(server_bin)
+    child_cmd.env = .Some(build_local_server_env(dir, token_path))
+
+    let child = try {
+        std.sys.spawn_io(child_cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                fail cli_err(
+                    "server_binary_not_found",
+                    "Local --dir mode requires native folio-server binary (tried '$server_bin'); set FOLIO_SERVER_BIN, pass --server-bin, place folio-server beside folio-admin, or use --url",
+                )
+            }
+            fail cli_err("local_server_failed", "Failed to launch local folio-server ('$server_bin')")
+        }
+    }
+
+    let result: Result<str, CliError> = try {
+        let ready = wait_local_ready(mut child, LOCAL_SERVER_START_TIMEOUT_NS)?
+        let target = RemoteTarget { base_url: ready.url, admin_token: ephemeral_token }
+        let out = execute_admin_command(cmd_name, sub_name, flags, target, idem_key, true)?
+        .Ok(out)
+    } catch {
+        CliError { status, code, message } => .Err(CliError { status: status, code: code, message: message })
+    }
+
+    stop_local_server(move child)
+    match move result {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}

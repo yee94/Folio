@@ -1,0 +1,160 @@
+namespace fsrv
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { Err } {
+    if !(std.sys.Fs.exists(path) ?? fail issue(500, "volume_stat_failed")) {
+        std.sys.Fs.create_dir_mode(path, 448) ?? fail issue(500, "volume_creation_failed")
+    }
+    let st = std.sys.Fs.lstat(path) ?? fail issue(500, "volume_stat_failed")
+    if st.kind != .Dir { fail issue(500, "invalid_volume_directory") }
+}
+
+priv fn valid_internal(s: str) -> bool {
+    if s.len() == 32 { valid_id("$s$s") } else { valid_id(s) }
+}
+
+priv fn db_close(db: u64) needs { folio_sql.Sqlite } { let _ = folio_sql.Sqlite.close(db) }
+
+priv fn open_store(dir: str, require_existing: bool) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
+    let file = "$dir/meta.sqlite"
+    let exists = std.sys.Fs.exists(file) ?? fail issue(500, "volume_stat_failed")
+    if require_existing && !exists { fail issue(500, "missing_instance_identity") }
+    // An incomplete restore must never turn existing ciphertext into orphans.
+    if !exists && (std.sys.Fs.exists("$dir/spaces") ?? fail issue(500, "volume_stat_failed")) {
+        let entries = std.sys.Fs.list("$dir/spaces") ?? fail issue(500, "volume_list_failed")
+        if !entries.is_empty() { fail issue(500, "missing_instance_identity") }
+    }
+    if exists {
+        let st = std.sys.Fs.lstat(file) ?? fail issue(500, "volume_stat_failed")
+        if st.kind != .File { fail issue(500, "invalid_metadata_path") }
+    }
+    ensure_dir(dir)?
+    let db: u64 = 0
+    let rc = if exists { folio_sql.Sqlite.open_existing(file, mut db) } else { folio_sql.Sqlite.open_create(file, mut db) }
+    if rc != 0 || db == 0 { fail issue(500, "metadata_open_failed") }
+    errdefer db_close(db)
+    exec(db, "PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;", [])?
+    if exists {
+        if scalar(db, "SELECT value FROM instance_meta WHERE key='schema_version'", [])? != "1" { fail issue(500, "unsupported_storage_version") }
+        if scalar(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('spaces','blocks','deleted_spaces','admin_sessions','audit_log','idempotency_keys')", [])? != "6" { fail issue(500, "incomplete_metadata") }
+        if scalar(db, "SELECT value FROM instance_meta WHERE key='instance_id'", [])?.is_empty() || !valid_id(scalar(db, "SELECT value FROM instance_meta WHERE key='instance_fingerprint'", [])?) {
+            fail issue(500, "missing_instance_identity")
+        }
+    }
+    exec(db, SCHEMA, [])?
+    if !exists {
+        let id = random_hex()?
+        let fingerprint = random_hex()?
+        exec(db, "INSERT INTO instance_meta(key,value) VALUES('schema_version','1'),('instance_id',?),('instance_fingerprint',?),('created_at',?)", [id.clone(),fingerprint.clone(),"${now()}"])?
+    }
+    db
+}
+
+priv fn reconcile(c: Config, db: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
+    let base = "${c.dir}/spaces"
+    ensure_dir(base)?
+    let spaces = rows(db, "SELECT space,internal_id,cleanup_pending FROM spaces", [])?
+    let active = std.SecureMap.with_key<str, bool>(std.crypto.SipKey.random() ?? fail issue(500, "random_failed"))
+    for i in 0..spaces.len() {
+        let space = spaces[i][0]
+        let id = spaces[i][1]
+        if !valid_space(space) || !valid_internal(id) { fail issue(500, "invalid_space_metadata") }
+        active.insert(id.clone(), true)
+        let root = "$base/$id"
+        ensure_dir(root)?
+        ensure_dir("$root/tmp")?
+        ensure_dir("$root/blobs")?
+        let pending = spaces[i][2]
+        if !pending.is_empty() { let _ = purge(c, db, space, pending)? }
+        let temp = std.sys.Fs.list("$root/tmp") ?? fail issue(500, "volume_list_failed")
+        for j in 0..temp.len() {
+            std.sys.Fs.remove("$root/tmp/${temp[j].name}") ?? fail issue(500, "temp_cleanup_failed")
+        }
+        let entries = std.sys.Fs.list("$root/blobs") ?? fail issue(500, "volume_list_failed")
+        let known = std.SecureMap.with_key<str, bool>(std.crypto.SipKey.random() ?? fail issue(500, "random_failed"))
+        let blocks = rows(db, "SELECT id,size FROM blocks WHERE space=?", [space.clone()])?
+        exec(db, "BEGIN IMMEDIATE", [])?
+        for j in 0..blocks.len() {
+            let hash = blocks[j][0]
+            if !valid_id(hash) { fail issue(500, "invalid_block_metadata") }
+            let path = "$root/blobs/$hash"
+            if !(std.sys.Fs.exists(path) ?? fail issue(500, "volume_stat_failed")) {
+                exec(db, "DELETE FROM blocks WHERE space=? AND id=?", [space.clone(),hash.clone()])?
+                continue
+            }
+            let meta = std.sys.Fs.lstat(path) ?? fail issue(500, "volume_stat_failed")
+            if meta.kind != .File || meta.len != number(blocks[j][1]) { fail issue(500, "corrupt_block_storage") }
+            known.insert(hash.clone(), true)
+        }
+        exec(db, "UPDATE spaces SET (used_bytes,block_count)=(SELECT COALESCE(SUM(size),0),COUNT(*) FROM blocks WHERE space=?) WHERE space=?", [space.clone(),space.clone()])?
+        exec(db, "COMMIT", [])?
+        for j in 0..entries.len() {
+            let hash = entries[j].name
+            if known.get_view_str(hash) is .None {
+                std.sys.Fs.remove("$root/blobs/$hash") ?? fail issue(500, "orphan_cleanup_failed")
+            }
+        }
+    }
+    // Reclaim orphaned v1 space directories only after validating all metadata.
+    let directories = std.sys.Fs.list(base) ?? fail issue(500, "volume_list_failed")
+    for i in 0..directories.len() {
+        let id = directories[i].name
+        if !valid_internal(id) || active.get_view_str(id) is .Some(_) { continue }
+        let st = std.sys.Fs.lstat("$base/$id") ?? fail issue(500,"volume_stat_failed")
+        if st.kind == .Dir {
+            std.sys.Fs.remove_tree("$base/$id") ?? fail issue(500, "cleanup_failed")
+        }
+    }
+    sweep(c, db)?
+}
+
+priv fn setting(name: str, default_value: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(name) is .Some(s) { s } else { default_value.clone() }
+}
+
+priv fn port_value(input: str) -> u16 fails { Err } {
+    let port = std.text.parse_u64(input) ?? fail issue(400, "invalid_port")
+    if port > 65535 { fail issue(400, "invalid_port") }
+    port.to_u16()
+}
+
+priv fn start() -> u8 needs { std.sys.Host, folio_sql.Sqlite } fails { Err } {
+    let dir = setting("FOLIO_DIR", "./data")
+    let required = setting("FOLIO_REQUIRE_EXISTING_IDENTITY", "0")
+    if required != "0" && required != "1" { fail issue(400, "invalid_volume_policy") }
+    let host = setting("FOLIO_HOST", "127.0.0.1")
+    let port = port_value(setting("FOLIO_PORT", "8080"))?
+    let admin_host = setting("FOLIO_ADMIN_HOST", "127.0.0.1")
+    let port_str = setting("FOLIO_ADMIN_PORT", "")
+    let admin_port: Option<u16> = if port_str.is_empty() { .None } else { .Some(port_value(port_str)?) }
+    let admin_path = setting("FOLIO_ADMIN_TOKEN_FILE", "")
+    let admin_hash = if !admin_path.is_empty() {
+        let token = std.sys.Fs.read_regular_bounded(admin_path, 4096) ?? fail issue(500, "admin_token_read_failed")
+        let secret = token.to_str() ?? fail issue(400, "invalid_admin_token")
+        if secret.trim().is_empty() { fail issue(400, "empty_admin_token") }
+        sha(secret.trim())
+    } else { "" }
+    if admin_port is .Some(_) && admin_hash.is_empty() { fail issue(400, "admin_token_required") }
+    if required == "1" && !(std.sys.Fs.exists("$dir/meta.sqlite") ?? false) { fail issue(500, "missing_instance_identity") }
+    ensure_dir(dir)?
+    let .Some(lock) = std.sys.Fs.try_lock_path("$dir/server.lock") ?? fail issue(500, "lock_failed") else { fail issue(500, "volume_in_use") }
+    defer std.sys.Fs.Lock.release(move lock)
+    let db = open_store(dir, required == "1")?
+    defer db_close(db)
+    let c = Config {
+        dir: dir.clone(), host: move host, port: port, admin_host: move admin_host, admin_port: admin_port,
+        admin_hash: move admin_hash, started: now(),
+        fingerprint: scalar(db,"SELECT value FROM instance_meta WHERE key='instance_fingerprint'",[])?,
+        instance_id: scalar(db,"SELECT value FROM instance_meta WHERE key='instance_id'",[])?
+    }
+    reconcile(c, db)?
+    serve(c, db)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, folio_sql.Sqlite } {
+        start() catch { Err { code, .. } => {
+            std.sys.Stdio.eprintln("folio-server: $code")
+            1
+        } }
+    }
+}

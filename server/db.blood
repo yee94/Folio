@@ -1,0 +1,111 @@
+namespace fsrv
+
+pub const VERSION: str = "0.1.0-rc.4"
+
+pub fn number(s: str) -> u64 { std.text.parse_u64(s) ?? 0 }
+pub fn now() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 { ns.to_u64() / 1000000 } else { 0 }
+}
+pub fn random_hex() -> str needs { std.sys.Random } fails { Err } {
+    let bytes = std.sys.Random.bytes(32) ?? fail issue(500, "random_failed")
+    std.enc.hex_str(bytes)
+}
+pub fn sha(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+pub fn equal(a: str, b: str) -> bool { std.crypto.ct_eq(a, b) }
+pub fn valid_space(s: str) -> bool {
+    if s.len() == 0 || s.len() > 96 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 95) { return false }
+    }
+    true
+}
+pub fn valid_id(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+pub fn query_param(query: str, name: str) -> str {
+    let pairs = query.split("&")
+    for i in 0..pairs.len() {
+        let pair = pairs[i]
+        if pair.starts_with("$name=") {
+            let out = ""
+            let value = pair[name.len()+1..].clone()
+            std.url.decode_component(value.replace("+", " "), mut out) ?? return ""
+            return out
+        }
+    }
+    ""
+}
+
+priv fn sqlite_error(rc: i32) -> Err {
+    if rc == 5 || rc == 6 { issue(503, "storage_busy") } else if rc == 13 { issue(507, "storage_full") } else { issue(500, "storage_error") }
+}
+
+// Parameters are bound, including numeric strings. SQLite applies the target
+// column affinity. Never interpolate a request value into SQL text.
+pub fn rows(db: u64, sql: str, args: Vec<str>) -> Vec<Vec<str>> needs { folio_sql.Sqlite } fails { Err } {
+    let stmt: u64 = 0
+    let rc = folio_sql.Sqlite.prepare(db, sql, mut stmt)
+    if rc != 0 || stmt == 0 { fail sqlite_error(rc) }
+    defer finish_stmt(stmt)
+    for i in 0..args.len() {
+        let bound = folio_sql.Sqlite.bind_text(stmt, (i+1).to_i32(), args[i])
+        if bound != 0 { fail sqlite_error(bound) }
+    }
+    let result: Vec<Vec<str>> = []
+    let n = folio_sql.Sqlite.column_count(stmt).to_u64()
+    while true {
+        let step = folio_sql.Sqlite.step(stmt)
+        if step == 101 { break }
+        if step != 100 { fail sqlite_error(step) }
+        let row: Vec<str> = []
+        for j in 0..n {
+            let size = folio_sql.Sqlite.column_text_len(stmt, j.to_i32())
+            if size > 67108864 { fail issue(500, "invalid_metadata") }
+            let bytes = Vec.filled<u8>(size, 0)
+            if size > 0 && folio_sql.Sqlite.column_text_copy(stmt, j.to_i32(), mut bytes) != size { fail issue(500, "metadata_read_error") }
+            row.push(std.text.from_utf8(bytes) ?? fail issue(500, "invalid_metadata"))
+        }
+        result.push(move row)
+    }
+    result
+}
+
+priv fn finish_stmt(stmt: u64) needs { folio_sql.Sqlite } { let _ = folio_sql.Sqlite.finalize(stmt) }
+pub fn exec(db: u64, sql: str, args: Vec<str>) needs { folio_sql.Sqlite } fails { Err } {
+    if args.is_empty() {
+        let rc = folio_sql.Sqlite.exec(db, sql)
+        if rc != 0 { fail sqlite_error(rc) }
+    } else { let _ = rows(db, sql, args)? }
+}
+pub fn scalar(db: u64, sql: str, args: Vec<str>) -> str needs { folio_sql.Sqlite } fails { Err } {
+    let data = rows(db, sql, args)?
+    if data.is_empty() || data[0].is_empty() { "" } else { data[0][0].clone() }
+}
+pub fn space_json(db: u64, space: str) -> str needs { folio_sql.Sqlite } fails { Err } {
+    let data = rows(db, "SELECT tenant,mode,max_bytes,max_batch_bytes,retention_ms,policy_version,status,used_bytes,block_count,evicted_count,evicted_bytes,evicted_through_seq,last_cleanup_at,cleanup_pending,created_at,updated_at FROM spaces WHERE space=?", [space.clone()])?
+    if data.is_empty() { fail issue(404, "space_not_found") }
+    let a = data[0]
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("space", space)
+    let names = ["tenant","mode","maxBytes","maxBatchBytes","retentionMs","policyVersion","status","usedBytes","blockCount","evictedCount","evictedBytes","evictedThroughSeq","lastCleanupAt","cleanupPending","createdAt","updatedAt"]
+    for i in 0..names.len {
+        if a[i].is_empty() { w.field_null(names[i]) }
+        else if i == 0 || i == 1 || i == 6 || i == 13 { w.field_str(names[i], a[i]) }
+        else { w.field_u64(names[i], number(a[i])) }
+    }
+    w.field_bool("overQuota", number(a[7]) > number(a[2]))
+    w.end_object()
+    w.finish()
+}
+pub struct AuditEvent { pub actor: str, pub action: str, pub space: str }
+pub fn audit(db: u64, req: Request, event: AuditEvent, outcome: str, detail: str) needs { folio_sql.Sqlite, std.sys.Clock } fails { Err } {
+    exec(db, "INSERT INTO audit_log(timestamp,request_id,actor,action,space,outcome,detail) VALUES(?,?,?,?,NULLIF(?,''),?,?)", ["${now()}",req.request_id.clone(),event.actor.clone(),event.action.clone(),event.space.clone(),outcome.clone(),detail.clone()])?
+}

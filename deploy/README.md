@@ -1,14 +1,14 @@
 # Folio Server 自托管部署指南
 
-本目录提供 Folio 同步服务（`server/index.ts`）的容器镜像构建、Docker Compose 部署、安全运维与容器冒烟验证脚本。
+本目录提供 Folio 同步服务（`folio-server`）的容器镜像构建、Docker Compose 部署、安全运维与容器冒烟验证脚本。
 
 ## 1. 部署边界与默认安全姿态
 
 - **仅交付同步服务**：默认只启动单个 `folio` 容器和持久化卷 `folio-data`，不提供管理网页，也不依赖 Tandem 或任何第三方发现/穿透服务。
-- **非特权与只读根文件系统**：容器以非特权用户 `bun`（`uid=1000`）运行，启用 `read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`，临时目录使用独立 `tmpfs`（`/tmp`），持久化数据目录为 `/data`（权限 `0700`）。
+- **非特权与只读根文件系统**：容器以非特权用户（`uid=1000`）运行，启用 `read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`，临时目录使用独立 `tmpfs`（`/tmp`），持久化数据目录为 `/data`（权限 `0700`）。
 - **默认仅监听本机回环**：`deploy/compose.yaml` 默认仅将端口绑定到 `127.0.0.1:8080`，不直接暴露到公网网卡。
 - **管理 API 默认关闭**：仅在显式挂载 `FOLIO_ADMIN_TOKEN_FILE` 时启用管理接口（`POST /v1/spaces`）；关闭管理配置后，已有空间的密文同步继续正常运行。
-- **无运行时 npm 依赖**：镜像基于固定摘要的多架构 `oven/bun:1.5.0-slim`（支持 `linux/amd64`、`linux/arm64`），只拷贝 `server/` 与健康检查脚本 `deploy/healthcheck.ts`。
+- 镜像在 Debian 上用 Blood 0.0.28 编译 `folio-server` 与 `folio-admin`。运行层提供 SQLite、CA 证书与 curl，健康检查和管理命令会使用 curl。
 
 ## 2. 构建镜像与离线导入
 
@@ -18,18 +18,18 @@
 
 ```bash
 # 标准单架构构建
-docker build -f deploy/Dockerfile -t folio-server:0.1.0-rc.3 .
+docker build -f deploy/Dockerfile -t folio-server:0.1.0-rc.4 .
 
 # 本机使用 Colima 时显式指定 --context colima（不修改全局 Docker 配置）
-docker --context colima build -f deploy/Dockerfile -t folio-server:0.1.0-rc.3 .
+docker --context colima build -f deploy/Dockerfile -t folio-server:0.1.0-rc.4 .
 
 # 双架构发布构建（CI / Buildx 环境，默认推送到私有仓库或导出归档）
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   -f deploy/Dockerfile \
-  --build-arg FOLIO_VERSION=0.1.0-rc.3 \
+  --build-arg FOLIO_VERSION=0.1.0-rc.4 \
   --build-arg FOLIO_REVISION="$(git rev-parse --short HEAD)" \
-  -t ghcr.io/yee94/folio-server:0.1.0-rc.3 \
+  -t ghcr.io/yee94/folio-server:0.1.0-rc.4 \
   .
 ```
 
@@ -39,10 +39,10 @@ docker buildx build \
 
 ```bash
 # 在可拉取镜像的机器导出
-docker save ghcr.io/yee94/folio-server:0.1.0-rc.3 | gzip > folio-server-0.1.0-rc.3.tar.gz
+docker save ghcr.io/yee94/folio-server:0.1.0-rc.4 | gzip > folio-server-0.1.0-rc.4.tar.gz
 
 # 在目标主机导入
-gunzip -c folio-server-0.1.0-rc.3.tar.gz | docker load
+gunzip -c folio-server-0.1.0-rc.4.tar.gz | docker load
 ```
 
 ## 3. 启动与日常运行（Docker Compose）
@@ -76,7 +76,7 @@ docker compose -f deploy/compose.yaml ps
 
 ## 4. 临时开启管理 API 与空间开户
 
-管理员通过临时挂载本地只读令牌文件启用管理 API；`deploy/compose.admin.yaml` 会将管理接口隔离在独立的本机回环端口 `127.0.0.1:8081`（`FOLIO_ADMIN_PORT=8081`），因此**即使管理会话开启期间，同步端口 `8080` 也不会路由任何管理方法**。开户完成后切回默认 Compose 文件关闭管理入口，数据同步不会中断。
+管理员通过临时挂载本地只读令牌文件启用管理 API；`deploy/compose.admin.yaml` 会将管理接口隔离在独立的本机回环端口 `127.0.0.1:8081`（`FOLIO_ADMIN_PORT=8081`），因此**即使管理会话开启期间，同步端口 `8080` 也不会路由任何管理方法**。开户完成后切回默认 Compose 文件关闭管理入口，容器重建时同步会短暂中断。
 
 ### 4.1 生成管理员令牌文件
 
@@ -84,7 +84,7 @@ docker compose -f deploy/compose.yaml ps
 
 ```bash
 openssl rand -hex 32 > deploy/folio-admin.secret
-# Linux 主机将文件属主设为容器内的 bun 用户（uid 1000）并仅允许只读
+# Linux 主机将文件属主设为容器内的 运行用户（uid 1000）并仅允许只读
 sudo chown 1000:1000 deploy/folio-admin.secret
 sudo chmod 0400 deploy/folio-admin.secret
 ```
@@ -104,7 +104,7 @@ docker compose --env-file deploy/.env \
 
 ```bash
 # 在可信客户端用已生成的配置计算空间令牌摘要，只将摘要交给管理员
-TOKEN_HASH="$(bun -e 'console.log(new Bun.CryptoHasher("sha256").update((await Bun.file(process.argv[1]).json()).token).digest("hex"))' /private/path/config.json)"
+TOKEN_HASH="$(python3 -c 'import hashlib,json,sys; print(hashlib.sha256(json.load(open(sys.argv[1]))["token"].encode()).hexdigest())' /private/path/config.json)"
 
 # 管理员通过隔离的本机管理端口 127.0.0.1:8081 开户（mode 可选: hosted | journal | peer）
 # space 与 mode 必须和客户端配置相同
@@ -239,33 +239,11 @@ docker volume rm folio-data-restore-test
 
 ## 8. 容器冒烟测试与 CI 调用
 
-`deploy/smoke.ts`（及入口包装脚本 `deploy/smoke.sh`）针对 `CONTRACT.md` 与 `specs/002` 执行真实容器端到端验收，包含：
+用 Docker 和 Python 3 标准库检查容器健康状态、跨空间隔离、重启、密文和配额。脚本会创建并清理独立的测试卷。
 
-1. 从仓库根目录使用 `deploy/Dockerfile` 构建镜像；
-2. 以加固参数（`--read-only`、`--cap-drop=ALL`、`no-new-privileges`、独立 `/tmp` tmpfs、隔离临时卷、随机回环端口）启动容器，验证非 root UID 与内建 `HEALTHCHECK` 就绪；
-3. 验证管理 API 未鉴权/错令牌拒绝，以及通过 `FOLIO_ADMIN_TOKEN_FILE` 开通隔离空间；
-4. 验证双端密文块上传/下载、SHA-256 校验拒绝篡改、未鉴权拒绝、跨空间隔离与确定性插入顺序；
-5. 删除容器并保留数据卷，以**关闭管理 API** 的方式重建新容器，验证管理接口已停用而第二端仍可完整读取重建前的数据；
-6. 校验两轮容器日志均未泄露管理员令牌或空间令牌（E12），并在 `finally` 中清理全部临时容器、卷、密钥文件与临时镜像。
+```bash
+bash deploy/smoke.sh
+FOLIO_IMAGE=folio-server:ci FOLIO_SKIP_BUILD=1 bash deploy/smoke.sh
+```
 
-### 精确调用命令
-
-- **CI 标准调用**（在仓库根目录执行，使用默认 Docker daemon）：
-  ```bash
-  bun deploy/smoke.ts
-  ```
-  或使用预构建镜像（例如 CI 构建多架构镜像并 `--load` 后）：
-  ```bash
-  FOLIO_IMAGE="ghcr.io/yee94/folio-server:ci-${GITHUB_SHA}" FOLIO_SKIP_BUILD=1 bun deploy/smoke.ts
-  ```
-  （亦可通过 `bash deploy/smoke.sh` 调用，参数与环境变量一致。）
-
-- **本机 macOS Colima 调用**（不修改全局 Docker context）：
-  ```bash
-  DOCKER_CONTEXT=colima bun deploy/smoke.ts
-  ```
-
-- **部署配置与健康检查单元测试**（不依赖 Docker 或 `server/index.ts`）：
-  ```bash
-  bun test deploy/deploy.test.ts
-  ```
+指定 `FOLIO_UPGRADE_FROM` 可先用旧镜像写入测试数据，再切换到新镜像。实际升级时先停旧服务并备份整个 `/data`，包括 SQLite WAL 和密文目录。挂载原卷，设置 `FOLIO_REQUIRE_EXISTING_IDENTITY=1` 并核对 `/readyz` 返回的指纹。同一卷只运行一个服务实例。

@@ -1,0 +1,290 @@
+namespace fadmin
+
+priv const PROTOCOL_VERSION: str = "1"
+priv const MAX_RESPONSE_BYTES: u64 = 16_777_216
+priv const HTTP_TIMEOUT_NS: u64 = 65_000_000_000
+priv const MAX_STDERR_BYTES: u64 = 4096
+
+priv struct RemoteTarget {
+    base_url: str
+    admin_token: str
+}
+
+priv struct HttpCall {
+    method: str
+    path: str
+    body: Option<str>
+    idem_key: Option<str>
+}
+
+priv struct HttpResponse {
+    status: u64
+    body: std.bytes.Bytes
+}
+
+priv fn push_curl_quoted(mut out: std.bytes.Bytes, value: str) {
+    out.push_byte(34)
+    let n = value.len()
+    for i in 0..n {
+        let b = value.byte(i)
+        if b == 92 {
+            out.push_byte(92)
+            out.push_byte(92)
+        } else if b == 34 {
+            out.push_byte(92)
+            out.push_byte(34)
+        } else if b == 10 {
+            out.push_byte(92)
+            out.push_byte(110)
+        } else if b == 13 {
+            out.push_byte(92)
+            out.push_byte(114)
+        } else if b == 9 {
+            out.push_byte(92)
+            out.push_byte(116)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
+}
+
+priv fn push_curl_kv(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(key)
+    out.push_str(" = ")
+    push_curl_quoted(mut out, value)
+    out.push_byte(10)
+}
+
+priv fn parse_status_code(bytes: [u8], at: u64) -> Option<u64> {
+    if at + 3 > bytes.len { return .None }
+    let d0 = bytes[at]
+    let d1 = bytes[at + 1]
+    let d2 = bytes[at + 2]
+    if d0 < 48 || d0 > 57 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 {
+        return .None
+    }
+    let code = (d0 - 48).to_u64() * 100 + (d1 - 48).to_u64() * 10 + (d2 - 48).to_u64()
+    if code == 0 { .None } else { .Some(code) }
+}
+
+priv fn build_curl_command() -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--disable")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--globoff")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--proto-redir")
+    std.sys.arg(mut cmd, "-all")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "60")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "16777216")
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "%{http_code}")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, "-")
+    std.sys.timeout(mut cmd, HTTP_TIMEOUT_NS)
+    cmd
+}
+
+priv fn read_bounded_stderr(mut child: std.sys.IoChild) -> Option<str> {
+    let err_buf = std.bytes.Bytes.new()
+    while err_buf.len() < MAX_STDERR_BYTES {
+        let got: Result<u64, std.sys.IoKind> = try {
+            .Ok(child.read_stderr_some(mut err_buf)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind)
+        }
+        match got {
+            .Ok(n) => {
+                if n == 0 { break }
+            }
+            .Err(_) => break
+        }
+    }
+    if err_buf.len() > MAX_STDERR_BYTES {
+        err_buf.truncate(MAX_STDERR_BYTES)
+    }
+    let text_opt: Option<str> = try {
+        .Some(err_buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(text) = text_opt else { return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn run_curl(cfg: [u8], max_body: u64) -> HttpResponse needs { std.sys.Process } fails { CliError } {
+    let cmd = build_curl_command()
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { .. } => fail cli_err("transport_unavailable", "Failed to execute system curl")
+    }
+    let write_ok = try {
+        child.write_all(cfg)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok {
+        child.abort()
+        fail cli_err("network_error", "Failed to deliver request configuration to curl")
+    }
+    child.close_stdin()
+
+    let out = std.bytes.Bytes.new()
+    let limit_with_status = max_body + 3
+    let read_err: u8 = 0
+    while true {
+        let got: Result<u64, std.sys.IoKind> = try {
+            .Ok(child.read_stdout_some(mut out)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind)
+        }
+        match got {
+            .Ok(n) => {
+                if n == 0 { break }
+                if out.len() > limit_with_status {
+                    read_err = 2
+                    break
+                }
+            }
+            .Err(kind) => {
+                if kind == .TimedOut {
+                    read_err = 1
+                } else {
+                    read_err = 3
+                }
+                break
+            }
+        }
+    }
+    if read_err != 0 {
+        child.abort()
+        if read_err == 1 {
+            fail cli_err("request_timeout", "HTTP request timed out")
+        } else if read_err == 2 {
+            fail cli_err("response_too_large", "HTTP response exceeded size limit")
+        } else {
+            fail cli_err("network_error", "Failed reading HTTP response from curl")
+        }
+    }
+
+    let stderr_opt = read_bounded_stderr(mut child)
+
+    let exit = try {
+        child.close_exit()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut {
+                fail cli_err("request_timeout", "HTTP request timed out")
+            } else {
+                fail cli_err("network_error", "Failed waiting for curl process")
+            }
+        }
+    }
+    match exit {
+        .Code { code } => {
+            if code == 63 {
+                fail cli_err("response_too_large", "HTTP response exceeded size limit")
+            } else if code == 28 {
+                fail cli_err("request_timeout", "HTTP request timed out")
+            } else if code != 0 {
+                let detail = stderr_opt ?? "HTTP request failed (curl exit $code)"
+                fail cli_err("network_error", detail)
+            }
+        }
+        _ => fail cli_err("network_error", "curl process terminated unexpectedly")
+    }
+
+    if out.len() < 3 {
+        fail cli_err("network_error", "Incomplete HTTP response from curl")
+    }
+    let body_len = out.len() - 3
+    let .Some(status) = parse_status_code(out.view_of(), body_len) else {
+        fail cli_err("network_error", "Malformed HTTP status code from curl")
+    }
+    if body_len > max_body {
+        fail cli_err("response_too_large", "HTTP response exceeded size limit")
+    }
+    out.truncate(body_len)
+    HttpResponse { status: status, body: out }
+}
+
+priv fn parse_remote_error(status: u64, body_text: str) -> CliError {
+    let parsed: Option<(str, str)> = try {
+        let doc = std.json.Doc.parse(body_text)?
+        let root = doc.root()
+        if !root.is_object() {
+            .None
+        } else {
+            let code = match root.get("error") {
+                .Some(n) => n.as_str() ?? "remote_error"
+                .None => "remote_error"
+            }
+            let message = match root.get("message") {
+                .Some(n) => n.as_str() ?? code.clone()
+                .None => code.clone()
+            }
+            .Some((code, message))
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    match parsed {
+        .Some((code, message)) => http_err(status, code, message)
+        .None => http_err(status, "remote_error", "Request failed (HTTP $status)")
+    }
+}
+
+priv fn call_remote(target: RemoteTarget, req: HttpCall) -> str needs { std.sys.Process, std.sys.Random } fails { CliError } {
+    let normalized_base = validate_base_url(target.base_url)?
+    if target.admin_token.is_empty() || has_ctl_or_space(target.admin_token) {
+        fail cli_err("invalid_admin_token", "Admin bearer token contains invalid whitespace or control characters")
+    }
+    if req.idem_key is .Some(key) {
+        if has_ctl_or_space(key) {
+            fail cli_err("invalid_flag", "--idempotency-key contains invalid whitespace or control characters")
+        }
+    }
+
+    let request_id = random_request_id()?
+    let full_url = "$normalized_base${req.path}"
+
+    let cfg = std.bytes.Bytes.new()
+    defer cfg.zeroize()
+    push_curl_kv(mut cfg, "request", req.method)
+    push_curl_kv(mut cfg, "url", full_url)
+    push_curl_kv(mut cfg, "header", "Authorization: Bearer ${target.admin_token}")
+    push_curl_kv(mut cfg, "header", "x-folio-protocol-version: $PROTOCOL_VERSION")
+    push_curl_kv(mut cfg, "header", "x-request-id: $request_id")
+    push_curl_kv(mut cfg, "header", "Expect:")
+    if req.idem_key is .Some(key) {
+        push_curl_kv(mut cfg, "header", "Idempotency-Key: $key")
+    }
+    if req.body is .Some(body) {
+        push_curl_kv(mut cfg, "header", "Content-Type: application/json")
+        push_curl_kv(mut cfg, "data-raw", body)
+    }
+
+    let resp = run_curl(cfg.view_of(), MAX_RESPONSE_BYTES)?
+    let text = try {
+        resp.body.to_str()?
+    } catch {
+        std.Malformed { .. } => fail http_err(resp.status, "invalid_response", "Server returned non-UTF-8 response")
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail parse_remote_error(resp.status, text)
+    }
+    let _ = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail http_err(resp.status, "invalid_response", "Server returned malformed JSON response")
+    }
+    text
+}

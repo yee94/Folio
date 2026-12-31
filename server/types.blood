@@ -1,0 +1,35 @@
+namespace fsrv
+
+pub struct Err { pub status: u64, pub code: str }
+pub struct Config {
+    pub dir: str
+    pub host: str
+    pub port: u16
+    pub admin_host: str
+    pub admin_port: Option<u16>
+    pub admin_hash: str
+    pub fingerprint: str
+    pub instance_id: str
+    pub started: u64
+}
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub token: str
+    pub kind: str
+    pub policy: str
+    pub protocol: str
+    pub idem: str
+    pub request_id: str
+    pub admin: bool
+    pub sync: bool
+    pub body: std.bytes.Bytes
+}
+pub struct Reply { pub status: u64, pub body: std.bytes.Bytes, pub kind: str }
+pub fn issue(status: u64, code: str) -> Err { Err { status: status, code: code.clone() } }
+pub fn json(status: u64, body: str) -> Reply {
+    let out = std.bytes.Bytes.new()
+    out.push_str(body)
+    Reply { status: status, body: move out, kind: "" }
+}

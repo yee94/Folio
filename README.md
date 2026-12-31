@@ -28,11 +28,12 @@ bash scripts/build-cli.sh sqlite
 | 使用方式 | 发布附件 | 入口 |
 | --- | --- | --- |
 | macOS arm64、Linux x64、Windows x64 | `folio-darwin-arm64.tar.gz`、`folio-linux-x86_64.tar.gz`、`folio-windows-x64.tar.gz` | Bun 参考宿主和 C ABI |
+| macOS arm64、Linux x64、Windows x64 | `folio-host-darwin-arm64.tar.gz`、`folio-host-linux-x86_64.tar.gz`、`folio-host-windows-x86_64.tar.gz` | Blood 服务端与管理命令 |
 | iOS 17.4+、Apple Silicon | `folio-apple-arm64.tar.gz` | [XCFramework 和 Swift 源码](bindings/README.md) |
 | Android arm64-v8a，API 28+ | `Folio.aar` | [Kotlin 接入](bindings/android/README.md)，Kotlin 2.0 宿主请使用 RC2 或更高版本 |
 | Linux amd64、arm64 自托管 | `folio-server-x86_64.tar.gz`、`folio-server-aarch64.tar.gz` | [Docker 离线导入](deploy/README.md) |
 
-移动端交付操作合并、实例事务和分块读取。文件访问、传输、密钥托管和应用生命周期由宿主实现。Markdown 和 SQLite 的开箱即用示例运行于桌面 Bun 宿主。
+移动端交付操作合并、实例事务和分块读取。文件访问、传输、密钥托管和应用生命周期由宿主实现。Markdown 和 SQLite 示例可直接运行原生 CLI。
 
 ### 以 TypeScript 宿主为例
 
@@ -66,7 +67,14 @@ try {
 
 ## 可选的自托管服务
 
-参见 [Docker 部署](deploy/README.md)。服务只需运行 Bun 容器。公网使用由部署方提供的 HTTPS 反向代理，私网可经已有网络访问。Folio 不要求 Tandem，也不提供组网或任意端口中继。
+[服务端与管理命令](server/README.md) 都由 Blood 编译。下载 `folio-host-平台-架构.tar.gz` 或按 [Docker 部署](deploy/README.md) 导入镜像。服务使用系统 SQLite，管理命令调用 curl。两者都无需 Bun。
+
+```bash
+bash scripts/build-server.sh
+FOLIO_DIR=./data ./build/folio-server
+```
+
+默认监听 `127.0.0.1:8080`，管理 API 默认关闭。公网使用由部署方提供的 HTTPS 反向代理，私网可经已有网络访问。Folio 不要求 Tandem，也不提供组网或任意端口中继。
 
 CLI 配置默认 `peer`。使用服务器时在两端 `init` 都传入相同的 `--hosted URL` 或 `--journal URL`。`hosted` 可发布快照，`journal` 仅托管增量，不能单独保证新机恢复。管理入口应仅限本机。客户端和管理员同机时，可用 `provision CONFIG ADMIN_TOKEN_FILE http://127.0.0.1:8081` 初始化空间。异机时只交付令牌摘要，按部署指南开户。普通设备调用 `sync CONFIG --server`。严禁把管理令牌放进设备配置或上传客户端私钥。Agent 说明见 [同步](skills/folio/SKILL.md) 与 [部署](skills/folio-deploy/SKILL.md)。
 
@@ -75,7 +83,7 @@ CLI 配置默认 `peer`。使用服务器时在两端 `init` 都传入相同的 
 - 宿主使用批量扫描和本地写入意图，业务库与元数据库之间没有分布式事务。外部编辑器并发写入时请先备份。Markdown 以相对路径识别文件，改名和编辑并发需要人工核对。
 - SDK 以 1 MiB 为单位传输大型密文快照。同一清单重复下载时会复用本机已验证块。生成与恢复仍需在内存里处理完整快照，未压缩批次或快照上限 64 MiB，实际可用大小还受内存与服务限额约束。尚未完成超大库流式恢复、历史裁剪、冷热分区或自动快照选择。同步时会列举块索引。
 - 设备公钥列表由宿主管理。配置中的空间访问令牌是共享凭据，当前 CLI 未提供完整账号审批、在线密钥轮换或模式迁移。仅在互信设备和隔离测试数据上使用。
-- 原生库提供合并原语。原生 CLI 使用 Blood 0.0.28 的标准加密库，尚未经过生产安全审计。TypeScript SDK 和可选服务仍使用 Bun。尚未验证真实 Runmark、Yuri 产品接入。CI 候选包不代表所有平台和性能规格达标。
+- 原生库提供合并原语。原生 CLI 使用 Blood 0.0.28 的标准加密库，尚未经过生产安全审计。TypeScript 参考宿主仍使用 Bun。尚未验证真实 Runmark、Yuri 产品接入。CI 候选包不代表所有平台和性能规格达标。
 
 ## 规格与验收
 

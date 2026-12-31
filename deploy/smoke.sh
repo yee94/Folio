@@ -2,4 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-exec bun "${SCRIPT_DIR}/smoke.ts" "$@"
+cd "$SCRIPT_DIR/.."
+if [[ ${FOLIO_SKIP_BUILD:-0} != 1 ]]; then
+  docker build -f deploy/Dockerfile -t "${FOLIO_IMAGE:-folio-server:ci}" .
+fi
+exec python3 deploy/smoke.py

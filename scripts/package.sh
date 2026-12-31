@@ -15,6 +15,8 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$name/build"
 cp "$lib" "$stage/$name/build/"
+cp build/folio-server build/folio-admin "$stage/$name/build/"
+tar -czf "dist/folio-host-${platform}-${arch}.tar.gz" -C build folio-server folio-admin -C "$PWD/server" README.md
 git ls-files -z -- README.md RELEASE.md specs benchmarks package.json workspace.blood package.lock core bindings sdk cli native adapters crypto server integration skills deploy scripts examples | tar --null -T - -cf - | tar -xf - -C "$stage/$name"
 (
   cd "$stage/$name"

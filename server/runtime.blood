@@ -1,0 +1,1054 @@
+namespace fsrv
+
+priv const TOKEN_MAIN_LISTENER: u64 = 1
+priv const TOKEN_ADMIN_LISTENER: u64 = 2
+priv const TOKEN_SIGNAL: u64 = 3
+priv const CLIENT_TOKEN_BASE: u64 = 100
+
+priv const MAX_CONNS: u64 = 256
+priv const IO_CHUNK_BYTES: u64 = 65536
+priv const IO_TURN_BUDGET: u64 = 262144
+
+priv const HEADER_TIMEOUT_NS: u64 = 10_000_000_000
+priv const IDLE_TIMEOUT_NS: u64 = 15_000_000_000
+priv const TOTAL_TIMEOUT_NS: u64 = 60_000_000_000
+priv const TIMEOUT_CHECK_INTERVAL_NS: u64 = 250_000_000
+priv const SWEEP_INTERVAL_NS: u64 = 60_000_000_000
+
+priv const POLL_ACTIVE_WAIT_NS: u64 = 250_000_000
+priv const POLL_IDLE_WAIT_NS: u64 = 1_000_000_000
+priv const LINGER_TIMEOUT_NS: u64 = 250_000_000
+priv const LINGER_MAX_DRAIN_BYTES: u64 = 65536
+
+@derive(Copy)
+priv enum NetStep {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+@derive(Copy)
+priv enum ConnPhase {
+    ReadingHead
+    ReadingFixed { expected: u64 }
+    ReadingChunked { chunk: ChunkPhase, trailers_seen: u64 }
+    Writing
+    Draining { deadline_ns: u64, drained: u64 }
+}
+
+priv struct Conn {
+    allow_admin: bool
+    allow_sync: bool
+    phase: ConnPhase
+    started_ns: u64
+    last_active_ns: u64
+    in_buf: std.bytes.Bytes
+    in_pos: u64
+    body: std.bytes.Bytes
+    req: Option<Request>
+    max_body: u64
+    head_only: bool
+    out_head: std.bytes.Bytes
+    out_head_pos: u64
+    out_body: std.bytes.Bytes
+    out_body_pos: u64
+    close_after_write: bool
+}
+
+priv struct RuntimeState {
+    conns: Map<i32, Conn>
+    buffered: u64 = 0
+}
+
+priv fn Conn.new(allow_admin: bool, allow_sync: bool, now_ns: u64) -> Conn {
+    Conn {
+        allow_admin: allow_admin,
+        allow_sync: allow_sync,
+        phase: .ReadingHead,
+        started_ns: now_ns,
+        last_active_ns: now_ns,
+        in_buf: std.bytes.Bytes.with_capacity(4096),
+        in_pos: 0,
+        body: std.bytes.Bytes.new(),
+        req: .None,
+        max_body: 0,
+        head_only: false,
+        out_head: std.bytes.Bytes.new(),
+        out_head_pos: 0,
+        out_body: std.bytes.Bytes.new(),
+        out_body_pos: 0,
+        close_after_write: false,
+    }
+}
+
+priv fn net_step_of(err: std.sys.IoError) -> NetStep {
+    match err.kind {
+        .WouldBlock => .Blocked
+        .Other { code } => if code == std.os.EINTR { .Blocked } else { .Failed }
+        _ => .Failed
+    }
+}
+
+priv fn close_raw_fd(fd: i32) needs { std.sys.Net } {
+    if fd < 0 { return }
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn shutdown_write_raw_fd(fd: i32) needs { std.sys.Net } {
+    if fd < 0 { return }
+    let f = std.os.from_raw(fd)
+    let _ = try {
+        std.sys.Net.shutdown_write(f)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+priv fn read_raw_upto(fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> NetStep needs { std.sys.Net } {
+    if max_bytes == 0 { return .Moved { n: 0 } }
+    let f = std.os.from_raw(fd)
+    let step: NetStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, max_bytes)?
+        if n == 0 { .Ended } else { .Moved { n: n } }
+    } catch {
+        err => net_step_of(err)
+    }
+    let _ = std.os.into_raw(move f)
+    step
+}
+
+priv fn write_raw_from(fd: i32, tx: std.bytes.Bytes, from: u64) -> NetStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let step: NetStep = try {
+        .Moved { n: std.sys.Net.send_from(f, tx, from)? }
+    } catch {
+        err => net_step_of(err)
+    }
+    let _ = std.os.into_raw(move f)
+    step
+}
+
+priv fn watch_token(mut poll: std.sys.Poller, fd: i32, raw_token: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw_token }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+}
+
+priv fn watch_client(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, CLIENT_TOKEN_BASE + fd.to_u64(), interest)
+}
+
+priv fn conn_has_pending_write(conn: Conn) -> bool {
+    conn.out_head_pos < conn.out_head.len() || conn.out_body_pos < conn.out_body.len()
+}
+
+priv fn conn_queue_error(mut conn: Conn, status: u64, code: str, request_id: str) {
+    let (head, body) = http_build_error_parts(status, code, request_id, conn.head_only)
+    conn.out_head = head
+    conn.out_head_pos = 0
+    conn.out_body = body
+    conn.out_body_pos = 0
+    conn.phase = .Writing
+    conn.close_after_write = true
+    conn.req = .None
+    conn.body = std.bytes.Bytes.new()
+    conn.in_buf.clear()
+    conn.in_pos = 0
+}
+
+priv fn conn_queue_reply(mut conn: Conn, move reply: Reply, request_id: str, path: str) {
+    let (head, body) = http_build_reply_parts(move reply, request_id, path, conn.head_only)
+    conn.out_head = head
+    conn.out_head_pos = 0
+    conn.out_body = body
+    conn.out_body_pos = 0
+    conn.phase = .Writing
+    conn.close_after_write = true
+    conn.req = .None
+    conn.body.clear()
+    conn.in_buf.clear()
+    conn.in_pos = 0
+}
+
+priv fn conn_queue_continue(mut conn: Conn) {
+    conn.out_head.clear()
+    conn.out_head.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+    conn.out_head_pos = 0
+    conn.out_body.clear()
+    conn.out_body_pos = 0
+    conn.close_after_write = false
+}
+
+priv fn conn_desired_interest(conn: Conn) -> std.sys.Interest {
+    match conn.phase {
+        .Writing => std.sys.Interest.of(.Writable)
+        .Draining { .. } => std.sys.Interest.of(.Readable)
+        _ => {
+            if conn_has_pending_write(conn) {
+                std.sys.Interest.of(.Readable).with(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+        }
+    }
+}
+
+priv fn drain_linger(fd: i32, mut conn: Conn, now_ns: u64) -> bool needs { std.sys.Net } {
+    let ConnPhase.Draining { deadline_ns, drained } = conn.phase else { return true }
+    if now_ns >= deadline_ns || drained >= LINGER_MAX_DRAIN_BYTES {
+        return false
+    }
+    let total = drained
+    let scratch = std.bytes.Bytes.with_capacity(4096)
+    while total < LINGER_MAX_DRAIN_BYTES {
+        scratch.clear()
+        let rem = LINGER_MAX_DRAIN_BYTES - total
+        let want = if rem < 4096 { rem } else { 4096 }
+        match read_raw_upto(fd, mut scratch, want) {
+            .Moved { n } => {
+                total += n
+            }
+            .Blocked => {
+                conn.phase = .Draining { deadline_ns: deadline_ns, drained: total }
+                return true
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+// Flushes queued output bytes within a per-turn budget.
+// Returns true if the connection should stay open, false if it is finished or failed.
+priv fn conn_flush(fd: i32, mut conn: Conn, now_ns: u64) -> bool needs { std.sys.Net } {
+    let sent_this_turn: u64 = 0
+    while sent_this_turn < IO_TURN_BUDGET {
+        if conn.out_head_pos < conn.out_head.len() {
+            match write_raw_from(fd, conn.out_head, conn.out_head_pos) {
+                .Moved { n } => {
+                    if n == 0 { break }
+                    conn.out_head_pos += n
+                    sent_this_turn += n
+                    conn.last_active_ns = now_ns
+                }
+                .Blocked => break
+                _ => return false
+            }
+        } else if conn.out_body_pos < conn.out_body.len() {
+            match write_raw_from(fd, conn.out_body, conn.out_body_pos) {
+                .Moved { n } => {
+                    if n == 0 { break }
+                    conn.out_body_pos += n
+                    sent_this_turn += n
+                    conn.last_active_ns = now_ns
+                }
+                .Blocked => break
+                _ => return false
+            }
+        } else {
+            break
+        }
+    }
+
+    if !conn_has_pending_write(conn) {
+        conn.out_head.clear()
+        conn.out_head_pos = 0
+        conn.out_body = std.bytes.Bytes.new()
+        conn.out_body_pos = 0
+        if conn.close_after_write {
+            shutdown_write_raw_fd(fd)
+            conn.phase = .Draining { deadline_ns: now_ns + LINGER_TIMEOUT_NS, drained: 0 }
+            return drain_linger(fd, mut conn, now_ns)
+        }
+    }
+    true
+}
+
+priv fn conn_dispatch_request(c: Config, db: u64, mut conn: Conn, move req: Request) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    folio_sql.Sqlite,
+} {
+    let req_id = req.request_id.clone()
+    let path = req.path.clone()
+    let res: Result<Reply, Err> = try {
+        .Ok(dispatch(c, db, req)?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(reply) => conn_queue_reply(mut conn, move reply, req_id, path)
+        .Err(err) => conn_queue_error(mut conn, err.status, err.code, req_id)
+    }
+}
+
+priv fn conn_finalize_body_and_dispatch(c: Config, db: u64, mut conn: Conn) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    folio_sql.Sqlite,
+} {
+    let held = std.mem.replace(mut conn.req, .None)
+    let .Some(req) = held else {
+        let rid = http_make_request_id("")
+        conn_queue_error(mut conn, 500, "internal_error", rid)
+        return
+    }
+    let body = std.mem.replace(mut conn.body, std.bytes.Bytes.new())
+    let full_req = Request {
+        method: req.method,
+        path: req.path,
+        query: req.query,
+        token: req.token,
+        kind: req.kind,
+        policy: req.policy,
+        protocol: req.protocol,
+        idem: req.idem,
+        request_id: req.request_id,
+        admin: req.admin,
+        sync: req.sync,
+        body: move body,
+    }
+    conn_dispatch_request(c, db, mut conn, move full_req)
+}
+
+priv fn conn_process_head(c: Config, db: u64, mut conn: Conn) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    folio_sql.Sqlite,
+} {
+    let n = conn.in_buf.len()
+    let end = std.bytes.find(conn.in_buf, 0, n, "\r\n\r\n")
+    if end == n {
+        if n > HTTP_MAX_HEADER_BYTES {
+            let rid = http_make_request_id("")
+            conn_queue_error(mut conn, 431, "request_header_fields_too_large", rid)
+        }
+        return
+    }
+    if end > HTTP_MAX_HEADER_BYTES {
+        let rid = http_make_request_id("")
+        conn_queue_error(mut conn, 431, "request_header_fields_too_large", rid)
+        return
+    }
+
+    let parsed_res: Result<ParsedHead, Err> = try {
+        .Ok(http_parse_head(conn.in_buf.view_range(0, end))?)
+    } catch {
+        err => .Err(err)
+    }
+    let parsed = match parsed_res {
+        .Ok(p) => p
+        .Err(err) => {
+            let rid = http_make_request_id("")
+            conn_queue_error(mut conn, err.status, err.code, rid)
+            return
+        }
+    }
+
+    let req_id = http_make_request_id(parsed.raw_request_id)
+    conn.head_only = parsed.method == "HEAD"
+    let is_put = parsed.method == "PUT"
+
+    let req = Request {
+        method: parsed.method,
+        path: parsed.path,
+        query: parsed.query,
+        token: parsed.token,
+        kind: parsed.kind,
+        policy: parsed.policy,
+        protocol: parsed.protocol,
+        idem: parsed.idem,
+        request_id: req_id.clone(),
+        admin: conn.allow_admin,
+        sync: conn.allow_sync,
+        body: std.bytes.Bytes.new(),
+    }
+
+    let limit_res: Result<u64, Err> = try {
+        .Ok(preflight(c, db, req)?)
+    } catch {
+        err => .Err(err)
+    }
+    let max_body = match limit_res {
+        .Ok(lim) => if lim > HTTP_HARD_MAX_BODY_BYTES { HTTP_HARD_MAX_BODY_BYTES } else { lim }
+        .Err(err) => {
+            conn_queue_error(mut conn, err.status, err.code, req_id)
+            return
+        }
+    }
+    conn.max_body = max_body
+    conn.in_pos = end + 4
+
+    match parsed.framing {
+        .None => {
+            conn_dispatch_request(c, db, mut conn, move req)
+        }
+        .Length { len } => {
+            if len > max_body {
+                let code = if is_put { "batch_too_large" } else { "payload_too_large" }
+                conn_queue_error(mut conn, 413, code, req_id)
+                return
+            }
+            if len == 0 {
+                conn_dispatch_request(c, db, mut conn, move req)
+                return
+            }
+            let init_cap = if len < IO_CHUNK_BYTES { len } else { IO_CHUNK_BYTES }
+            conn.body = std.bytes.Bytes.with_capacity(init_cap)
+            let avail = conn.in_buf.len() - conn.in_pos
+            if avail > 0 {
+                let take = if avail < len { avail } else { len }
+                conn.body.push_bytes(conn.in_buf.view_range(conn.in_pos, conn.in_pos + take))
+            }
+            conn.in_buf.clear()
+            conn.in_pos = 0
+            conn.req = .Some(move req)
+            if conn.body.len() >= len {
+                conn_finalize_body_and_dispatch(c, db, mut conn)
+            } else {
+                conn.phase = .ReadingFixed { expected: len }
+                if parsed.expect_continue {
+                    conn_queue_continue(mut conn)
+                }
+            }
+        }
+        .Chunked => {
+            conn.body = std.bytes.Bytes.new()
+            let chunk: ChunkPhase = .Size
+            let trailers_seen: u64 = 0
+            let step = http_chunk_advance(
+                mut chunk,
+                conn.in_buf,
+                mut conn.in_pos,
+                mut conn.body,
+                max_body,
+                mut trailers_seen,
+                is_put,
+            )
+            match step {
+                .Done => {
+                    conn.in_buf.clear()
+                    conn.in_pos = 0
+                    conn.req = .Some(move req)
+                    conn_finalize_body_and_dispatch(c, db, mut conn)
+                }
+                .Error { status, code } => {
+                    conn_queue_error(mut conn, status, code, req_id)
+                }
+                .NeedMore => {
+                    if conn.in_pos >= conn.in_buf.len() {
+                        conn.in_buf.clear()
+                        conn.in_pos = 0
+                    } else if conn.in_pos >= IO_CHUNK_BYTES {
+                        conn.in_buf.consume(conn.in_pos)
+                        conn.in_pos = 0
+                    }
+                    conn.req = .Some(move req)
+                    conn.phase = .ReadingChunked { chunk: chunk, trailers_seen: trailers_seen }
+                    if parsed.expect_continue && conn.body.is_empty() {
+                        conn_queue_continue(mut conn)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn conn_is_put(conn: Conn) -> bool {
+    if conn.req is .Some(r) {
+        r.method == "PUT"
+    } else {
+        false
+    }
+}
+
+priv fn conn_req_id(conn: Conn) -> str needs { std.sys.Random } {
+    if conn.req is .Some(r) {
+        r.request_id.clone()
+    } else {
+        http_make_request_id("")
+    }
+}
+
+priv fn conn_read_turn(c: Config, db: u64, fd: i32, mut conn: Conn, now_ns: u64) -> bool needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    folio_sql.Sqlite,
+} {
+    let read_this_turn: u64 = 0
+    while read_this_turn < IO_TURN_BUDGET {
+        match conn.phase {
+            .Writing => break
+            .Draining { .. } => return drain_linger(fd, mut conn, now_ns)
+            .ReadingHead => {
+                if conn.in_buf.len() >= HTTP_MAX_HEADER_BYTES + 16 {
+                    let rid = http_make_request_id("")
+                    conn_queue_error(mut conn, 431, "request_header_fields_too_large", rid)
+                    break
+                }
+                let cap_left = (HTTP_MAX_HEADER_BYTES + 16) - conn.in_buf.len()
+                let want = if cap_left < 4096 { cap_left } else { 4096 }
+                match read_raw_upto(fd, mut conn.in_buf, want) {
+                    .Moved { n } => {
+                        read_this_turn += n
+                        conn.last_active_ns = now_ns
+                        conn_process_head(c, db, mut conn)
+                        if conn.phase is .Writing || conn_has_pending_write(conn) { break }
+                    }
+                    .Blocked => break
+                    .Ended => {
+                        return false
+                    }
+                    .Failed => return false
+                }
+            }
+            .ReadingFixed { expected } => {
+                if conn.body.len() >= expected {
+                    conn_finalize_body_and_dispatch(c, db, mut conn)
+                    break
+                }
+                let rem = expected - conn.body.len()
+                let want = if rem < IO_CHUNK_BYTES { rem } else { IO_CHUNK_BYTES }
+                match read_raw_upto(fd, mut conn.body, want) {
+                    .Moved { n } => {
+                        read_this_turn += n
+                        conn.last_active_ns = now_ns
+                        if conn.body.len() >= expected {
+                            conn_finalize_body_and_dispatch(c, db, mut conn)
+                            break
+                        }
+                    }
+                    .Blocked => break
+                    .Ended => {
+                        let rid = conn_req_id(conn)
+                        conn_queue_error(mut conn, 400, "incomplete_body", rid)
+                        break
+                    }
+                    .Failed => return false
+                }
+            }
+            .ReadingChunked { chunk, trailers_seen } => {
+                let want = IO_CHUNK_BYTES
+                match read_raw_upto(fd, mut conn.in_buf, want) {
+                    .Moved { n } => {
+                        read_this_turn += n
+                        conn.last_active_ns = now_ns
+                        let next_chunk = chunk
+                        let next_trailers = trailers_seen
+                        let is_put = conn_is_put(conn)
+                        let step = http_chunk_advance(
+                            mut next_chunk,
+                            conn.in_buf,
+                            mut conn.in_pos,
+                            mut conn.body,
+                            conn.max_body,
+                            mut next_trailers,
+                            is_put,
+                        )
+                        match step {
+                            .Done => {
+                                conn.in_buf.clear()
+                                conn.in_pos = 0
+                                conn_finalize_body_and_dispatch(c, db, mut conn)
+                                break
+                            }
+                            .Error { status, code } => {
+                                let rid = conn_req_id(conn)
+                                conn_queue_error(mut conn, status, code, rid)
+                                break
+                            }
+                            .NeedMore => {
+                                if conn.in_pos >= conn.in_buf.len() {
+                                    conn.in_buf.clear()
+                                    conn.in_pos = 0
+                                } else if conn.in_pos >= IO_CHUNK_BYTES {
+                                    conn.in_buf.consume(conn.in_pos)
+                                    conn.in_pos = 0
+                                }
+                                conn.phase = .ReadingChunked { chunk: next_chunk, trailers_seen: next_trailers }
+                            }
+                        }
+                    }
+                    .Blocked => break
+                    .Ended => {
+                        let rid = conn_req_id(conn)
+                        conn_queue_error(mut conn, 400, "incomplete_body", rid)
+                        break
+                    }
+                    .Failed => return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn accept_all(
+    mut state: RuntimeState,
+    mut poll: std.sys.Poller,
+    listener_fd: i32,
+    allow_admin: bool,
+    allow_sync: bool,
+    now_ns: u64,
+) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener_fd)
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let _ = std.os.into_raw(move l)
+        match accepted {
+            .None => break
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                if state.conns.len() >= MAX_CONNS {
+                    close_raw_fd(fd)
+                    continue
+                }
+                if watch_client(mut poll, fd, std.sys.Interest.of(.Readable)) {
+                    state.conns.insert(fd, Conn.new(allow_admin, allow_sync, now_ns))
+                } else {
+                    close_raw_fd(fd)
+                }
+                continue
+            }
+        }
+    }
+}
+
+priv fn drop_client(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_raw_fd(fd)
+}
+
+priv fn on_client_event(
+    c: Config,
+    db: u64,
+    mut state: RuntimeState,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    readable: bool,
+    writable: bool,
+    hangup: bool,
+    error: bool,
+    now_ns: u64,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    folio_sql.Sqlite,
+} {
+    let .Some(conn) = state.conns.remove(fd) else { return }
+    state.buffered -= conn.body.len() + conn.out_body.len()
+    if error {
+        drop_client(mut poll, fd)
+        return
+    }
+    if hangup && !readable && !writable {
+        drop_client(mut poll, fd)
+        return
+    }
+
+    let keep_open = true
+    // Leave room for a final block and for SQLite work. Slow readers must
+    // still be able to drain existing responses under memory pressure.
+    if readable && !conn_has_pending_write(conn) && state.buffered + conn.body.len() >= 192 * 1024 * 1024 && !(conn.phase is .Draining { .. }) {
+        let rid = conn_req_id(conn)
+        conn_queue_error(mut conn, 503, "server_busy", rid)
+    } else if readable {
+        keep_open = conn_read_turn(c, db, fd, mut conn, now_ns)
+    }
+    if keep_open && (writable || conn_has_pending_write(conn)) {
+        keep_open = conn_flush(fd, mut conn, now_ns)
+    }
+
+    if keep_open {
+        let interest = conn_desired_interest(conn)
+        if watch_client(mut poll, fd, interest) {
+            state.buffered += conn.body.len() + conn.out_body.len()
+            state.conns.insert(fd, move conn)
+        } else {
+            drop_client(mut poll, fd)
+        }
+    } else {
+        drop_client(mut poll, fd)
+    }
+}
+
+priv fn conn_is_timed_out(conn: view Conn, now_ns: u64) -> bool {
+    match conn.phase {
+        .Draining { deadline_ns, .. } => return now_ns >= deadline_ns
+        _ => ()
+    }
+    let elapsed = if now_ns >= conn.started_ns { now_ns - conn.started_ns } else { 0 }
+    let idle = if now_ns >= conn.last_active_ns { now_ns - conn.last_active_ns } else { 0 }
+    if elapsed >= TOTAL_TIMEOUT_NS { return true }
+    if idle >= IDLE_TIMEOUT_NS { return true }
+    match conn.phase {
+        .ReadingHead => elapsed >= HEADER_TIMEOUT_NS
+        _ => false
+    }
+}
+
+priv fn sweep_timed_out_conns(
+    mut state: RuntimeState,
+    mut poll: std.sys.Poller,
+    now_ns: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Random } {
+    if state.conns.len() == 0 { return }
+    let expired: Vec<i32> = []
+    let keys = state.conns.keys_view()
+    for i in 0..keys.len {
+        let fd = keys[i]
+        if state.conns.get_view(fd) is .Some(conn_v) {
+            if conn_is_timed_out(conn_v, now_ns) {
+                expired.push(fd)
+            }
+        }
+    }
+    for i in 0..expired.len() {
+        let fd = expired[i]
+        if state.conns.remove(fd) is .Some(conn) {
+            state.buffered -= conn.body.len() + conn.out_body.len()
+            match conn.phase {
+                .Writing => ()
+                .Draining { .. } => ()
+                _ => {
+                    // Best-effort single non-blocking 408 response before closing slow client.
+                    let rid = conn_req_id(conn)
+                    let (head, body) = http_build_error_parts(408, "request_timeout", rid, conn.head_only)
+                    let combined = std.bytes.Bytes.with_capacity(head.len() + body.len())
+                    combined.push_bytes(head.view_of())
+                    combined.push_bytes(body.view_of())
+                    let _ = write_raw_from(fd, combined, 0)
+                    shutdown_write_raw_fd(fd)
+                }
+            }
+            drop_client(mut poll, fd)
+        }
+    }
+}
+
+priv fn close_all_conns(mut state: RuntimeState, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    let fds: Vec<i32> = []
+    let keys = state.conns.keys_view()
+    for i in 0..keys.len {
+        fds.push(keys[i])
+    }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let _ = state.conns.remove(fd)
+        drop_client(mut poll, fd)
+    }
+}
+
+priv fn strip_brackets(host: str) -> str {
+    if host.len() >= 2 && host.starts_with("[") && host.ends_with("]") {
+        host[1..host.len() - 1].clone()
+    } else {
+        host.clone()
+    }
+}
+
+priv fn resolve_bind_addr(host: str, port: u16) -> Result<std.sys.SocketAddr, str> needs { std.sys.Dns } {
+    let trimmed = host.trim()
+    let target = if trimmed.is_empty() { "127.0.0.1" } else { strip_brackets(trimmed) }
+
+    let literal: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(target, port)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if literal is .Some(addr) {
+        return .Ok(addr)
+    }
+
+    let resolved: Vec<str> = try {
+        std.sys.Dns.resolve(target)?
+    } catch {
+        _ => return .Err("failed to resolve bind host '$target'")
+    }
+    if resolved.is_empty() {
+        return .Err("bind host '$target' resolved to no addresses")
+    }
+    let addrs: Vec<std.sys.SocketAddr> = try {
+        std.sys.SocketAddr.from_dns(resolved, port)?
+    } catch {
+        std.Malformed { .. } => return .Err("failed to parse resolved address for host '$target'")
+    }
+    if addrs.is_empty() {
+        return .Err("bind host '$target' resolved to no addresses")
+    }
+    // Prefer IPv4 when resolving names like "localhost" for Docker/macOS consistency.
+    for i in 0..addrs.len() {
+        if addrs[i].is_v4() {
+            return .Ok(addrs[i])
+        }
+    }
+    .Ok(addrs[0])
+}
+
+priv fn open_listener(host: str, port: u16) -> Result<(i32, u16), str> needs { std.sys.Net, std.sys.Dns } {
+    let addr = match resolve_bind_addr(host, port) {
+        .Ok(a) => a
+        .Err(msg) => return .Err(msg)
+    }
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 128,
+        v6_only: .None,
+    }
+    let listener = try {
+        std.sys.Net.listen(addr, opts)?
+    } catch {
+        err => return .Err("failed to bind ${addr.text()}: ${err.path}")
+    }
+    let actual_port: u16 = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { .. } => port
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let raw = std.os.into_raw(move listener)
+    if !nb_ok {
+        close_raw_fd(raw)
+        return .Err("failed to set non-blocking mode on listener")
+    }
+    .Ok((raw, actual_port))
+}
+
+priv fn write_startup_error(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(http_startup_error_json(msg))
+}
+
+pub fn serve(c: Config, db: u64) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Dns,
+    std.sys.Signals,
+    std.sys.Stdio,
+    folio_sql.Sqlite,
+} {
+    let separate_admin = c.admin_port is .Some(_)
+    let admin_enabled = !c.admin_hash.is_empty()
+    if separate_admin && !admin_enabled {
+        write_startup_error("adminPort requires adminToken to be configured")
+        return 1
+    }
+
+    let main_host = if c.host.is_empty() { "127.0.0.1" } else { c.host.clone() }
+    let (main_fd, main_port) = match open_listener(main_host, c.port) {
+        .Ok(pair) => pair
+        .Err(msg) => {
+            write_startup_error(msg)
+            return 1
+        }
+    }
+
+    let admin_fd: i32 = -1
+    let admin_url: Option<str> = .None
+    if c.admin_port is .Some(ap) {
+        let ahost = if c.admin_host.is_empty() { "127.0.0.1" } else { c.admin_host.clone() }
+        match open_listener(ahost, ap) {
+            .Ok((afd, aport)) => {
+                admin_fd = afd
+                admin_url = .Some(http_format_display_url(ahost, aport))
+            }
+            .Err(msg) => {
+                close_raw_fd(main_fd)
+                write_startup_error(msg)
+                return 1
+            }
+        }
+    }
+
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(poll) = poll_opt else {
+        close_raw_fd(admin_fd)
+        close_raw_fd(main_fd)
+        write_startup_error("failed to open event poller")
+        return 1
+    }
+
+    if !watch_token(mut poll, main_fd, TOKEN_MAIN_LISTENER, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut poll) ?? ()
+        close_raw_fd(admin_fd)
+        close_raw_fd(main_fd)
+        write_startup_error("failed to register main listener")
+        return 1
+    }
+    if admin_fd >= 0 {
+        if !watch_token(mut poll, admin_fd, TOKEN_ADMIN_LISTENER, std.sys.Interest.of(.Readable)) {
+            std.sys.Poll.close(mut poll) ?? ()
+            close_raw_fd(admin_fd)
+            close_raw_fd(main_fd)
+            write_startup_error("failed to register admin listener")
+            return 1
+        }
+    }
+
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let sig_fd: i32 = -1
+    if sig_watcher_opt is .Some(w) {
+        if std.sys.Signals.poll_fd(w) is .Some(bfd) {
+            let raw_sig = bfd.raw_fd()
+            if watch_token(mut poll, raw_sig, TOKEN_SIGNAL, std.sys.Interest.of(.Readable)) {
+                sig_fd = raw_sig
+            }
+        }
+    }
+
+    let main_url = http_format_display_url(main_host, main_port)
+    let ready_line = http_ready_json(main_url, admin_url, admin_enabled, c.fingerprint)
+    let _ = try {
+        std.sys.Stdio.write_out(ready_line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let main_allow_admin = !separate_admin && admin_enabled
+    let state = RuntimeState { conns: Map.new() }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let last_timeout_check_ns = std.sys.Clock.now()
+    let last_sweep_ns = last_timeout_check_ns
+    let exit_code: u8 = 0
+
+    loop {
+        let wait_ns = if state.conns.len() > 0 { POLL_ACTIVE_WAIT_NS } else { POLL_IDLE_WAIT_NS }
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))?
+            true
+        } catch {
+            err => {
+                match err.kind {
+                    .Other { code } => code == std.os.EINTR
+                    _ => false
+                }
+            }
+        }
+        if !wait_ok {
+            exit_code = 1
+            break
+        }
+
+        let now_ns = std.sys.Clock.now()
+        let stop_requested = false
+
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == TOKEN_MAIN_LISTENER {
+                accept_all(mut state, mut poll, main_fd, main_allow_admin, true, now_ns)
+            } else if ev.token.raw == TOKEN_ADMIN_LISTENER && admin_fd >= 0 {
+                accept_all(mut state, mut poll, admin_fd, true, false, now_ns)
+            } else if ev.token.raw == TOKEN_SIGNAL {
+                stop_requested = true
+            } else if ev.token.raw >= CLIENT_TOKEN_BASE {
+                let fd = (ev.token.raw - CLIENT_TOKEN_BASE).to_i32()
+                on_client_event(
+                    c,
+                    db,
+                    mut state,
+                    mut poll,
+                    fd,
+                    ev.readable,
+                    ev.writable,
+                    ev.hangup,
+                    ev.error,
+                    now_ns,
+                )
+            }
+        }
+
+        if sig_watcher_opt is .Some(w) {
+            let sig = try {
+                std.sys.Signals.try_recv(w)?
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if sig is .Some(_) {
+                stop_requested = true
+            }
+        }
+        if stop_requested {
+            exit_code = 0
+            break
+        }
+
+        if now_ns >= last_timeout_check_ns && (now_ns - last_timeout_check_ns) >= TIMEOUT_CHECK_INTERVAL_NS {
+            sweep_timed_out_conns(mut state, mut poll, now_ns)
+            last_timeout_check_ns = now_ns
+        }
+
+        if now_ns >= last_sweep_ns && (now_ns - last_sweep_ns) >= SWEEP_INTERVAL_NS {
+            // Sweep errors are non-fatal and retried on the next interval.
+            let _ = try {
+                let _ = sweep(c, db)?
+                true
+            } catch {
+                Err { .. } => false
+            }
+            last_sweep_ns = now_ns
+        }
+    }
+
+    close_all_conns(mut state, mut poll)
+    if sig_fd >= 0 {
+        std.sys.Poll.deregister(mut poll, sig_fd) ?? ()
+    }
+    if admin_fd >= 0 {
+        std.sys.Poll.deregister(mut poll, admin_fd) ?? ()
+    }
+    std.sys.Poll.deregister(mut poll, main_fd) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    match move sig_watcher_opt {
+        .Some(w) => {
+            std.sys.Signals.close(move w) ?? ()
+        }
+        .None => ()
+    }
+    close_raw_fd(admin_fd)
+    close_raw_fd(main_fd)
+    exit_code
+}

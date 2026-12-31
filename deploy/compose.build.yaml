@@ -1,13 +1,13 @@
 # Optional overlay to build the Folio Server image directly from this repository root.
 # Usage:
 #   docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml build
-#   FOLIO_IMAGE=folio-server:0.1.0-rc.3 docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d
+#   FOLIO_IMAGE=folio-server:0.1.0-rc.4 docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d
 services:
   folio:
-    image: ${FOLIO_IMAGE:-folio-server:0.1.0-rc.3}
+    image: ${FOLIO_IMAGE:-folio-server:0.1.0-rc.4}
     build:
       context: ..
       dockerfile: deploy/Dockerfile
       args:
-        FOLIO_VERSION: ${FOLIO_VERSION:-0.1.0-rc.3}
+        FOLIO_VERSION: ${FOLIO_VERSION:-0.1.0-rc.4}
         FOLIO_REVISION: ${FOLIO_REVISION:-local}

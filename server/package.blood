@@ -1,0 +1,7 @@
+Package {
+    name: "folio_server"
+    entry: "fsrv.main"
+    version: "0.1.0"
+    deps: [Dep { name: "folio_sqlite", caps: [], allow_ffi: true }]
+    ffi: Ffi { symbols: ["folio_sqlite_*"] }
+}

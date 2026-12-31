@@ -1,0 +1,135 @@
+namespace fsrv
+
+priv fn public_path(path: str) -> bool {
+    path == "/healthz" || path == "/readyz" || path == "/v1/info"
+}
+
+priv fn health(c: Config, db: u64, r: Request) -> Reply needs { std.sys.Fs, folio_sql.Sqlite } fails { Err } {
+    if r.method != "GET" { fail issue(405, "method_not_allowed") }
+    if r.path == "/healthz" { return json(200, "{\"ok\":true,\"status\":\"alive\"}") }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    if r.path == "/readyz" {
+        if !(std.sys.Fs.exists("${c.dir}/spaces") ?? false) || !(std.sys.Fs.exists("${c.dir}/meta.sqlite") ?? false) || (scalar(db, "SELECT value FROM instance_meta WHERE key='instance_fingerprint'", []) ?? "") != c.fingerprint {
+            fail issue(503, "not_ready")
+        }
+        w.field_bool("ok", true)
+        w.field_bool("ready", true)
+    } else { w.field_str("version", VERSION) }
+    w.field_str("instanceFingerprint", c.fingerprint)
+    w.field_u64("protocolVersion", 1)
+    let versions: Vec<u64> = [1]
+    let modes: Vec<str> = ["hosted", "journal", "peer"]
+    w.field("supportedProtocols", versions)
+    w.field("modes", modes)
+    w.end_object()
+    json(200, w.finish())
+}
+
+// Select the listener and credential domain before accepting a request body.
+priv fn sync_scope(r: Request) -> Option<str> fails { Err } {
+    if r.path.contains("%") || r.path.contains("..") || r.path.contains("//") { fail issue(400, "invalid_path") }
+    if r.path.starts_with("/v1/spaces/") {
+        let parts = r.path.split("/")
+        if parts.len() < 4 || !valid_space(parts[3]) { fail issue(400, "invalid_space") }
+        if parts.len() >= 5 && (parts[4] == "blocks" || parts[4] == "status") {
+            if !r.sync { fail issue(404, "not_found") }
+            return .Some(parts[3].clone())
+        }
+    } else if r.path != "/v1/spaces" && !r.path.starts_with("/v1/admin/") { fail issue(404, "not_found") }
+    if !r.admin { fail issue(404, "not_found") }
+    .None
+}
+
+priv fn admin_actor(c: Config, db: u64, r: Request) -> str needs { folio_sql.Sqlite, std.sys.Clock } fails { Err } {
+    if c.admin_hash.is_empty() || !r.admin { fail issue(404, "not_found") }
+    let hash = sha(r.token)
+    if !r.token.is_empty() && equal(c.admin_hash, hash) { return "root" }
+    if !r.token.is_empty() {
+        let sid = scalar(db, "SELECT id FROM admin_sessions WHERE token_hash=? AND revoked_at IS NULL AND expires_at>?", [hash.clone(), "${now()}"])?
+        if !sid.is_empty() { return "session:$sid" }
+    }
+    audit(db, r, AuditEvent { actor: "anonymous", action: "admin.auth", space: "" }, "denied", "invalid_admin_credentials")?
+    fail issue(401, "unauthorized")
+}
+
+pub fn preflight(c: Config, db: u64, r: Request) -> u64 needs { std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    if public_path(r.path) { return 0 }
+    if sync_scope(r)? is .Some(space) { return sync_limit(c, db, r, space)? }
+    let _ = admin_actor(c, db, r)?
+    if r.method != "GET" && !r.protocol.is_empty() && r.protocol != "1" { fail issue(426, "incompatible_version") }
+    if r.method == "POST" || r.method == "PATCH" { 65536 } else { 0 }
+}
+
+// v1 space management bodies have only scalar fields. Keep their sorted JSON
+// hash compatible with previously persisted RC3 idempotency records.
+priv fn idempotency_hash(r: Request) -> str fails { Err } {
+    let doc = std.json.Doc.parse_bytes(r.body) ?? fail issue(400, "invalid_json")
+    let root = doc.root()
+    if !root.is_object() || root.len() > 64 { fail issue(400, "invalid_json") }
+    let keys: Vec<str> = []
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) { keys.push(f.key_str()) }
+    keys.sort()
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    for i in 0..keys.len() {
+        if i > 0 && keys[i] == keys[i-1] { fail issue(400,"invalid_json") }
+        let .Some(v) = root.get(keys[i]) else { fail issue(400,"invalid_json") }
+        w.field_raw(keys[i], v.encode()) ?? fail issue(400,"invalid_json")
+    }
+    w.end_object()
+    sha("${r.method}:${r.path}:${w.finish()}")
+}
+
+priv fn action_name(r: Request) -> str {
+    if r.path == "/v1/admin/sessions" { return "admin.session.create" }
+    if r.path.starts_with("/v1/admin/sessions/") { return "admin.session.revoke" }
+    if r.path == "/v1/admin/gc" { return "admin.gc" }
+    if r.path.ends_with("/purge") { return "space.purge" }
+    if r.method == "DELETE" { return "space.delete" }
+    if r.method == "PATCH" { return "space.update" }
+    "space.create"
+}
+
+priv fn admin_space(r: Request) -> str {
+    if r.path.starts_with("/v1/spaces/") {
+        let parts = r.path.split("/")
+        if parts.len() >= 4 { return parts[3].clone() }
+    }
+    if r.path == "/v1/spaces" {
+        let doc = std.json.Doc.parse_bytes(r.body) ?? return ""
+        if doc.root().get("space") is .Some(s) {
+            if s.as_str() is .Some(name) { if valid_space(name) { return name } }
+        }
+    }
+    ""
+}
+
+pub fn dispatch(c: Config, db: u64, r: Request) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
+    if public_path(r.path) { return health(c,db,r)? }
+    if sync_scope(r)? is .Some(space) { return sync_request(c,db,r,space)? }
+    let actor = admin_actor(c,db,r)?
+    if r.method == "GET" { return admin_request(c,db,r,actor)? }
+    if !r.protocol.is_empty() && r.protocol != "1" { fail issue(426, "incompatible_version") }
+    let cache = !r.idem.is_empty() && (r.method == "PATCH" || r.method == "POST" && r.path == "/v1/spaces")
+    let hash = if cache { idempotency_hash(r)? } else { "" }
+    if cache {
+        if r.idem.len() > 256 { fail issue(400, "invalid_idempotency_key") }
+        let hit = rows(db, "SELECT request_hash,status_code,response_json FROM idempotency_keys WHERE key=?", [r.idem.clone()])?
+        if hit.len() > 0 {
+            if !equal(hash,hit[0][0]) { fail issue(409,"idempotency_conflict") }
+            return json(number(hit[0][1]),hit[0][2])
+        }
+    }
+    let event = AuditEvent { actor: "admin:$actor", action: action_name(r), space: admin_space(r) }
+    let response = admin_request(c,db,r,actor) catch { Err { status, code } => {
+        audit(db,r,event,"error",code)?
+        fail issue(status,code)
+    } }
+    if cache && response.status < 300 {
+        exec(db,"INSERT INTO idempotency_keys(key,request_hash,status_code,response_json,created_at) VALUES(?,?,?,?,?)",[r.idem.clone(),hash.clone(),"${response.status}",response.body.to_str() ?? fail issue(500,"invalid_response"),"${now()}"])?
+    }
+    audit(db,r,event,if response.status < 300 { "ok" } else { "error" },"http_${response.status}")?
+    response
+}

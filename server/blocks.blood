@@ -1,0 +1,904 @@
+namespace fsrv
+
+priv const BLK_DUMMY_HASH: str = "0000000000000000000000000000000000000000000000000000000000000000"
+priv const BLK_MAX_SAFE_INT: u64 = 9007199254740991
+priv const BLK_MAX_SQLITE_INT: u64 = 9223372036854775807
+
+priv struct BlkSpace {
+    space: str
+    internal_id: str
+    token_hash: str
+    mode: str
+    max_bytes: u64
+    max_batch_bytes: u64
+    retention_ms: Option<u64>
+    policy_version: u64
+    status: str
+    used_bytes: u64
+    block_count: u64
+    evicted_through_seq: u64
+}
+
+priv struct BlkExisting {
+    id: str
+    kind: str
+    size: u64
+    created_at: u64
+    expires_at: Option<u64>
+}
+
+priv enum BlkRoute {
+    Status
+    Blocks
+    Block { id: str }
+}
+
+priv fn blk_valid_kind(kind: str) -> bool {
+    kind == "journal" || kind == "snapshot" || kind == "blob"
+}
+
+priv fn blk_mode_allows_kind(mode: str, kind: str) -> bool {
+    if mode == "hosted" {
+        blk_valid_kind(kind)
+    } else if mode == "journal" {
+        kind == "journal"
+    } else {
+        false
+    }
+}
+
+priv fn blk_parse_route(path: str, space: str) -> BlkRoute fails { Err } {
+    if path.contains("%") || path.contains("..") || path.contains("//") {
+        fail issue(400, "invalid_path")
+    }
+    if !valid_space(space) {
+        fail issue(400, "invalid_space")
+    }
+    let parts = path.split("/")
+    if parts.len() < 5 || !parts[0].is_empty() || parts[1] != "v1" || parts[2] != "spaces" || parts[3] != space {
+        fail issue(404, "not_found")
+    }
+    if parts.len() == 5 && parts[4] == "status" {
+        return .Status
+    }
+    if parts.len() == 5 && parts[4] == "blocks" {
+        return .Blocks
+    }
+    if parts.len() == 6 && parts[4] == "blocks" && !parts[5].is_empty() {
+        return .Block { id: parts[5].clone() }
+    }
+    fail issue(404, "not_found")
+}
+
+priv fn blk_parse_policy(raw: str) -> Option<u64> fails { Err } {
+    if raw.is_empty() {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 {
+            fail issue(400, "invalid_policy_version")
+        }
+    }
+    let v = std.text.parse_u64(raw) ?? fail issue(400, "invalid_policy_version")
+    if v == 0 || v > BLK_MAX_SAFE_INT {
+        fail issue(400, "invalid_policy_version")
+    }
+    .Some(v)
+}
+
+priv fn blk_has_query_param(query: str, name: str) -> bool {
+    if query.is_empty() {
+        return false
+    }
+    let pairs = query.split("&")
+    for i in 0..pairs.len() {
+        let pair = pairs[i]
+        if pair == name || pair.starts_with("$name=") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn blk_parse_filter(query: str) -> str fails { Err } {
+    let raw = query_param(query, "filter")
+    let filter = if raw.is_empty() && !blk_has_query_param(query, "filter") {
+        "all"
+    } else {
+        raw
+    }
+    if filter != "all" && filter != "disallowed" && filter != "expired" {
+        fail issue(400, "invalid_filter")
+    }
+    filter
+}
+
+priv fn blk_rollback_quiet(db: u64) needs { folio_sql.Sqlite } {
+    let _ = folio_sql.Sqlite.exec(db, "ROLLBACK")
+}
+
+priv fn blk_load_space(db: u64, space: str) -> Option<BlkSpace> needs { folio_sql.Sqlite } fails { Err } {
+    let data = rows(
+        db,
+        "SELECT space,internal_id,token_hash,mode,max_bytes,max_batch_bytes,retention_ms,policy_version,status,used_bytes,block_count,evicted_through_seq FROM spaces WHERE space=?",
+        [space.clone()],
+    )?
+    if data.is_empty() {
+        return .None
+    }
+    let a = data[0]
+    if !blob_valid_internal(a[1]) {
+        fail issue(500, "invalid_metadata")
+    }
+    let retention: Option<u64> = if a[6].is_empty() { .None } else { .Some(number(a[6])) }
+    .Some(BlkSpace {
+        space: a[0].clone(),
+        internal_id: a[1].clone(),
+        token_hash: a[2].clone(),
+        mode: a[3].clone(),
+        max_bytes: number(a[4]),
+        max_batch_bytes: number(a[5]),
+        retention_ms: retention,
+        policy_version: number(a[7]),
+        status: a[8].clone(),
+        used_bytes: number(a[9]),
+        block_count: number(a[10]),
+        evicted_through_seq: number(a[11]),
+    })
+}
+
+priv fn blk_auth_space(db: u64, space: str, token: str) -> BlkSpace needs { folio_sql.Sqlite } fails { Err } {
+    if !valid_space(space) {
+        fail issue(400, "invalid_space")
+    }
+    if token.is_empty() {
+        fail issue(401, "unauthorized")
+    }
+    let token_hash = sha(token)
+    let maybe_sp = blk_load_space(db, space)?
+    let .Some(sp) = maybe_sp else {
+        let _ = equal(token_hash, BLK_DUMMY_HASH)
+        fail issue(401, "unauthorized")
+    }
+    let ok = valid_id(sp.token_hash) && equal(token_hash, sp.token_hash)
+    if !ok {
+        fail issue(401, "unauthorized")
+    }
+    if sp.status == "suspended" {
+        fail issue(403, "space_suspended")
+    }
+    sp
+}
+
+priv fn blk_load_block(db: u64, space: str, block_id: str) -> Option<BlkExisting> needs { folio_sql.Sqlite } fails { Err } {
+    let data = rows(
+        db,
+        "SELECT id,kind,size,created_at,expires_at FROM blocks WHERE space=? AND id=?",
+        [space.clone(), block_id.clone()],
+    )?
+    if data.is_empty() {
+        return .None
+    }
+    let a = data[0]
+    let exp: Option<u64> = if a[4].is_empty() { .None } else { .Some(number(a[4])) }
+    .Some(BlkExisting {
+        id: a[0].clone(),
+        kind: a[1].clone(),
+        size: number(a[2]),
+        created_at: number(a[3]),
+        expires_at: exp,
+    })
+}
+
+priv fn blk_recompute_stats_tx(db: u64, space: str) needs { folio_sql.Sqlite } fails { Err } {
+    exec(
+        db,
+        "UPDATE spaces SET (used_bytes,block_count)=(SELECT COALESCE(SUM(size),0),COUNT(*) FROM blocks WHERE space=?) WHERE space=?",
+        [space.clone(), space.clone()],
+    )?
+}
+
+priv fn blk_prune_expired_tx(c: Config, db: u64, sp: BlkSpace, ts: u64, mut files: Vec<str>) -> (u64, u64) needs { folio_sql.Sqlite } fails { Err } {
+    let expired = rows(
+        db,
+        "SELECT seq,id,size FROM blocks WHERE space=? AND expires_at IS NOT NULL AND expires_at<=CAST(? AS INTEGER) ORDER BY seq ASC",
+        [sp.space.clone(), "$ts"],
+    )?
+    if expired.is_empty() {
+        return (0, 0)
+    }
+    let evicted_bytes: u64 = 0
+    let max_seq = sp.evicted_through_seq
+    for i in 0..expired.len() {
+        let seq = number(expired[i][0])
+        let bid = expired[i][1]
+        let sz = number(expired[i][2])
+        exec(db, "DELETE FROM blocks WHERE space=? AND id=?", [sp.space.clone(), bid.clone()])?
+        if valid_id(bid) {
+            files.push(blob_file_path(c.dir, sp.internal_id, bid)?)
+        }
+        evicted_bytes += sz
+        if seq > max_seq {
+            max_seq = seq
+        }
+    }
+    blk_recompute_stats_tx(db, sp.space)?
+    let count = expired.len()
+    exec(
+        db,
+        "UPDATE spaces SET evicted_count=evicted_count+CAST(? AS INTEGER),evicted_bytes=evicted_bytes+CAST(? AS INTEGER),evicted_through_seq=MAX(evicted_through_seq,CAST(? AS INTEGER)),last_cleanup_at=CAST(? AS INTEGER),updated_at=CAST(? AS INTEGER) WHERE space=?",
+        ["$count", "$evicted_bytes", "$max_seq", "$ts", "$ts", sp.space.clone()],
+    )?
+    (count, evicted_bytes)
+}
+
+priv fn blk_sweep_space(c: Config, db: u64, space: str, require_exists: bool) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let files: Vec<str> = []
+    exec(db, "BEGIN IMMEDIATE", [])?
+    let committed = false
+    defer {
+        if !committed {
+            blk_rollback_quiet(db)
+        }
+    }
+    let maybe_sp = blk_load_space(db, space)?
+    let .Some(sp) = maybe_sp else {
+        if require_exists {
+            fail issue(404, "space_not_found")
+        }
+        exec(db, "COMMIT", [])?
+        committed = true
+        return (0, 0)
+    }
+    let ts = now()
+    let res = blk_prune_expired_tx(c, db, sp, ts, mut files)?
+    exec(db, "COMMIT", [])?
+    committed = true
+    blob_unlink_all_quiet(files)
+    res
+}
+
+priv fn blk_put_reply(
+    status: u64,
+    id: str,
+    kind: str,
+    size: u64,
+    space: str,
+    created: bool,
+    stored_at: u64,
+    expires_at: Option<u64>,
+    policy_version: u64,
+    evicted_blocks: u64,
+) -> Reply {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("kind", kind)
+    w.field_u64("size", size)
+    w.field_str("space", space)
+    w.field_bool("created", created)
+    w.field_u64("storedAt", stored_at)
+    if expires_at is .Some(exp) {
+        w.field_u64("expiresAt", exp)
+    } else {
+        w.field_null("expiresAt")
+    }
+    w.field_u64("policyVersion", policy_version)
+    w.field_u64("evictedBlocks", evicted_blocks)
+    w.end_object()
+    json(status, w.finish())
+}
+
+priv fn blk_commit_existing_fast(
+    c: Config,
+    db: u64,
+    space: str,
+    block_id: str,
+    kind: str,
+    expected_policy: Option<u64>,
+) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let files: Vec<str> = []
+    exec(db, "BEGIN IMMEDIATE", [])?
+    let committed = false
+    defer {
+        if !committed {
+            blk_rollback_quiet(db)
+        }
+    }
+    let ts = now()
+    let .Some(tx_sp) = blk_load_space(db, space)? else {
+        fail issue(404, "space_not_found")
+    }
+    if tx_sp.status == "suspended" {
+        fail issue(403, "space_suspended")
+    }
+    if expected_policy is .Some(pv) {
+        if pv != tx_sp.policy_version {
+            fail issue(409, "stale_policy_version")
+        }
+    }
+    if !blk_mode_allows_kind(tx_sp.mode, kind) {
+        if tx_sp.mode == "peer" {
+            fail issue(403, "mode_disallows_storage")
+        }
+        fail issue(403, "mode_disallows_kind")
+    }
+    let (evicted_now, _) = blk_prune_expired_tx(c, db, tx_sp, ts, mut files)?
+    let .Some(fresh) = blk_load_space(db, space)? else {
+        fail issue(404, "space_not_found")
+    }
+    let maybe_ex = blk_load_block(db, space, block_id)?
+    let .Some(ex) = maybe_ex else {
+        exec(db, "COMMIT", [])?
+        committed = true
+        blob_unlink_all_quiet(files)
+        return .None
+    }
+    if ex.kind != kind {
+        fail issue(409, "kind_conflict")
+    }
+    exec(db, "COMMIT", [])?
+    committed = true
+    blob_unlink_all_quiet(files)
+    .Some(blk_put_reply(
+        200,
+        ex.id,
+        ex.kind,
+        ex.size,
+        space,
+        false,
+        ex.created_at,
+        ex.expires_at,
+        fresh.policy_version,
+        evicted_now,
+    ))
+}
+
+priv fn blk_handle_status(c: Config, db: u64, r: Request, space: str) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    if r.method != "GET" {
+        fail issue(405, "method_not_allowed")
+    }
+    let _ = blk_auth_space(db, space, r.token)?
+    let _ = blk_sweep_space(c, db, space, true)?
+    let base = space_json(db, space)?
+    if base.len() < 2 || !base.ends_with("}") {
+        fail issue(500, "invalid_response")
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + c.fingerprint.len() + 32)
+    out.push_str(base[0..(base.len() - 1)])
+    out.push_str(",\"instanceFingerprint\":")
+    std.json.push_str(mut out, c.fingerprint)
+    out.push_byte(125)
+    Reply { status: 200, body: move out, kind: "" }
+}
+
+priv fn blk_handle_list(c: Config, db: u64, r: Request, space: str) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let sp = blk_auth_space(db, space, r.token)?
+    let _ = blk_sweep_space(c, db, space, true)?
+    if sp.mode == "peer" {
+        fail issue(403, "mode_disallows_storage")
+    }
+    let data = rows(db, "SELECT id,kind,size FROM blocks WHERE space=? ORDER BY seq ASC", [space.clone()])?
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("blocks")
+    w.begin_array()
+    for i in 0..data.len() {
+        w.begin_object()
+        w.field_str("id", data[i][0])
+        w.field_str("kind", data[i][1])
+        w.field_u64("size", number(data[i][2]))
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    json(200, w.finish())
+}
+
+priv fn blk_handle_bulk_delete(c: Config, db: u64, r: Request, space: str) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let _ = blk_auth_space(db, space, r.token)?
+    let filter = blk_parse_filter(r.query)?
+    let (purged_blocks, purged_bytes) = purge(c, db, space, filter)?
+    let .Some(sp) = blk_load_space(db, space)? else {
+        fail issue(404, "space_not_found")
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("space", space)
+    w.field_str("filter", filter)
+    w.field_u64("purgedBlocks", purged_blocks)
+    w.field_u64("purgedBytes", purged_bytes)
+    w.field_u64("usedBytes", sp.used_bytes)
+    w.field_u64("blockCount", sp.block_count)
+    w.end_object()
+    json(200, w.finish())
+}
+
+priv fn blk_handle_get(c: Config, db: u64, r: Request, space: str, block_id: str) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let sp = blk_auth_space(db, space, r.token)?
+    if !valid_id(block_id) {
+        fail issue(400, "invalid_block_id")
+    }
+    let _ = blk_sweep_space(c, db, space, true)?
+    if sp.mode == "peer" {
+        fail issue(403, "mode_disallows_storage")
+    }
+    let .Some(blk) = blk_load_block(db, space, block_id)? else {
+        fail issue(404, "block_not_found")
+    }
+    if !blk_valid_kind(blk.kind) {
+        fail issue(500, "invalid_metadata")
+    }
+    let data = blob_read_verified(c.dir, sp.internal_id, block_id, blk.size)?
+    Reply { status: 200, body: move data, kind: blk.kind }
+}
+
+priv fn blk_handle_delete(c: Config, db: u64, r: Request, space: str, block_id: str) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let _ = blk_auth_space(db, space, r.token)?
+    if !valid_id(block_id) {
+        fail issue(400, "invalid_block_id")
+    }
+    let _ = blk_sweep_space(c, db, space, true)?
+    let file_to_remove = ""
+    let freed_bytes: u64 = 0
+    exec(db, "BEGIN IMMEDIATE", [])?
+    let committed = false
+    defer {
+        if !committed {
+            blk_rollback_quiet(db)
+        }
+    }
+    let .Some(sp) = blk_load_space(db, space)? else {
+        fail issue(404, "space_not_found")
+    }
+    let .Some(blk) = blk_load_block(db, space, block_id)? else {
+        fail issue(404, "block_not_found")
+    }
+    exec(db, "DELETE FROM blocks WHERE space=? AND id=?", [space.clone(), block_id.clone()])?
+    blk_recompute_stats_tx(db, space)?
+    let ts = now()
+    exec(
+        db,
+        "UPDATE spaces SET last_cleanup_at=CAST(? AS INTEGER),updated_at=CAST(? AS INTEGER) WHERE space=?",
+        ["$ts", "$ts", space.clone()],
+    )?
+    file_to_remove = blob_file_path(c.dir, sp.internal_id, block_id)?
+    freed_bytes = blk.size
+    exec(db, "COMMIT", [])?
+    committed = true
+    blob_unlink_quiet(file_to_remove)
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_bool("deleted", true)
+    w.field_str("id", block_id)
+    w.field_u64("freedBytes", freed_bytes)
+    w.end_object()
+    json(200, w.finish())
+}
+
+priv fn blk_handle_put(c: Config, db: u64, r: Request, space: str, block_id: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
+    let sp = blk_auth_space(db, space, r.token)?
+    if !valid_id(block_id) {
+        fail issue(400, "invalid_block_id")
+    }
+    if !blk_valid_kind(r.kind) {
+        fail issue(400, "invalid_kind")
+    }
+    let expected_policy = blk_parse_policy(r.policy)?
+    if expected_policy is .Some(pv) {
+        if pv != sp.policy_version {
+            fail issue(409, "stale_policy_version")
+        }
+    }
+    if !blk_mode_allows_kind(sp.mode, r.kind) {
+        if sp.mode == "peer" {
+            fail issue(403, "mode_disallows_storage")
+        }
+        fail issue(403, "mode_disallows_kind")
+    }
+
+    let size = r.body.len()
+    let body_view = r.body.view_of()
+    let check_ts = now()
+    let live_existing = rows(
+        db,
+        "SELECT size,kind FROM blocks WHERE space=? AND id=? AND (expires_at IS NULL OR expires_at>CAST(? AS INTEGER))",
+        [space.clone(), block_id.clone(), "$check_ts"],
+    )?
+    if !live_existing.is_empty() {
+        let ex_size = number(live_existing[0][0])
+        if size != ex_size {
+            fail issue(400, "hash_mismatch")
+        }
+        if sha(body_view) != block_id {
+            fail issue(400, "hash_mismatch")
+        }
+        if live_existing[0][1] != r.kind {
+            fail issue(409, "kind_conflict")
+        }
+        if blk_commit_existing_fast(c, db, space, block_id, r.kind, expected_policy)? is .Some(reply) {
+            return reply
+        }
+    }
+
+    if size > BLOB_MAX_HARD_BYTES || size > sp.max_batch_bytes {
+        fail issue(413, "batch_too_large")
+    }
+    if sp.mode == "hosted" {
+        if size > sp.max_bytes || sp.used_bytes > sp.max_bytes - size {
+            fail issue(507, "quota_exceeded")
+        }
+    } else if sp.mode == "journal" {
+        if size > sp.max_bytes {
+            fail issue(507, "quota_exceeded")
+        }
+    }
+    if sha(body_view) != block_id {
+        fail issue(400, "hash_mismatch")
+    }
+
+    let tmp_path = blob_write_tmp(c.dir, sp.internal_id, body_view)?
+    defer blob_unlink_quiet(tmp_path)
+
+    let files_to_unlink: Vec<str> = []
+    let final_path = ""
+    let renamed = false
+    exec(db, "BEGIN IMMEDIATE", [])?
+    let committed = false
+    defer {
+        if !committed {
+            blk_rollback_quiet(db)
+            if renamed {
+                blob_unlink_quiet(final_path)
+            }
+        }
+    }
+
+    let ts = now()
+    let .Some(tx_sp) = blk_load_space(db, space)? else {
+        fail issue(404, "space_not_found")
+    }
+    if tx_sp.status == "suspended" {
+        fail issue(403, "space_suspended")
+    }
+    if expected_policy is .Some(pv) {
+        if pv != tx_sp.policy_version {
+            fail issue(409, "stale_policy_version")
+        }
+    }
+    if !blk_mode_allows_kind(tx_sp.mode, r.kind) {
+        if tx_sp.mode == "peer" {
+            fail issue(403, "mode_disallows_storage")
+        }
+        fail issue(403, "mode_disallows_kind")
+    }
+
+    let (expired_evicted, _) = blk_prune_expired_tx(c, db, tx_sp, ts, mut files_to_unlink)?
+    let evicted_count_now = expired_evicted
+
+    let .Some(fresh) = blk_load_space(db, space)? else {
+        fail issue(404, "space_not_found")
+    }
+
+    if blk_load_block(db, space, block_id)? is .Some(ex) {
+        if ex.kind != r.kind {
+            fail issue(409, "kind_conflict")
+        }
+        exec(db, "COMMIT", [])?
+        committed = true
+        blob_unlink_all_quiet(files_to_unlink)
+        return blk_put_reply(
+            200,
+            ex.id,
+            ex.kind,
+            ex.size,
+            space,
+            false,
+            ex.created_at,
+            ex.expires_at,
+            fresh.policy_version,
+            evicted_count_now,
+        )
+    }
+
+    if size > BLOB_MAX_HARD_BYTES || size > fresh.max_batch_bytes {
+        fail issue(413, "batch_too_large")
+    }
+
+    if fresh.mode == "hosted" {
+        if size > fresh.max_bytes || fresh.used_bytes > fresh.max_bytes - size {
+            fail issue(507, "quota_exceeded")
+        }
+    } else if fresh.mode == "journal" {
+        if size > fresh.max_bytes {
+            fail issue(507, "quota_exceeded")
+        }
+        let current_used = fresh.used_bytes
+        let limit_used = fresh.max_bytes - size
+        if current_used > limit_used {
+            let candidates = rows(
+                db,
+                "SELECT seq,id,size FROM blocks WHERE space=? ORDER BY seq ASC",
+                [space.clone()],
+            )?
+            let evicted_bytes_delta: u64 = 0
+            let evicted_blocks_delta: u64 = 0
+            let max_evicted_seq = fresh.evicted_through_seq
+            for i in 0..candidates.len() {
+                if current_used <= limit_used {
+                    break
+                }
+                let c_seq = number(candidates[i][0])
+                let c_id = candidates[i][1]
+                let c_size = number(candidates[i][2])
+                exec(db, "DELETE FROM blocks WHERE space=? AND id=?", [space.clone(), c_id.clone()])?
+                if valid_id(c_id) {
+                    files_to_unlink.push(blob_file_path(c.dir, fresh.internal_id, c_id)?)
+                }
+                current_used = if current_used >= c_size { current_used - c_size } else { 0 }
+                evicted_bytes_delta += c_size
+                evicted_blocks_delta += 1
+                if c_seq > max_evicted_seq {
+                    max_evicted_seq = c_seq
+                }
+            }
+            if evicted_blocks_delta > 0 {
+                exec(
+                    db,
+                    "UPDATE spaces SET evicted_count=evicted_count+CAST(? AS INTEGER),evicted_bytes=evicted_bytes+CAST(? AS INTEGER),evicted_through_seq=MAX(evicted_through_seq,CAST(? AS INTEGER)),last_cleanup_at=CAST(? AS INTEGER),updated_at=CAST(? AS INTEGER) WHERE space=?",
+                    ["$evicted_blocks_delta", "$evicted_bytes_delta", "$max_evicted_seq", "$ts", "$ts", space.clone()],
+                )?
+                evicted_count_now += evicted_blocks_delta
+            }
+            if current_used > limit_used {
+                fail issue(507, "quota_exceeded")
+            }
+        }
+    } else {
+        fail issue(403, "mode_disallows_storage")
+    }
+
+    let expires_at: Option<u64> = if fresh.mode == "journal" {
+        if fresh.retention_ms is .Some(ret) {
+            if ts >= BLK_MAX_SQLITE_INT || ret > BLK_MAX_SQLITE_INT - ts {
+                .Some(BLK_MAX_SQLITE_INT)
+            } else {
+                .Some(ts + ret)
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let expires_arg = if expires_at is .Some(exp) { "$exp" } else { "" }
+
+    let blobs_dir = blob_dir(c.dir, fresh.internal_id)?
+    final_path = blob_file_path(c.dir, fresh.internal_id, block_id)?
+    blob_publish_tmp(tmp_path, final_path, blobs_dir)?
+    renamed = true
+
+    exec(
+        db,
+        "INSERT INTO blocks(space,id,kind,size,created_at,expires_at) VALUES(?,?,?,CAST(? AS INTEGER),CAST(? AS INTEGER),CAST(NULLIF(?,'') AS INTEGER))",
+        [space.clone(), block_id.clone(), r.kind.clone(), "$size", "$ts", expires_arg],
+    )?
+    blk_recompute_stats_tx(db, space)?
+    exec(db, "UPDATE spaces SET updated_at=CAST(? AS INTEGER) WHERE space=?", ["$ts", space.clone()])?
+    exec(db, "COMMIT", [])?
+    committed = true
+    blob_unlink_all_quiet(files_to_unlink)
+
+    blk_put_reply(
+        201,
+        block_id,
+        r.kind,
+        size,
+        space,
+        true,
+        ts,
+        expires_at,
+        fresh.policy_version,
+        evicted_count_now,
+    )
+}
+
+pub fn sync_limit(c: Config, db: u64, r: Request, space: str) -> u64 needs { std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let _ = c
+    if !r.sync {
+        fail issue(404, "not_found")
+    }
+    let route = blk_parse_route(r.path, space)?
+    match route {
+        .Status => {
+            if r.method != "GET" {
+                fail issue(405, "method_not_allowed")
+            }
+            let _ = blk_auth_space(db, space, r.token)?
+            0
+        }
+        .Blocks => {
+            if r.method == "GET" {
+                let sp = blk_auth_space(db, space, r.token)?
+                if sp.mode == "peer" {
+                    fail issue(403, "mode_disallows_storage")
+                }
+                0
+            } else if r.method == "DELETE" {
+                let _ = blk_auth_space(db, space, r.token)?
+                let _ = blk_parse_filter(r.query)?
+                0
+            } else {
+                fail issue(405, "method_not_allowed")
+            }
+        }
+        .Block { id } => {
+            if r.method == "GET" {
+                let sp = blk_auth_space(db, space, r.token)?
+                if !valid_id(id) {
+                    fail issue(400, "invalid_block_id")
+                }
+                if sp.mode == "peer" {
+                    fail issue(403, "mode_disallows_storage")
+                }
+                0
+            } else if r.method == "DELETE" {
+                let _ = blk_auth_space(db, space, r.token)?
+                if !valid_id(id) {
+                    fail issue(400, "invalid_block_id")
+                }
+                0
+            } else if r.method == "PUT" {
+                let sp = blk_auth_space(db, space, r.token)?
+                if !valid_id(id) {
+                    fail issue(400, "invalid_block_id")
+                }
+                if !blk_valid_kind(r.kind) {
+                    fail issue(400, "invalid_kind")
+                }
+                if blk_parse_policy(r.policy)? is .Some(pv) {
+                    if pv != sp.policy_version {
+                        fail issue(409, "stale_policy_version")
+                    }
+                }
+                if !blk_mode_allows_kind(sp.mode, r.kind) {
+                    if sp.mode == "peer" {
+                        fail issue(403, "mode_disallows_storage")
+                    }
+                    fail issue(403, "mode_disallows_kind")
+                }
+                let batch_cap = if sp.max_batch_bytes < BLOB_MAX_HARD_BYTES {
+                    sp.max_batch_bytes
+                } else {
+                    BLOB_MAX_HARD_BYTES
+                }
+                let check_ts = now()
+                let live_existing = rows(
+                    db,
+                    "SELECT size FROM blocks WHERE space=? AND id=? AND (expires_at IS NULL OR expires_at>CAST(? AS INTEGER))",
+                    [space.clone(), id.clone(), "$check_ts"],
+                )?
+                if !live_existing.is_empty() {
+                    let ex_size = number(live_existing[0][0])
+                    let cap = if ex_size > batch_cap { ex_size } else { batch_cap }
+                    if cap < BLOB_MAX_HARD_BYTES { cap } else { BLOB_MAX_HARD_BYTES }
+                } else {
+                    if sp.mode == "hosted" && sp.used_bytes > sp.max_bytes {
+                        fail issue(507, "quota_exceeded")
+                    }
+                    batch_cap
+                }
+            } else {
+                fail issue(405, "method_not_allowed")
+            }
+        }
+    }
+}
+
+pub fn sync_request(c: Config, db: u64, r: Request, space: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
+    if !r.sync {
+        fail issue(404, "not_found")
+    }
+    let route = blk_parse_route(r.path, space)?
+    match route {
+        .Status => blk_handle_status(c, db, r, space)?
+        .Blocks => {
+            if r.method == "GET" {
+                blk_handle_list(c, db, r, space)?
+            } else if r.method == "DELETE" {
+                blk_handle_bulk_delete(c, db, r, space)?
+            } else {
+                fail issue(405, "method_not_allowed")
+            }
+        }
+        .Block { id } => {
+            if r.method == "PUT" {
+                blk_handle_put(c, db, r, space, id)?
+            } else if r.method == "GET" {
+                blk_handle_get(c, db, r, space, id)?
+            } else if r.method == "DELETE" {
+                blk_handle_delete(c, db, r, space, id)?
+            } else {
+                fail issue(405, "method_not_allowed")
+            }
+        }
+    }
+}
+
+pub fn purge(c: Config, db: u64, space: str, filter: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    if !valid_space(space) {
+        fail issue(400, "invalid_space")
+    }
+    if filter != "all" && filter != "disallowed" && filter != "expired" {
+        fail issue(400, "invalid_filter")
+    }
+    if filter == "expired" {
+        return blk_sweep_space(c, db, space, true)?
+    }
+    let removed_files: Vec<str> = []
+    let purged_blocks: u64 = 0
+    let purged_bytes: u64 = 0
+    exec(db, "BEGIN IMMEDIATE", [])?
+    let committed = false
+    defer {
+        if !committed {
+            blk_rollback_quiet(db)
+        }
+    }
+    let .Some(sp) = blk_load_space(db, space)? else {
+        fail issue(404, "space_not_found")
+    }
+    let all_blocks = rows(
+        db,
+        "SELECT seq,id,kind,size FROM blocks WHERE space=? ORDER BY seq ASC",
+        [space.clone()],
+    )?
+    for i in 0..all_blocks.len() {
+        let bid = all_blocks[i][1]
+        let kind = all_blocks[i][2]
+        let sz = number(all_blocks[i][3])
+        if filter == "all" || !blk_mode_allows_kind(sp.mode, kind) {
+            exec(db, "DELETE FROM blocks WHERE space=? AND id=?", [space.clone(), bid.clone()])?
+            if valid_id(bid) {
+                removed_files.push(blob_file_path(c.dir, sp.internal_id, bid)?)
+            }
+            purged_blocks += 1
+            purged_bytes += sz
+        }
+    }
+    blk_recompute_stats_tx(db, space)?
+    let ts = now()
+    exec(
+        db,
+        "UPDATE spaces SET cleanup_pending=NULL,last_cleanup_at=CAST(? AS INTEGER),updated_at=CAST(? AS INTEGER) WHERE space=?",
+        ["$ts", "$ts", space.clone()],
+    )?
+    exec(db, "COMMIT", [])?
+    committed = true
+    blob_unlink_all_quiet(removed_files)
+    (purged_blocks, purged_bytes)
+}
+
+pub fn sweep(c: Config, db: u64) needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    let pending = rows(db, "SELECT space,cleanup_pending FROM spaces WHERE cleanup_pending IS NOT NULL", [])?
+    for i in 0..pending.len() {
+        let sp = pending[i][0]
+        let mode = pending[i][1]
+        if valid_space(sp) && (mode == "all" || mode == "disallowed") {
+            let _ = purge(c, db, sp, mode)?
+        }
+    }
+    let ts = now()
+    let expired_spaces = rows(
+        db,
+        "SELECT DISTINCT space FROM blocks WHERE expires_at IS NOT NULL AND expires_at<=CAST(? AS INTEGER)",
+        ["$ts"],
+    )?
+    for i in 0..expired_spaces.len() {
+        let sp = expired_spaces[i][0]
+        if valid_space(sp) {
+            let _ = blk_sweep_space(c, db, sp, false)?
+        }
+    }
+}

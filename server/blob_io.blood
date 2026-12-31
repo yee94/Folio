@@ -1,0 +1,131 @@
+namespace fsrv
+
+priv const BLOB_MAX_HARD_BYTES: u64 = 68157440
+
+priv fn blob_valid_internal(s: str) -> bool {
+    if s.len() == 32 {
+        valid_id("$s$s")
+    } else {
+        valid_id(s)
+    }
+}
+
+priv fn blob_space_root(dir: str, internal_id: str) -> str fails { Err } {
+    if dir.is_empty() || !blob_valid_internal(internal_id) {
+        fail issue(500, "invalid_metadata")
+    }
+    "$dir/spaces/$internal_id"
+}
+
+priv fn blob_dir(dir: str, internal_id: str) -> str fails { Err } {
+    let root = blob_space_root(dir, internal_id)?
+    "$root/blobs"
+}
+
+priv fn blob_tmp_dir(dir: str, internal_id: str) -> str fails { Err } {
+    let root = blob_space_root(dir, internal_id)?
+    "$root/tmp"
+}
+
+priv fn blob_file_path(dir: str, internal_id: str, block_id: str) -> str fails { Err } {
+    if !valid_id(block_id) {
+        fail issue(400, "invalid_block_id")
+    }
+    let dir_path = blob_dir(dir, internal_id)?
+    "$dir_path/$block_id"
+}
+
+priv fn blob_ensure_dir(path: str) needs { std.sys.Fs } fails { Err } {
+    let exists = std.sys.Fs.exists(path) ?? fail issue(500, "storage_error")
+    if !exists {
+        try {
+            std.sys.Fs.create_dir_mode(path, 448u32)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .Exists {
+                    fail issue(500, "storage_error")
+                }
+            }
+        }
+    }
+    let st = std.sys.Fs.lstat(path) ?? fail issue(500, "storage_error")
+    if st.kind != .Dir {
+        fail issue(500, "storage_error")
+    }
+}
+
+priv fn blob_ensure_space_dirs(dir: str, internal_id: str) needs { std.sys.Fs } fails { Err } {
+    let root = blob_space_root(dir, internal_id)?
+    blob_ensure_dir("$dir/spaces")?
+    blob_ensure_dir(root)?
+    blob_ensure_dir("$root/blobs")?
+    blob_ensure_dir("$root/tmp")?
+}
+
+priv fn blob_unlink_quiet(path: str) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return
+    }
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn blob_unlink_all_quiet(paths: Vec<str>) needs { std.sys.Fs } {
+    for i in 0..paths.len() {
+        blob_unlink_quiet(paths[i])
+    }
+}
+
+priv fn blob_write_tmp(dir: str, internal_id: str, data: [u8]) -> str needs { std.sys.Fs, std.sys.Random } fails { Err } {
+    blob_ensure_space_dirs(dir, internal_id)?
+    let tmp_dir = blob_tmp_dir(dir, internal_id)?
+    let nonce = random_hex()?
+    let tmp_path = "$tmp_dir/$nonce.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .CreateNew, 384u32) ?? fail issue(500, "storage_write_failed")
+    let write_res = try {
+        if data.len > 0 {
+            std.sys.Fs.write_all(fd, data)?
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let close_res = try {
+        std.sys.Fs.close(move fd)?
+    }
+    if write_res.is_err() || close_res.is_err() {
+        blob_unlink_quiet(tmp_path)
+        fail issue(500, "storage_write_failed")
+    }
+    tmp_path
+}
+
+priv fn blob_publish_tmp(tmp_path: str, final_path: str, blobs_dir: str) needs { std.sys.Fs } fails { Err } {
+    std.sys.Fs.rename(tmp_path, final_path) ?? fail issue(500, "storage_write_failed")
+    let _ = try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(blobs_dir))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn blob_read_verified(dir: str, internal_id: str, block_id: str, expected_size: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Err } {
+    let path = blob_file_path(dir, internal_id, block_id)?
+    let data = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, BLOB_MAX_HARD_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                fail issue(404, "block_not_found")
+            }
+            fail issue(500, "storage_read_failed")
+        }
+    }
+    if data.len() != expected_size {
+        fail issue(500, "corrupt_block_storage")
+    }
+    data
+}

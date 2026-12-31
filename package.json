@@ -1,6 +1,6 @@
 {
   "name": "@yee94/folio",
-  "version": "0.1.0-rc.3",
+  "version": "0.1.0-rc.4",
   "private": true,
   "type": "module",
   "exports": {
@@ -10,6 +10,6 @@
   },
   "scripts": {
     "build": "bash core/build.sh",
-    "check": "bun run build && bun test --timeout 30000 core/ crypto/ sdk/ adapters/ server/ deploy/ integration/"
+    "check": "bun run build && bash scripts/build-server.sh && bun test --timeout 30000 core/ crypto/ sdk/ adapters/ integration/"
   }
 }

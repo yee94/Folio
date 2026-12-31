@@ -1,0 +1,451 @@
+namespace fsrv
+
+priv struct AdmSpacePatch {
+    mode: Option<str>
+    max_bytes: Option<u64>
+    status: Option<str>
+    token_hash: Option<str>
+    expected_policy_version: Option<u64>
+    has_retention: bool
+    retention_val: Option<u64>
+    has_max_batch: bool
+    max_batch_val: Option<u64>
+    purge: Option<bool>
+}
+
+priv struct AdmDeletedInfo {
+    internal_id: str
+    freed_bytes: u64
+    deleted_blocks: u64
+}
+
+priv fn adm_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn adm_compute_batch_limit(mode: str, max_bytes: u64, has_req: bool, req_val: Option<u64>) -> u64 fails { Err } {
+    if mode == "peer" { return 0 }
+    if mode == "hosted" {
+        if !has_req { return ADM_MAX_HARD_BLOCK_BYTES }
+        let .Some(v) = req_val else { fail issue(400, "invalid_max_batch_bytes") }
+        return adm_min_u64(v, ADM_MAX_HARD_BLOCK_BYTES)
+    }
+    let cap = adm_min_u64(max_bytes, ADM_MAX_HARD_BLOCK_BYTES)
+    if !has_req { return cap }
+    let .Some(v) = req_val else { fail issue(400, "invalid_max_batch_bytes") }
+    adm_min_u64(v, cap)
+}
+
+priv fn adm_compute_retention_ms(mode: str, has_req: bool, req_val: Option<u64>) -> Option<u64> fails { Err } {
+    if mode != "journal" {
+        if has_req { fail issue(400, "invalid_retention") }
+        return .None
+    }
+    if !has_req { return .Some(ADM_DEFAULT_JOURNAL_RETENTION_MS) }
+    let .Some(v) = req_val else { fail issue(400, "invalid_retention") }
+    .Some(v)
+}
+
+priv fn adm_list_spaces(c: Config, db: u64) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    sweep(c, db)?
+    let list = rows(db, "SELECT space FROM spaces ORDER BY created_at ASC, space ASC", [])?
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.key("spaces")
+    w.begin_array()
+    for i in 0..list.len() {
+        let item = space_json(db, list[i][0])?
+        w.raw(item) ?? fail issue(500, "invalid_metadata")
+    }
+    w.end_array()
+    w.end_object()
+    json(200, w.finish())
+}
+
+priv fn adm_create_space_tx(
+    c: Config,
+    db: u64,
+    space: str,
+    token_hash: str,
+    mode: str,
+    max_bytes: u64,
+    max_batch_bytes: u64,
+    retention_ms: Option<u64>,
+    tenant: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer adm_rollback_quiet(db)
+
+    let tombstone = scalar(db, "SELECT 1 FROM deleted_spaces WHERE space=?", [space.clone()])?
+    if !tombstone.is_empty() { fail issue(409, "space_deleted") }
+
+    let existing = rows(
+        db,
+        "SELECT token_hash,mode,max_bytes,max_batch_bytes,retention_ms,tenant FROM spaces WHERE space=?",
+        [space.clone()],
+    )?
+    if !existing.is_empty() {
+        let ex = existing[0]
+        let ex_ret: Option<u64> = if ex[4].is_empty() { .None } else { .Some(number(ex[4])) }
+        let same = equal(ex[0], token_hash)
+            && ex[1] == mode
+            && number(ex[2]) == max_bytes
+            && number(ex[3]) == max_batch_bytes
+            && adm_opt_u64_eq(ex_ret, retention_ms)
+            && ex[5] == tenant
+        if same {
+            exec(db, "COMMIT", [])?
+            return false
+        }
+        fail issue(409, "space_conflict")
+    }
+
+    let raw_hex = random_hex()?
+    if raw_hex.len() < 32 { fail issue(500, "random_failed") }
+    let internal_id = raw_hex[0..32].clone()
+    if !adm_valid_internal(internal_id) { fail issue(500, "random_failed") }
+
+    adm_ensure_space_dirs(c.dir, internal_id)?
+    let space_root = "${c.dir}/spaces/$internal_id"
+    errdefer adm_remove_tree_quiet(space_root)
+
+    let now_ms = now()
+    let ret_str = if retention_ms is .Some(v) { "$v" } else { "" }
+    exec(
+        db,
+        "INSERT INTO spaces(space,internal_id,tenant,token_hash,mode,max_bytes,max_batch_bytes,retention_ms,policy_version,status,used_bytes,block_count,evicted_count,evicted_bytes,evicted_through_seq,last_cleanup_at,cleanup_pending,created_at,updated_at) VALUES(?,?,?,?,?,CAST(? AS INTEGER),CAST(? AS INTEGER),CAST(NULLIF(?,'') AS INTEGER),1,'active',0,0,0,0,0,NULL,NULL,CAST(? AS INTEGER),CAST(? AS INTEGER))",
+        [
+            space.clone(),
+            internal_id,
+            tenant.clone(),
+            token_hash.clone(),
+            mode.clone(),
+            "$max_bytes",
+            "$max_batch_bytes",
+            ret_str,
+            "$now_ms",
+            "$now_ms",
+        ],
+    )?
+    exec(db, "COMMIT", [])?
+    true
+}
+
+priv fn adm_create_space(c: Config, db: u64, r: Request) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, folio_sql.Sqlite } fails { Err } {
+    let doc = adm_parse_body(r.body)?
+    let root = doc.root()
+
+    let space = if root.get("space") is .Some(n) {
+        let .Some(s) = n.as_str() else { fail issue(400, "invalid_space") }
+        s
+    } else { fail issue(400, "invalid_space") }
+    if !valid_space(space) { fail issue(400, "invalid_space") }
+
+    let token_hash = if root.get("tokenHash") is .Some(n) {
+        let .Some(s) = n.as_str() else { fail issue(400, "invalid_token_hash") }
+        s
+    } else { fail issue(400, "invalid_token_hash") }
+    if !valid_id(token_hash) { fail issue(400, "invalid_token_hash") }
+
+    let mode = if root.get("mode") is .Some(n) {
+        let .Some(s) = n.as_str() else { fail issue(400, "invalid_mode") }
+        s
+    } else { fail issue(400, "invalid_mode") }
+    if !adm_valid_mode(mode) { fail issue(400, "invalid_mode") }
+
+    let max_bytes = if root.get("maxBytes") is .Some(n) {
+        let .Some(v) = adm_as_nonneg_int(n) else { fail issue(400, "invalid_max_bytes") }
+        v
+    } else { fail issue(400, "invalid_max_bytes") }
+
+    let tenant = if root.get("tenant") is .Some(n) {
+        if n.is_null() {
+            "default"
+        } else {
+            let .Some(s) = n.as_str() else { fail issue(400, "invalid_tenant") }
+            s
+        }
+    } else { "default" }
+    if !adm_valid_tenant(tenant) { fail issue(400, "invalid_tenant") }
+
+    let has_mb = root.get("maxBatchBytes").is_some()
+    let mb_val: Option<u64> = if root.get("maxBatchBytes") is .Some(n) { adm_as_pos_int(n) } else { .None }
+    let max_batch_bytes = adm_compute_batch_limit(mode, max_bytes, has_mb, mb_val)?
+
+    let has_ret = root.get("retentionMs").is_some()
+    let ret_val: Option<u64> = if root.get("retentionMs") is .Some(n) { adm_as_pos_int(n) } else { .None }
+    let retention_ms = adm_compute_retention_ms(mode, has_ret, ret_val)?
+
+    let created = adm_create_space_tx(c, db, space, token_hash, mode, max_bytes, max_batch_bytes, retention_ms, tenant)?
+    let status: u64 = if created { 201 } else { 200 }
+    let suffix = if created { "\"created\":true" } else { "\"created\":false" }
+    let body = adm_extend_object(space_json(db, space)?, suffix)?
+    json(status, body)
+}
+
+priv fn adm_get_space(c: Config, db: u64, space: str) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    if !valid_space(space) { fail issue(400, "invalid_space") }
+    if scalar(db, "SELECT 1 FROM spaces WHERE space=?", [space.clone()])?.is_empty() {
+        fail issue(404, "space_not_found")
+    }
+    let _ = purge(c, db, space, "expired")?
+    json(200, space_json(db, space)?)
+}
+
+priv fn adm_parse_patch(body: std.bytes.Bytes) -> AdmSpacePatch fails { Err } {
+    let doc = adm_parse_body(body)?
+    let root = doc.root()
+
+    let mode: Option<str> = if root.get("mode") is .Some(n) {
+        let .Some(s) = n.as_str() else { fail issue(400, "invalid_mode") }
+        if !adm_valid_mode(s) { fail issue(400, "invalid_mode") }
+        .Some(s)
+    } else { .None }
+
+    let max_bytes: Option<u64> = if root.get("maxBytes") is .Some(n) {
+        let .Some(v) = adm_as_nonneg_int(n) else { fail issue(400, "invalid_max_bytes") }
+        .Some(v)
+    } else { .None }
+
+    let status: Option<str> = if root.get("status") is .Some(n) {
+        let .Some(s) = n.as_str() else { fail issue(400, "invalid_status") }
+        if !adm_valid_status(s) { fail issue(400, "invalid_status") }
+        .Some(s)
+    } else { .None }
+
+    let token_hash: Option<str> = if root.get("tokenHash") is .Some(n) {
+        let .Some(s) = n.as_str() else { fail issue(400, "invalid_token_hash") }
+        if !valid_id(s) { fail issue(400, "invalid_token_hash") }
+        .Some(s)
+    } else { .None }
+
+    let expected_pv: Option<u64> = if root.get("expectedPolicyVersion") is .Some(n) {
+        let .Some(v) = adm_as_pos_int(n) else { fail issue(400, "invalid_policy_version") }
+        .Some(v)
+    } else { .None }
+
+    let has_ret = root.get("retentionMs").is_some()
+    let ret_val: Option<u64> = if root.get("retentionMs") is .Some(n) { adm_as_pos_int(n) } else { .None }
+
+    let has_mb = root.get("maxBatchBytes").is_some()
+    let mb_val: Option<u64> = if root.get("maxBatchBytes") is .Some(n) { adm_as_pos_int(n) } else { .None }
+
+    let purge_opt: Option<bool> = if root.get("purge") is .Some(n) {
+        if n.is_null() {
+            .None
+        } else {
+            let .Some(b) = n.as_bool() else { fail issue(400, "invalid_json") }
+            .Some(b)
+        }
+    } else { .None }
+
+    AdmSpacePatch {
+        mode: mode,
+        max_bytes: max_bytes,
+        status: status,
+        token_hash: token_hash,
+        expected_policy_version: expected_pv,
+        has_retention: has_ret,
+        retention_val: ret_val,
+        has_max_batch: has_mb,
+        max_batch_val: mb_val,
+        purge: purge_opt,
+    }
+}
+
+priv fn adm_update_space_tx(db: u64, space: str, patch: AdmSpacePatch) -> str needs { std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer adm_rollback_quiet(db)
+
+    let existing = rows(
+        db,
+        "SELECT mode,max_bytes,max_batch_bytes,retention_ms,policy_version,status,token_hash FROM spaces WHERE space=?",
+        [space.clone()],
+    )?
+    if existing.is_empty() { fail issue(404, "space_not_found") }
+
+    let ex = existing[0]
+    let ex_mode = ex[0]
+    let ex_max_bytes = number(ex[1])
+    let ex_max_batch = number(ex[2])
+    let ex_ret: Option<u64> = if ex[3].is_empty() { .None } else { .Some(number(ex[3])) }
+    let ex_pv = number(ex[4])
+    let ex_status = ex[5]
+    let ex_token_hash = ex[6]
+
+    if patch.expected_policy_version is .Some(ev) {
+        if ex_pv != ev { fail issue(409, "version_conflict") }
+    }
+
+    let next_mode = if patch.mode is .Some(m) { m.clone() } else { ex_mode.clone() }
+    let next_max_bytes = if patch.max_bytes is .Some(v) { v } else { ex_max_bytes }
+    let next_status = if patch.status is .Some(s) { s.clone() } else { ex_status.clone() }
+    let next_token_hash = if patch.token_hash is .Some(h) { h.clone() } else { ex_token_hash.clone() }
+
+    let next_ret: Option<u64> = if patch.has_retention {
+        adm_compute_retention_ms(next_mode, true, patch.retention_val)?
+    } else if next_mode == "journal" {
+        if ex_ret is .Some(v) { .Some(v) } else { .Some(ADM_DEFAULT_JOURNAL_RETENTION_MS) }
+    } else {
+        .None
+    }
+
+    let next_max_batch: u64 = if patch.has_max_batch {
+        adm_compute_batch_limit(next_mode, next_max_bytes, true, patch.max_batch_val)?
+    } else if next_mode == "peer" {
+        0
+    } else if next_mode == "journal" {
+        if patch.mode.is_some() {
+            adm_compute_batch_limit("journal", next_max_bytes, false, .None)?
+        } else {
+            adm_min_u64(ex_max_batch, adm_min_u64(next_max_bytes, ADM_MAX_HARD_BLOCK_BYTES))
+        }
+    } else {
+        if patch.mode.is_some() { ADM_MAX_HARD_BLOCK_BYTES } else { ex_max_batch }
+    }
+
+    let policy_changed = next_mode != ex_mode
+        || next_max_bytes != ex_max_bytes
+        || !adm_opt_u64_eq(next_ret, ex_ret)
+        || next_max_batch != ex_max_batch
+        || !equal(next_token_hash, ex_token_hash)
+
+    let next_pv = if policy_changed { ex_pv + 1 } else { ex_pv }
+
+    let cleanup_mode = if patch.purge is .Some(true) {
+        if next_mode == "peer" { "all" } else { "disallowed" }
+    } else if next_mode != ex_mode && next_mode == "peer" {
+        if patch.purge is .Some(false) { "" } else { "all" }
+    } else {
+        ""
+    }
+
+    let now_ms = now()
+    let ret_str = if next_ret is .Some(v) { "$v" } else { "" }
+    exec(
+        db,
+        "UPDATE spaces SET mode=?,max_bytes=CAST(? AS INTEGER),max_batch_bytes=CAST(? AS INTEGER),retention_ms=CAST(NULLIF(?,'') AS INTEGER),policy_version=CAST(? AS INTEGER),status=?,token_hash=?,cleanup_pending=COALESCE(NULLIF(?,''),cleanup_pending),updated_at=CAST(? AS INTEGER) WHERE space=?",
+        [
+            next_mode.clone(),
+            "$next_max_bytes",
+            "$next_max_batch",
+            ret_str,
+            "$next_pv",
+            next_status,
+            next_token_hash,
+            cleanup_mode.clone(),
+            "$now_ms",
+            space.clone(),
+        ],
+    )?
+
+    if next_mode == "journal" {
+        if next_ret is .Some(ret) {
+            exec(
+                db,
+                "UPDATE blocks SET expires_at=CAST(created_at AS INTEGER)+CAST(? AS INTEGER) WHERE space=? AND kind='journal'",
+                ["$ret", space.clone()],
+            )?
+        }
+    } else if next_mode == "hosted" {
+        exec(db, "UPDATE blocks SET expires_at=NULL WHERE space=?", [space.clone()])?
+    }
+
+    exec(db, "COMMIT", [])?
+    cleanup_mode
+}
+
+priv fn adm_update_space(c: Config, db: u64, space: str, r: Request) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    if !valid_space(space) { fail issue(400, "invalid_space") }
+    let patch = adm_parse_patch(r.body)?
+    let cleanup_mode = adm_update_space_tx(db, space, patch)?
+
+    let purged_blocks: u64 = 0
+    let purged_bytes: u64 = 0
+    if !cleanup_mode.is_empty() {
+        let (pb, pbytes) = purge(c, db, space, cleanup_mode)?
+        purged_blocks = pb
+        purged_bytes = pbytes
+    }
+    let _ = purge(c, db, space, "expired")?
+
+    let suffix = "\"purgedBlocks\":$purged_blocks,\"purgedBytes\":$purged_bytes"
+    let body = adm_extend_object(space_json(db, space)?, suffix)?
+    json(200, body)
+}
+
+priv fn adm_delete_space_tx(db: u64, space: str) -> AdmDeletedInfo needs { std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer adm_rollback_quiet(db)
+
+    let data = rows(db, "SELECT internal_id,used_bytes,block_count FROM spaces WHERE space=?", [space.clone()])?
+    if data.is_empty() { fail issue(404, "space_not_found") }
+
+    let internal_id = data[0][0].clone()
+    if !adm_valid_internal(internal_id) { fail issue(500, "invalid_metadata") }
+    let freed_bytes = number(data[0][1])
+    let deleted_blocks = number(data[0][2])
+
+    exec(
+        db,
+        "INSERT OR REPLACE INTO deleted_spaces(space,internal_id,deleted_at) VALUES(?,?,CAST(? AS INTEGER))",
+        [space.clone(), internal_id.clone(), "${now()}"],
+    )?
+    exec(db, "DELETE FROM spaces WHERE space=?", [space.clone()])?
+    exec(db, "COMMIT", [])?
+
+    AdmDeletedInfo {
+        internal_id: internal_id,
+        freed_bytes: freed_bytes,
+        deleted_blocks: deleted_blocks,
+    }
+}
+
+priv fn adm_delete_space(c: Config, db: u64, space: str) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    if !valid_space(space) { fail issue(400, "invalid_space") }
+    let deleted = adm_delete_space_tx(db, space)?
+    adm_remove_tree_quiet("${c.dir}/spaces/${deleted.internal_id}")
+
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_bool("deleted", true)
+    w.field_str("space", space)
+    w.field_u64("freedBytes", deleted.freed_bytes)
+    w.field_u64("deletedBlocks", deleted.deleted_blocks)
+    w.end_object()
+    json(200, w.finish())
+}
+
+priv fn adm_purge_space(c: Config, db: u64, space: str, r: Request) -> Reply needs { std.sys.Fs, std.sys.Clock, folio_sql.Sqlite } fails { Err } {
+    if !valid_space(space) { fail issue(400, "invalid_space") }
+    let doc = adm_parse_body(r.body)?
+    let filter = if doc.root().get("filter") is .Some(n) {
+        if n.is_null() {
+            "all"
+        } else {
+            let .Some(s) = n.as_str() else { fail issue(400, "invalid_filter") }
+            s
+        }
+    } else { "all" }
+    if !adm_valid_filter(filter) { fail issue(400, "invalid_filter") }
+
+    if scalar(db, "SELECT 1 FROM spaces WHERE space=?", [space.clone()])?.is_empty() {
+        fail issue(404, "space_not_found")
+    }
+
+    let (purged_blocks, purged_bytes) = purge(c, db, space, filter)?
+    let info = rows(db, "SELECT used_bytes,block_count,last_cleanup_at FROM spaces WHERE space=?", [space.clone()])?
+    if info.is_empty() { fail issue(404, "space_not_found") }
+
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("space", space)
+    w.field_str("filter", filter)
+    w.field_u64("purgedBlocks", purged_blocks)
+    w.field_u64("purgedBytes", purged_bytes)
+    w.field_u64("usedBytes", number(info[0][0]))
+    w.field_u64("blockCount", number(info[0][1]))
+    if info[0][2].is_empty() { w.field_null("lastCleanupAt") } else { w.field_u64("lastCleanupAt", number(info[0][2])) }
+    w.end_object()
+    json(200, w.finish())
+}

@@ -1,4 +1,4 @@
 Workspace {
-    members: ["core", "native/*", "cli/markdown", "cli/sqlite"]
+    members: ["core", "native/*", "cli/markdown", "cli/sqlite", "cli/admin", "server"]
     toolchain: "0.0.28"
 }

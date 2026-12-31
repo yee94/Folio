@@ -1,0 +1,174 @@
+namespace fsrv
+
+test "http_parse_head parses Folio headers, query, bearer token, and framing" {
+    let raw = "PUT /v1/spaces/s1/blocks/abc?filter=all#frag HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nAuthorization: bEaReR tok_123\r\nX-Folio-Kind: journal\r\nX-Folio-Policy-Version: 3\r\nX-Folio-Admin-Version: 1\r\nIdempotency-Key: idem-9\r\nX-Request-Id: req_ok.1:2-3\r\nContent-Length: 42\r\nExpect: 100-continue"
+    let parsed = http_parse_head(raw) catch {
+        Err { .. } => {
+            assert false
+            return
+        }
+    }
+    assert parsed.method == "PUT"
+    assert parsed.path == "/v1/spaces/s1/blocks/abc"
+    assert parsed.query == "filter=all"
+    assert parsed.token == "tok_123"
+    assert parsed.kind == "journal"
+    assert parsed.policy == "3"
+    assert parsed.protocol == "1"
+    assert parsed.idem == "idem-9"
+    assert parsed.raw_request_id == "req_ok.1:2-3"
+    assert parsed.expect_continue
+    assert parsed.framing is .Length { len: 42 }
+}
+
+test "http_parse_head handles absolute-form target and protocol version precedence" {
+    let raw = "post http://example.local:9000/v1/spaces?foo=1&bar=2 HTTP/1.1\r\nHost: example.local:9000\r\nX-Folio-Admin-Version: 99\r\nX-Folio-Protocol-Version: 1\r\nTransfer-Encoding: CHUNKED"
+    let parsed = http_parse_head(raw) catch {
+        Err { .. } => {
+            assert false
+            return
+        }
+    }
+    assert parsed.method == "POST"
+    assert parsed.path == "/v1/spaces"
+    assert parsed.query == "foo=1&bar=2"
+    assert parsed.protocol == "1"
+    assert parsed.framing is .Chunked
+}
+
+test "http_parse_head rejects malformed requests and smuggling patterns" {
+    // Missing Host in HTTP/1.1
+    let r1: Result<ParsedHead, Err> = try { .Ok(http_parse_head("GET /healthz HTTP/1.1")?) } catch { e => .Err(e) }
+    assert r1 is .Err(Err { status: 400, .. })
+
+    // HTTP/1.0 without Host is allowed
+    let r_v10: Result<ParsedHead, Err> = try { .Ok(http_parse_head("GET /healthz HTTP/1.0")?) } catch { e => .Err(e) }
+    assert r_v10 is .Ok(_)
+
+    // Both Transfer-Encoding and Content-Length -> 400
+    let r2: Result<ParsedHead, Err> = try {
+        .Ok(http_parse_head("POST /v1/spaces HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked")?)
+    } catch { e => .Err(e) }
+    assert r2 is .Err(Err { status: 400, .. })
+
+    // Invalid Content-Length -> 400 invalid_content_length
+    let r3: Result<ParsedHead, Err> = try {
+        .Ok(http_parse_head("POST /v1/spaces HTTP/1.1\r\nHost: x\r\nContent-Length: -1")?)
+    } catch { e => .Err(e) }
+    assert r3 is .Err(Err { status: 400, code: "invalid_content_length" })
+
+    // Duplicate Content-Length -> 400
+    let r4: Result<ParsedHead, Err> = try {
+        .Ok(http_parse_head("POST /v1/spaces HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 5")?)
+    } catch { e => .Err(e) }
+    assert r4 is .Err(Err { status: 400, .. })
+
+    // Unsupported Transfer-Encoding -> 501
+    let r5: Result<ParsedHead, Err> = try {
+        .Ok(http_parse_head("POST /v1/spaces HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip")?)
+    } catch { e => .Err(e) }
+    assert r5 is .Err(Err { status: 501, .. })
+
+    // Unsupported HTTP version -> 505
+    let r6: Result<ParsedHead, Err> = try {
+        .Ok(http_parse_head("GET /healthz HTTP/2.0\r\nHost: x")?)
+    } catch { e => .Err(e) }
+    assert r6 is .Err(Err { status: 505, .. })
+
+    // Bare LF line terminator -> 400
+    let r7: Result<ParsedHead, Err> = try {
+        .Ok(http_parse_head("GET /healthz HTTP/1.1\nHost: x")?)
+    } catch { e => .Err(e) }
+    assert r7 is .Err(Err { status: 400, .. })
+}
+
+test "http_extract_bearer and http_valid_request_id enforce strict formats" {
+    assert http_extract_bearer("Bearer abc123") == "abc123"
+    assert http_extract_bearer("bearer   xyz  ") == "xyz"
+    assert http_extract_bearer("Basic dXNlcjpwYXNz") == ""
+    assert http_extract_bearer("Bearer two words") == ""
+    assert http_extract_bearer("Bearer ") == ""
+
+    assert http_valid_request_id("req-01_a.b:c")
+    assert !http_valid_request_id("")
+    assert !http_valid_request_id("bad id")
+    assert !http_valid_request_id("bad\r\nid")
+}
+
+test "http_chunk_advance decodes byte-by-byte streams, extensions, trailers, and enforces limits" {
+    let wire = "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n"
+    let in_buf = std.bytes.Bytes.new()
+    let in_pos: u64 = 0
+    let body = std.bytes.Bytes.new()
+    let phase: ChunkPhase = .Size
+    let trailers: u64 = 0
+    let done = false
+
+    for i in 0..wire.len() {
+        in_buf.push_byte(wire.byte(i))
+        let step = http_chunk_advance(mut phase, in_buf, mut in_pos, mut body, 64, mut trailers, true)
+        match step {
+            .Done => {
+                done = true
+                break
+            }
+            .NeedMore => ()
+            .Error { .. } => {
+                assert false
+                return
+            }
+        }
+    }
+    assert done
+    let decoded = body.to_str() ?? ""
+    assert decoded == "hello world"
+
+    // Exceeding max_bytes yields 413 batch_too_large for PUT
+    let over_buf = std.bytes.Bytes.new()
+    over_buf.push_str("a\r\n0123456789\r\n0\r\n\r\n")
+    let over_pos: u64 = 0
+    let over_body = std.bytes.Bytes.new()
+    let over_phase: ChunkPhase = .Size
+    let over_trailers: u64 = 0
+    let over_step = http_chunk_advance(mut over_phase, over_buf, mut over_pos, mut over_body, 8, mut over_trailers, true)
+    assert over_step is .Error { status: 413, code: "batch_too_large" }
+}
+
+test "http_build_reply_parts and startup formatting match contract" {
+    let bin = std.bytes.Bytes.new()
+    bin.push_byte(1)
+    bin.push_byte(2)
+    let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let (head, body) = http_build_reply_parts(
+        Reply { status: 200, body: move bin, kind: "blob" },
+        "rid-1",
+        "/v1/spaces/s1/blocks/$id",
+        false,
+    )
+    let head_str = head.to_str() ?? ""
+    assert head_str.starts_with("HTTP/1.1 200 OK\r\n")
+    assert head_str.contains("content-type: application/octet-stream\r\n")
+    assert head_str.contains("content-length: 2\r\n")
+    assert head_str.contains("x-folio-kind: blob\r\n")
+    assert head_str.contains("x-folio-block-id: $id\r\n")
+    assert head_str.contains("etag: \"$id\"\r\n")
+    assert head_str.contains("cache-control: private, no-store\r\n")
+    assert head_str.contains("connection: close\r\n")
+    assert body.len() == 2
+
+    assert http_format_display_url("0.0.0.0", 8080) == "http://127.0.0.1:8080"
+    assert http_format_display_url("::", 8080) == "http://[::1]:8080"
+    assert http_format_display_url("::1", 8080) == "http://[::1]:8080"
+    assert http_format_display_url("127.0.0.1", 8080) == "http://127.0.0.1:8080"
+
+    let ready_single = http_ready_json("http://127.0.0.1:4000", .None, false, id)
+    assert ready_single.contains("\"event\":\"listening\"")
+    assert ready_single.contains("\"url\":\"http://127.0.0.1:4000\"")
+    assert !ready_single.contains("adminUrl")
+    assert ready_single.contains("\"adminEnabled\":false")
+    assert ready_single.ends_with("\n")
+
+    let ready_split = http_ready_json("http://127.0.0.1:4000", .Some("http://127.0.0.1:4001"), true, id)
+    assert ready_split.contains("\"adminUrl\":\"http://127.0.0.1:4001\"")
+    assert ready_split.contains("\"adminEnabled\":true")
+}

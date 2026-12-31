@@ -4,10 +4,10 @@
 #
 # Enable:
 #   docker compose --env-file deploy/.env -f deploy/compose.yaml -f deploy/compose.admin.yaml up -d
-# Disable after provisioning (sync continues uninterrupted):
+# Disable after provisioning (recreates the container):
 #   docker compose --env-file deploy/.env -f deploy/compose.yaml up -d
 #
-# Ensure the host secret file is readable by container uid 1000 (bun) and never committed to git.
+# Ensure the host secret file is readable by container uid 1000 and never committed to git.
 services:
   folio:
     ports:

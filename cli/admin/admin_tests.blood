@@ -1,0 +1,1113 @@
+namespace fadmin
+
+priv fn expect_err(got: Result<str, CliError>, want_code: str) needs { std.r#test.Asserts } {
+    match got {
+        .Ok(v) => std.r#test.fail_msg("expected error '$want_code', got Ok: $v")
+        .Err(e) => std.r#test.assert_eq("error code", e.code, want_code)
+    }
+}
+
+priv struct MockAdminArg {
+    listener: std.os.Fd
+    admin_token: str
+    accept_any_hex64_token: bool
+    expected_requests: u64
+}
+
+@derive(Copy)
+priv struct MockAdminResult {
+    handled: u64
+    redirect_followed: bool
+    protocol_ok: bool
+    request_id_ok: bool
+    idem_seen: u64
+}
+
+priv struct ParsedHttpReq {
+    method: str
+    path: str
+    auth: str
+    protocol: str
+    request_id: str
+    idem_key: str
+    body: Vec<u8>
+}
+
+priv struct MockSpace {
+    space: str
+    tenant: str
+    token_hash: str
+    mode: str
+    max_bytes: u64
+    max_batch_bytes: u64
+    retention_ms: u64
+    has_retention: bool
+    policy_version: u64
+    status: str
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4 { return .None }
+    let limit = buf.len - 3
+    for i in 0..limit {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> Option<ParsedHttpReq> needs { std.sys.Net } {
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: u64 = 0
+    let found_hdr = false
+    while !found_hdr {
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut raw, 4096)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if n == 0 { return .None }
+        if find_header_end(raw.view_of()) is .Some(pos) {
+            hdr_end = pos
+            found_hdr = true
+        }
+    }
+
+    let hdr_text = try {
+        raw.to_str_range(0, hdr_end)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let lines = hdr_text.split("\r\n")
+    if lines.is_empty() { return .None }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() < 2 { return .None }
+    let method = req_parts[0].clone()
+    let path = req_parts[1].clone()
+
+    let auth = ""
+    let protocol = ""
+    let request_id = ""
+    let idem_key = ""
+    let content_len: u64 = 0
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let colon = try {
+            line.find(":")?
+        } catch {
+            std.NotFound { .. } => continue
+        }
+        let k = std.text.ascii_lower_str(line[0..colon].trim())
+        let v = line[(colon + 1)..line.len()].trim()
+        if k == "authorization" {
+            auth = v
+        } else if k == "x-folio-protocol-version" {
+            protocol = v
+        } else if k == "x-request-id" {
+            request_id = v
+        } else if k == "idempotency-key" {
+            idem_key = v
+        } else if k == "content-length" {
+            content_len = try {
+                std.num.parse_u64(v)?
+            } catch {
+                std.Malformed { .. } => 0
+                std.Overflow { .. } => 0
+            }
+        }
+    }
+
+    let body_start = hdr_end + 4
+    let want_total = body_start + content_len
+    while raw.len() < want_total {
+        let remain = want_total - raw.len()
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut raw, remain)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if n == 0 { break }
+    }
+    let body_end = if raw.len() < want_total { raw.len() } else { want_total }
+    let body = raw.view_range(body_start, body_end).to_vec()
+    .Some(
+        ParsedHttpReq {
+            method: method
+            path: path
+            auth: auth
+            protocol: protocol
+            request_id: request_id
+            idem_key: idem_key
+            body: body
+        },
+    )
+}
+
+priv fn send_http_json(fd: std.os.Fd, status: u64, status_text: str, extra_headers: str, body: str) needs { std.sys.Net } {
+    let body_bytes = std.bytes.of_str(body)
+    let resp = std.bytes.Bytes.with_capacity(256 + body_bytes.len())
+    resp.push_str("HTTP/1.1 $status $status_text\r\n")
+    resp.push_str("Content-Type: application/json; charset=utf-8\r\n")
+    resp.push_str("Content-Length: ${body_bytes.len()}\r\n")
+    resp.push_str("Connection: close\r\n")
+    if !extra_headers.is_empty() {
+        resp.push_str(extra_headers)
+    }
+    resp.push_str("\r\n")
+    resp.push_bytes(body_bytes.view_of())
+    let sent = try {
+        std.sys.Net.send(fd, resp.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = sent
+}
+
+priv fn extract_bearer(auth: str) -> Option<str> {
+    if auth.starts_with("Bearer ") {
+        .Some(auth[7..auth.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn encode_space(sp: MockSpace, created_opt: Option<bool>, purged_opt: Option<u64>) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("space", sp.space)
+    w.field_str("tenant", sp.tenant)
+    w.field_str("mode", sp.mode)
+    w.field_u64("maxBytes", sp.max_bytes)
+    w.field_u64("maxBatchBytes", sp.max_batch_bytes)
+    if sp.has_retention {
+        w.field_u64("retentionMs", sp.retention_ms)
+    } else {
+        w.field_null("retentionMs")
+    }
+    w.field_u64("policyVersion", sp.policy_version)
+    w.field_str("status", sp.status)
+    w.field_u64("usedBytes", 0)
+    w.field_u64("blockCount", 0)
+    w.field_bool("overQuota", false)
+    w.field_str("tokenHashEcho", sp.token_hash)
+    if created_opt is .Some(c) {
+        w.field_bool("created", c)
+    }
+    if purged_opt is .Some(p) {
+        w.field_u64("purgedBlocks", p)
+        w.field_u64("purgedBytes", 0)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn run_mock_admin_server(move arg: MockAdminArg) -> MockAdminResult needs { std.sys.Net } {
+    let listener = arg.listener
+    defer std.sys.Net.close_quiet(move listener)
+
+    let spaces: Map<str, MockSpace> = Map.new()
+    let handled: u64 = 0
+    let redirect_followed = false
+    let protocol_ok = true
+    let request_id_ok = true
+    let idem_seen: u64 = 0
+    let fp = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    while handled < arg.expected_requests {
+        let conn = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        defer std.sys.Net.close_quiet(move conn)
+        handled += 1
+
+        let .Some(req) = read_http_request(conn) else { continue }
+        if req.path == "/__stop" {
+            send_http_json(conn, 200, "OK", "", "{\"stopped\":true}")
+            break
+        }
+        if req.path == "/should-not-follow" {
+            redirect_followed = true
+            send_http_json(conn, 200, "OK", "", "{\"followed\":true}")
+            continue
+        }
+        if req.path == "/redir/v1/admin/overview" {
+            send_http_json(conn, 302, "Found", "Location: /should-not-follow\r\n", "{\"error\":\"redirect\"}")
+            continue
+        }
+
+        if req.protocol != "1" {
+            protocol_ok = false
+        }
+        if req.request_id.len() != 36 {
+            request_id_ok = false
+        }
+        if !req.idem_key.is_empty() {
+            idem_seen += 1
+        }
+
+        let .Some(tok) = extract_bearer(req.auth) else {
+            send_http_json(conn, 401, "Unauthorized", "", "{\"error\":\"unauthorized\",\"message\":\"Valid admin bearer token required\"}")
+            continue
+        }
+        let auth_ok = if arg.accept_any_hex64_token {
+            is_valid_hex64(tok)
+        } else {
+            tok == arg.admin_token
+        }
+        if !auth_ok {
+            send_http_json(conn, 401, "Unauthorized", "", "{\"error\":\"unauthorized\",\"message\":\"Valid admin bearer token required\"}")
+            continue
+        }
+
+        // Split path and query
+        let q_opt: Option<u64> = try {
+            .Some(req.path.find("?")?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        let raw_path = match q_opt {
+            .Some(idx) => req.path[0..idx].clone()
+            .None => req.path.clone()
+        }
+        let raw_query = match q_opt {
+            .Some(idx) => req.path[(idx + 1)..req.path.len()].clone()
+            .None => ""
+        }
+
+        if raw_path == "/v1/admin/overview" && req.method == "GET" {
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_str("instanceId", "inst-1234")
+            w.field_str("instanceFingerprint", fp)
+            w.field_str("version", "0.1.0-rc.4")
+            w.field_u64("protocolVersion", 1)
+            w.field_bool("ready", true)
+            w.field_u64("spaceCount", spaces.len())
+            w.field_u64("totalUsedBytes", 0)
+            w.end_object()
+            send_http_json(conn, 200, "OK", "", w.finish())
+            continue
+        }
+
+        if raw_path == "/v1/admin/gc" && req.method == "POST" {
+            send_http_json(conn, 200, "OK", "", "{\"evictedBlocks\":2,\"evictedBytes\":1024}")
+            continue
+        }
+
+        if raw_path == "/v1/admin/audit" && req.method == "GET" {
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_str("queryEcho", raw_query)
+            w.key("entries")
+            w.begin_array()
+            w.begin_object()
+            w.field_u64("id", 1)
+            w.field_str("action", "space.create")
+            w.field_str("outcome", "ok")
+            w.end_object()
+            w.end_array()
+            w.end_object()
+            send_http_json(conn, 200, "OK", "", w.finish())
+            continue
+        }
+
+        if raw_path == "/v1/admin/sessions" && req.method == "GET" {
+            send_http_json(conn, 200, "OK", "", "{\"sessions\":[{\"id\":\"sess_1\",\"createdAt\":100,\"expiresAt\":200,\"revokedAt\":null}]}")
+            continue
+        }
+
+        if raw_path == "/v1/admin/sessions" && req.method == "POST" {
+            let ttl: u64 = try {
+                let doc = std.json.Doc.parse_bytes(req.body.view_of())?
+                match doc.root().get("ttlMs") {
+                    .Some(n) => n.as_u64() ?? 1800000
+                    .None => 1800000
+                }
+            } catch {
+                std.json.Bad { .. } => 1800000
+            }
+            let w = std.json.Writer.with_capacity(192)
+            w.begin_object()
+            w.field_str("id", "sess_new")
+            w.field_str("token", "session-secret-val")
+            w.field_u64("createdAt", 1000)
+            w.field_u64("expiresAt", 1000 + ttl)
+            w.end_object()
+            send_http_json(conn, 201, "Created", "", w.finish())
+            continue
+        }
+
+        if raw_path == "/v1/admin/sessions/sess_new" && req.method == "DELETE" {
+            send_http_json(conn, 200, "OK", "", "{\"revoked\":true,\"id\":\"sess_new\"}")
+            continue
+        }
+
+        if raw_path == "/v1/spaces" && req.method == "GET" {
+            let w = std.json.Writer.with_capacity(512)
+            w.begin_object()
+            w.key("spaces")
+            w.begin_array()
+            let keys = spaces.keys_view()
+            for i in 0..keys.len {
+                if spaces.lookup(keys[i]) is .Some(sp) {
+                    let item = encode_space(sp, .None, .None)
+                    let ok = try {
+                        w.raw(item)?
+                        true
+                    } catch {
+                        std.json.Bad { .. } => false
+                    }
+                    let _ = ok
+                }
+            }
+            w.end_array()
+            w.end_object()
+            send_http_json(conn, 200, "OK", "", w.finish())
+            continue
+        }
+
+        if raw_path == "/v1/spaces" && req.method == "POST" {
+            let parsed: Option<MockSpace> = try {
+                let doc = std.json.Doc.parse_bytes(req.body.view_of())?
+                let root = doc.root()
+                let sp = match root.get("space") {
+                    .Some(n) => n.as_str() ?? ""
+                    .None => ""
+                }
+                let th = match root.get("tokenHash") {
+                    .Some(n) => n.as_str() ?? ""
+                    .None => ""
+                }
+                let mode = match root.get("mode") {
+                    .Some(n) => n.as_str() ?? ""
+                    .None => ""
+                }
+                let max_b = match root.get("maxBytes") {
+                    .Some(n) => n.as_u64() ?? 0
+                    .None => 0
+                }
+                let max_batch = match root.get("maxBatchBytes") {
+                    .Some(n) => n.as_u64() ?? 1048576
+                    .None => 1048576
+                }
+                let ret_opt: Option<u64> = match root.get("retentionMs") {
+                    .Some(n) => n.as_u64()
+                    .None => .None
+                }
+                let tenant = match root.get("tenant") {
+                    .Some(n) => n.as_str() ?? "default"
+                    .None => "default"
+                }
+                let (has_ret, ret_val) = match ret_opt {
+                    .Some(v) => (true, v)
+                    .None => (false, 0u64)
+                }
+                .Some(
+                    MockSpace {
+                        space: sp
+                        tenant: tenant
+                        token_hash: th
+                        mode: mode
+                        max_bytes: max_b
+                        max_batch_bytes: max_batch
+                        retention_ms: ret_val
+                        has_retention: has_ret
+                        policy_version: 1
+                        status: "active"
+                    },
+                )
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            let .Some(sp) = parsed else {
+                send_http_json(conn, 400, "Bad Request", "", "{\"error\":\"invalid_json\",\"message\":\"Malformed JSON\"}")
+                continue
+            }
+            if sp.space == "conflict_space" {
+                send_http_json(conn, 409, "Conflict", "", "{\"error\":\"space_conflict\",\"message\":\"Space already exists with different config\"}")
+                continue
+            }
+            let name = sp.space.clone()
+            let resp_json = encode_space(sp, .Some(true), .None)
+            spaces.insert(move name, move sp)
+            send_http_json(conn, 201, "Created", "", resp_json)
+            continue
+        }
+
+        let segs = raw_path.split("/")
+        if segs.len() == 4 && segs[1] == "v1" && segs[2] == "spaces" {
+            let name = segs[3].clone()
+            if req.method == "GET" {
+                if spaces.lookup(name) is .Some(sp) {
+                    send_http_json(conn, 200, "OK", "", encode_space(sp, .None, .None))
+                } else {
+                    send_http_json(conn, 404, "Not Found", "", "{\"error\":\"space_not_found\",\"message\":\"Space not found\"}")
+                }
+                continue
+            }
+            if req.method == "PATCH" {
+                let .Some(sp) = spaces.lookup(name) else {
+                    send_http_json(conn, 404, "Not Found", "", "{\"error\":\"space_not_found\",\"message\":\"Space not found\"}")
+                    continue
+                }
+                let ok_parse: bool = try {
+                    let doc = std.json.Doc.parse_bytes(req.body.view_of())?
+                    let root = doc.root()
+                    if root.get("mode") is .Some(n) {
+                        if n.as_str() is .Some(v) { sp.mode = v }
+                    }
+                    if root.get("status") is .Some(n) {
+                        if n.as_str() is .Some(v) { sp.status = v }
+                    }
+                    if root.get("maxBytes") is .Some(n) {
+                        if n.as_u64() is .Some(v) { sp.max_bytes = v }
+                    }
+                    if root.get("tokenHash") is .Some(n) {
+                        if n.as_str() is .Some(v) { sp.token_hash = v }
+                    }
+                    sp.policy_version += 1
+                    true
+                } catch {
+                    std.json.Bad { .. } => false
+                }
+                if !ok_parse {
+                    send_http_json(conn, 400, "Bad Request", "", "{\"error\":\"invalid_json\",\"message\":\"Bad JSON\"}")
+                    continue
+                }
+                let resp_json = encode_space(sp, .None, .Some(3))
+                spaces.insert(move name, move sp)
+                send_http_json(conn, 200, "OK", "", resp_json)
+                continue
+            }
+            if req.method == "DELETE" {
+                let _ = spaces.remove(name)
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_bool("deleted", true)
+                w.field_str("space", name)
+                w.field_u64("freedBytes", 0)
+                w.field_u64("deletedBlocks", 0)
+                w.end_object()
+                send_http_json(conn, 200, "OK", "", w.finish())
+                continue
+            }
+        }
+
+        if segs.len() == 5 && segs[1] == "v1" && segs[2] == "spaces" && segs[4] == "purge" && req.method == "POST" {
+            let name = segs[3].clone()
+            let filter = try {
+                let doc = std.json.Doc.parse_bytes(req.body.view_of())?
+                match doc.root().get("filter") {
+                    .Some(n) => n.as_str() ?? "all"
+                    .None => "all"
+                }
+            } catch {
+                std.json.Bad { .. } => "all"
+            }
+            let w = std.json.Writer.with_capacity(192)
+            w.begin_object()
+            w.field_str("space", name)
+            w.field_str("filter", filter)
+            w.field_u64("purgedBlocks", 4)
+            w.field_u64("purgedBytes", 512)
+            w.field_u64("usedBytes", 0)
+            w.field_u64("blockCount", 0)
+            w.field_u64("lastCleanupAt", 123456)
+            w.end_object()
+            send_http_json(conn, 200, "OK", "", w.finish())
+            continue
+        }
+
+        send_http_json(conn, 404, "Not Found", "", "{\"error\":\"not_found\",\"message\":\"Not found\"}")
+    }
+
+    MockAdminResult {
+        handled: handled
+        redirect_followed: redirect_followed
+        protocol_ok: protocol_ok
+        request_id_ok: request_id_ok
+        idem_seen: idem_seen
+    }
+}
+
+test "arg parsing, help, forbidden secret flags, and validators" {
+    provide { std.sys.Host } {
+        // Help via empty args, help, --help, -h
+        let h1 = run_cli([])?
+        assert h1.contains("\"usage\"")
+        assert h1.contains("folio-admin space create")
+        let h2 = run_cli(["help"])?
+        assert h2 == h1
+        let h3 = run_cli(["--help"])?
+        assert h3 == h1
+        let h4 = run_cli(["-h"])?
+        assert h4 == h1
+
+        // Forbidden secret CLI flags (both space and = forms)
+        expect_err(try { run_cli(["space", "list", "--url", "http://127.0.0.1:9", "--admin-token", "leak"])? }, "secret_cli_arg_forbidden")
+        expect_err(try { run_cli(["space", "list", "--url", "http://127.0.0.1:9", "--admin-token=leak"])? }, "secret_cli_arg_forbidden")
+        expect_err(try { run_cli(["space", "create", "--token", "leak"])? }, "secret_cli_arg_forbidden")
+        expect_err(try { run_cli(["space", "create", "--secret=leak"])? }, "secret_cli_arg_forbidden")
+        expect_err(try { run_cli(["overview", "--password", "leak"])? }, "secret_cli_arg_forbidden")
+
+        // Boolean flags do not swallow following positional arguments
+        let parsed_bool = parse_args(["--admin-token-stdin", "space", "list", "--purge", "--url=http://127.0.0.1:8081"])?
+        assert parsed_bool.positionals.len() == 2
+        assert parsed_bool.positionals[0] == "space"
+        assert parsed_bool.positionals[1] == "list"
+        assert get_bool_flag(parsed_bool.flags, "admin-token-stdin")?
+        assert get_bool_flag(parsed_bool.flags, "purge")?
+        assert get_str_flag(parsed_bool.flags, "url")? == .Some("http://127.0.0.1:8081")
+
+        // Integer flag checks
+        let parsed_int = parse_args(["--max-bytes", "0", "--limit=50"])?
+        assert get_u64_flag(parsed_int.flags, "max-bytes")? == .Some(0)
+        assert get_u64_flag(parsed_int.flags, "limit")? == .Some(50)
+
+        let bad_neg = parse_args(["--max-bytes=-1"])?
+        expect_err(try { let _ = get_u64_flag(bad_neg.flags, "max-bytes")?; "" }, "invalid_flag")
+        let bad_alpha = parse_args(["--max-bytes", "12abc"])?
+        expect_err(try { let _ = get_u64_flag(bad_alpha.flags, "max-bytes")?; "" }, "invalid_flag")
+        let bad_huge = parse_args(["--max-bytes", "9007199254740992"])?
+        expect_err(try { let _ = get_u64_flag(bad_huge.flags, "max-bytes")?; "" }, "invalid_flag")
+
+        // Missing target when neither --url nor --dir / FOLIO_DIR is set
+        provide { std.sys.Env.Test } {
+            expect_err(try { run_cli(["overview"])? }, "missing_target")
+        }
+
+        // URL validation
+        assert validate_base_url("http://127.0.0.1:8081///")? == "http://127.0.0.1:8081"
+        assert validate_base_url("https://admin.example.com/folio/")? == "https://admin.example.com/folio"
+        expect_err(try { validate_base_url("ftp://example.com")? }, "invalid_url")
+        expect_err(try { validate_base_url("https://user:pass@example.com")? }, "invalid_url")
+        expect_err(try { validate_base_url("https://example.com?x=1")? }, "invalid_url")
+        expect_err(try { validate_base_url("https://example.com#frag")? }, "invalid_url")
+        expect_err(try { validate_base_url("http://127.0.0.1:8081\nheader")? }, "invalid_url")
+
+        // Space, hex64, mode, status, filter, session id validation
+        assert is_valid_space_id("notes_main-1")
+        assert !is_valid_space_id("")
+        assert !is_valid_space_id("../escape")
+        assert is_valid_hex64("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        assert !is_valid_hex64("0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef")
+        assert is_valid_mode("hosted") && is_valid_mode("journal") && is_valid_mode("peer") && !is_valid_mode("other")
+        assert is_valid_status("active") && is_valid_status("suspended") && !is_valid_status("deleted")
+        assert is_valid_filter("all") && is_valid_filter("disallowed") && is_valid_filter("expired") && !is_valid_filter("none")
+        assert is_valid_session_id("sess_abc-123") && !is_valid_session_id("../x")
+
+        // UUID v4 request id format
+        let rid = random_request_id()?
+        assert rid.len() == 36
+        assert rid.byte(8) == 45 && rid.byte(13) == 45 && rid.byte(14) == 52 && rid.byte(18) == 45 && rid.byte(23) == 45
+
+        // Local ready-line parser checks
+        let ready = parse_ready_line("{\"event\":\"listening\",\"url\":\"http://127.0.0.1:45678\",\"adminEnabled\":true,\"instanceFingerprint\":\"abc\"}")?
+        assert ready is .Some(_)
+        if ready is .Some(info) {
+            assert info.url == "http://127.0.0.1:45678"
+            assert info.instance_fingerprint == "abc"
+        }
+        let ready_admin = parse_ready_line("{\"event\":\"listening\",\"url\":\"http://127.0.0.1:8080\",\"adminUrl\":\"http://127.0.0.1:8081\"}")?
+        assert ready_admin is .Some(_)
+        if ready_admin is .Some(info) {
+            assert info.url == "http://127.0.0.1:8081"
+        }
+        expect_err(
+            try {
+                let _ = parse_ready_line("{\"event\":\"listening\",\"url\":\"http://192.168.1.5:8081\"}")?
+                ""
+            },
+            "invalid_local_url",
+        )
+    }
+}
+
+test "token resolution via stdin, env, file, hash-file, and exclusive generate-token-out" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("folio-admin-tok")?
+        defer tmp.close_quiet()
+
+        let admin_file = tmp.join("admin.secret")?
+        std.sys.Fs.write(admin_file, std.bytes.of_str("  root-secret-token  \n"))?
+
+        let empty_file = tmp.join("empty.secret")?
+        std.sys.Fs.write(empty_file, std.bytes.of_str("   \n"))?
+
+        // Admin token from --admin-token-file
+        let f_file = parse_args(["--admin-token-file", admin_file.clone()])?
+        assert resolve_admin_token(f_file.flags)? == "root-secret-token"
+
+        // Admin token from empty file -> missing_admin_token
+        let f_empty = parse_args(["--admin-token-file", empty_file])?
+        expect_err(try { resolve_admin_token(f_empty.flags)? }, "missing_admin_token")
+
+        // Admin token from FOLIO_ADMIN_TOKEN_FILE env var
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("FOLIO_ADMIN_TOKEN_FILE", admin_file)
+            let f_none = parse_args([])?
+            assert resolve_admin_token(f_none.flags)? == "root-secret-token"
+        }
+
+        // Admin token from --admin-token-stdin
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("stdin-admin-secret\n")
+            let f_stdin = parse_args(["--admin-token-stdin"])?
+            assert resolve_admin_token(f_stdin.flags)? == "stdin-admin-secret"
+        }
+
+        // Empty stdin -> missing_admin_token
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("  \n")
+            let f_stdin = parse_args(["--admin-token-stdin"])?
+            expect_err(try { resolve_admin_token(f_stdin.flags)? }, "missing_admin_token")
+        }
+
+        // Conflicting token hash flags
+        let good_hash = sha256_str_hex("demo")
+        let f_conflict = parse_args(["--token-hash", good_hash.clone(), "--generate-token-out", tmp.join("x.tok")?])?
+        expect_err(try { let _ = resolve_token_hash(f_conflict.flags, true)?; "" }, "conflicting_flags")
+
+        // --token-hash-file
+        let hash_file = tmp.join("space.sha256")?
+        std.sys.Fs.write(hash_file, std.bytes.of_str("$good_hash\n"))?
+        let f_hf = parse_args(["--token-hash-file", hash_file])?
+        let res_hf = resolve_token_hash(f_hf.flags, true)?
+        assert res_hf.token_hash == .Some(good_hash.clone())
+        assert res_hf.token_out is .None
+
+        // --generate-token-out creates exclusively (O_CREAT|O_EXCL, 0600) and refuses overwrite
+        let gen_file = tmp.join("generated.token")?
+        let f_gen = parse_args(["--generate-token-out", gen_file.clone()])?
+        let res_gen = resolve_token_hash(f_gen.flags, true)?
+        assert res_gen.token_out == .Some(gen_file.clone())
+        let written_tok = std.sys.Fs.read_text(gen_file)?.trim()
+        assert is_valid_hex64(written_tok)
+        assert res_gen.token_hash == .Some(sha256_str_hex(written_tok))
+
+        // Second attempt on same path must fail token_file_exists
+        expect_err(try { let _ = resolve_token_hash(f_gen.flags, true)?; "" }, "token_file_exists")
+    }
+}
+
+test "remote admin CLI end-to-end over real loopback tcp and curl stdin" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("folio-admin-http")?
+        defer tmp.close_quiet()
+
+        // Include quotes and backslash to verify curl --config - escaping
+        let admin_secret = "admin\"secret\\token-99"
+        let admin_file = tmp.join("admin.token")?
+        std.sys.Fs.write(admin_file, std.bytes.of_str(" $admin_secret \n"))?
+
+        let bad_admin_file = tmp.join("bad-admin.token")?
+        std.sys.Fs.write(bad_admin_file, std.bytes.of_str("wrong-token\n"))?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 {
+                ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }
+                port: 0
+            },
+            std.sys.ListenOptions {
+                reuse_addr: true
+                reuse_port: false
+                backlog: 16
+                v6_only: .None
+            },
+        )?
+        let port_opt: Option<u16> = try {
+            .Some(std.sys.Net.local_port(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(port) = port_opt else {
+            std.sys.Net.close_quiet(move listener)
+            std.r#test.fail_msg("failed to read local_port")
+            return
+        }
+
+        let server_arg = MockAdminArg {
+            listener: listener
+            admin_token: admin_secret.clone()
+            accept_any_hex64_token: false
+            expected_requests: 16
+        }
+        let server_thread = match std.sys.Thread.spawn(move server_arg, { move a => provide { std.sys.Net.Live } { run_mock_admin_server(move a) } }) {
+            .Ok(t) => t
+            .Err(err) => {
+                std.sys.Net.close_quiet(move err.arg.listener)
+                std.r#test.fail_msg("failed to spawn mock admin HTTP server")
+                return
+            }
+        }
+
+        let base_url = "http://127.0.0.1:$port"
+        let run_err: Option<str> = try {
+            // 1. overview
+            let ov = run_cli(["overview", "--url", base_url.clone(), "--admin-token-file", admin_file.clone()])?
+            assert ov.contains("\"instanceId\": \"inst-1234\"")
+            assert ov.contains("\"ready\": true")
+
+            // 2. space create with --generate-token-out + --idempotency-key
+            let tok_out = tmp.join("remote-space.token")?
+            let created = run_cli([
+                "space", "create",
+                "--url", base_url.clone(),
+                "--admin-token-file", admin_file.clone(),
+                "--space", "cli_remote",
+                "--mode", "journal",
+                "--max-bytes", "2048",
+                "--max-batch-bytes", "512",
+                "--retention-ms", "60000",
+                "--tenant", "team_a",
+                "--idempotency-key", "idem-create-1",
+                "--generate-token-out", tok_out.clone(),
+            ])?
+            let raw_tok = std.sys.Fs.read_text(tok_out)?.trim()
+            assert is_valid_hex64(raw_tok)
+            let expected_hash = sha256_str_hex(raw_tok)
+            assert created.contains("\"space\": \"cli_remote\"")
+            assert created.contains("\"mode\": \"journal\"")
+            assert created.contains("\"retentionMs\": 60000")
+            assert created.contains("\"tokenHashEcho\": \"$expected_hash\"")
+            assert created.contains("\"tokenFile\":")
+
+            // 3. space create conflict cleans up newly generated token file
+            let conflict_tok_out = tmp.join("conflict.token")?
+            expect_err(
+                try {
+                    run_cli([
+                        "space", "create",
+                        "--url", base_url.clone(),
+                        "--admin-token-file", admin_file.clone(),
+                        "--space", "conflict_space",
+                        "--mode", "hosted",
+                        "--max-bytes", "4096",
+                        "--generate-token-out", conflict_tok_out.clone(),
+                    ])?
+                },
+                "space_conflict",
+            )
+            assert !std.sys.Fs.exists(conflict_tok_out)?
+
+            // 4. space list
+            let listed = run_cli(["space", "list", "--url", base_url.clone(), "--admin-token-file", admin_file.clone()])?
+            assert listed.contains("\"cli_remote\"")
+
+            // 5. space get
+            let got = run_cli(["space", "get", "--url", base_url.clone(), "--admin-token-file", admin_file.clone(), "--space", "cli_remote"])?
+            assert got.contains("\"space\": \"cli_remote\"")
+
+            // 6. space update with --purge, --expected-policy-version, --status, --idempotency-key, --generate-token-out
+            let rotated_tok_out = tmp.join("rotated.token")?
+            let updated = run_cli([
+                "space", "update",
+                "--url", base_url.clone(),
+                "--admin-token-file", admin_file.clone(),
+                "--space", "cli_remote",
+                "--status", "suspended",
+                "--max-bytes", "4096",
+                "--expected-policy-version", "1",
+                "--purge",
+                "--idempotency-key", "idem-update-1",
+                "--generate-token-out", rotated_tok_out.clone(),
+            ])?
+            let rot_tok = std.sys.Fs.read_text(rotated_tok_out)?.trim()
+            assert updated.contains("\"status\": \"suspended\"")
+            assert updated.contains("\"policyVersion\": 2")
+            assert updated.contains("\"tokenHashEcho\": \"${sha256_str_hex(rot_tok)}\"")
+            assert updated.contains("\"tokenFile\":")
+
+            // 7. space purge
+            let purged = run_cli([
+                "space", "purge",
+                "--url", base_url.clone(),
+                "--admin-token-file", admin_file.clone(),
+                "--space", "cli_remote",
+                "--filter", "expired",
+            ])?
+            assert purged.contains("\"filter\": \"expired\"")
+            assert purged.contains("\"purgedBlocks\": 4")
+
+            // 8. space delete
+            let deleted = run_cli(["space", "delete", "--url", base_url.clone(), "--admin-token-file", admin_file.clone(), "--space", "cli_remote"])?
+            assert deleted.contains("\"deleted\": true")
+
+            // 9. space get missing -> 404 space_not_found
+            expect_err(
+                try { run_cli(["space", "get", "--url", base_url.clone(), "--admin-token-file", admin_file.clone(), "--space", "cli_remote"])? },
+                "space_not_found",
+            )
+
+            // 10. audit with encoded query parameters
+            let aud = run_cli([
+                "audit",
+                "--url", base_url.clone(),
+                "--admin-token-file", admin_file.clone(),
+                "--space", "cli_remote",
+                "--action", "space.create",
+                "--request-id", "req-1",
+                "--outcome", "ok",
+                "--limit", "10",
+            ])?
+            assert aud.contains("space=cli_remote")
+            assert aud.contains("action=space.create")
+            assert aud.contains("requestId=req-1")
+            assert aud.contains("outcome=ok")
+            assert aud.contains("limit=10")
+
+            // 11. gc
+            let gc_out = run_cli(["gc", "--url", base_url.clone(), "--admin-token-file", admin_file.clone()])?
+            assert gc_out.contains("\"evictedBlocks\": 2")
+
+            // 12. session list
+            let s_list = run_cli(["session", "list", "--url", base_url.clone(), "--admin-token-file", admin_file.clone()])?
+            assert s_list.contains("\"sess_1\"")
+
+            // 13. session create
+            let s_create = run_cli(["session", "create", "--url", base_url.clone(), "--admin-token-file", admin_file.clone(), "--ttl-ms", "60000"])?
+            assert s_create.contains("\"id\": \"sess_new\"")
+            assert s_create.contains("\"expiresAt\": 61000")
+
+            // 14. session revoke
+            let s_revoke = run_cli(["session", "revoke", "--url", base_url.clone(), "--admin-token-file", admin_file.clone(), "--id", "sess_new"])?
+            assert s_revoke.contains("\"revoked\": true")
+
+            // 15. Wrong admin token -> 401 unauthorized
+            expect_err(
+                try { run_cli(["overview", "--url", base_url.clone(), "--admin-token-file", bad_admin_file])? },
+                "unauthorized",
+            )
+
+            // 16. 302 redirect is NOT followed -> redirect
+            expect_err(
+                try { run_cli(["overview", "--url", "$base_url/redir", "--admin-token-file", admin_file])? },
+                "redirect",
+            )
+
+            .None
+        } catch {
+            CliError { code, message, .. } => .Some("$code: $message")
+            std.sys.IoError { .. } => .Some("io_error")
+            std.Malformed { .. } => .Some("malformed")
+        }
+
+        if run_err is .Some(_) {
+            let stop_cfg = std.bytes.Bytes.new()
+            push_curl_kv(mut stop_cfg, "request", "GET")
+            push_curl_kv(mut stop_cfg, "url", "$base_url/__stop")
+            let stopped = try {
+                let _ = run_curl(stop_cfg.view_of(), 1024)?
+                true
+            } catch {
+                CliError { .. } => false
+            }
+            let _ = stopped
+        }
+
+        let res = std.sys.Thread.join(move server_thread)
+        if run_err is .Some(msg) {
+            std.r#test.fail_msg("unexpected remote admin test failure: $msg")
+        }
+        assert res.handled == 16
+        assert !res.redirect_followed
+        assert res.protocol_ok
+        assert res.request_id_ok
+        assert res.idem_seen == 2
+    }
+}
+
+priv fn write_executable_script(path: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // 448 == 0o700
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 448)?
+    let write_ok = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(script).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close(move fd)?
+    if !write_ok {
+        fail std.sys.io(.Other { code: 5 }, path)
+    }
+}
+
+test "local --dir mode spawns loopback server subprocess, enforces env, and cleans up" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("folio-admin-local-test")?
+        defer tmp.close_quiet()
+
+        let data_dir = tmp.join("data")?
+        let env_log = tmp.join("env.log")?
+        let token_path_log = tmp.join("token_path.log")?
+        let fake_server = tmp.join("mock-folio-server")?
+        let fail_server = tmp.join("fail-folio-server")?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 {
+                ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }
+                port: 0
+            },
+            std.sys.ListenOptions {
+                reuse_addr: true
+                reuse_port: false
+                backlog: 16
+                v6_only: .None
+            },
+        )?
+        let port_opt: Option<u16> = try {
+            .Some(std.sys.Net.local_port(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(port) = port_opt else {
+            std.sys.Net.close_quiet(move listener)
+            std.r#test.fail_msg("failed to read local_port")
+            return
+        }
+
+        let sb = std.bytes.Bytes.new()
+        sb.push_str("#!/bin/sh\nset -eu\n")
+        sb.push_str("printf 'DIR=%s HOST=%s PORT=%s ADMIN_PORT=%s\\n' \"$$FOLIO_DIR\" \"$$FOLIO_HOST\" \"$$FOLIO_PORT\" \"$${FOLIO_ADMIN_PORT:-unset}\" > \"$env_log\"\n")
+        sb.push_str("printf '%s' \"$$FOLIO_ADMIN_TOKEN_FILE\" > \"$token_path_log\"\n")
+        sb.push_str("trap 'exit 0' TERM INT\n")
+        sb.push_str("printf '{\"event\":\"listening\",\"url\":\"http://127.0.0.1:$port\",\"adminEnabled\":true,\"instanceFingerprint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\\n'\n")
+        sb.push_str("while true; do sleep 1; done\n")
+        let script_ok = try {
+            let script = sb.to_str()?
+            write_executable_script(fake_server, script)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed { .. } => false
+        }
+        let fail_ok = try {
+            let fail_script = "#!/bin/sh\nprintf '{\"error\":\"identity_missing\",\"message\":\"Existing identity required\"}\\n' >&2\nexit 1\n"
+            write_executable_script(fail_server, fail_script)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !script_ok || !fail_ok {
+            std.sys.Net.close_quiet(move listener)
+            std.r#test.fail_msg("failed to write mock server scripts")
+            return
+        }
+
+        let server_arg = MockAdminArg {
+            listener: listener
+            admin_token: ""
+            accept_any_hex64_token: true
+            expected_requests: 2
+        }
+        let server_thread = match std.sys.Thread.spawn(move server_arg, { move a => provide { std.sys.Net.Live } { run_mock_admin_server(move a) } }) {
+            .Ok(t) => t
+            .Err(err) => {
+                std.sys.Net.close_quiet(move err.arg.listener)
+                std.r#test.fail_msg("failed to spawn mock local server thread")
+                return
+            }
+        }
+
+        let run_err: Option<str> = try {
+            // 1. init --dir returns exact { instanceId, instanceFingerprint, ready }
+            let init_out = run_cli(["init", "--dir", data_dir.clone(), "--server-bin", fake_server.clone()])?
+            assert init_out.contains("\"instanceId\": \"inst-1234\"")
+            assert init_out.contains("\"instanceFingerprint\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")
+            assert init_out.contains("\"ready\": true")
+
+            let logged_env = std.sys.Fs.read_text(env_log)?
+            assert logged_env.contains("DIR=$data_dir")
+            assert logged_env.contains("HOST=127.0.0.1")
+            assert logged_env.contains("PORT=0")
+            assert logged_env.contains("ADMIN_PORT=unset")
+
+            // Ephemeral admin token file must be deleted after command finishes
+            let ephemeral_path = std.sys.Fs.read_text(token_path_log)?.trim()
+            assert !ephemeral_path.is_empty()
+            assert !std.sys.Fs.exists(ephemeral_path)?
+
+            // 2. space create --dir via loopback server + --generate-token-out
+            let local_tok_out = tmp.join("local-space.token")?
+            let created = run_cli([
+                "space", "create",
+                "--dir", data_dir.clone(),
+                "--server-bin", fake_server,
+                "--space", "cli_local",
+                "--mode", "hosted",
+                "--max-bytes", "4096",
+                "--generate-token-out", local_tok_out.clone(),
+            ])?
+            assert created.contains("\"space\": \"cli_local\"")
+            assert created.contains("\"tokenFile\":")
+            let tok_val = std.sys.Fs.read_text(local_tok_out)?.trim()
+            assert is_valid_hex64(tok_val)
+
+            // 3. Startup error from local server propagates JSON error code
+            expect_err(
+                try { run_cli(["overview", "--dir", data_dir.clone(), "--server-bin", fail_server])? },
+                "identity_missing",
+            )
+
+            // 4. Missing server binary reports server_binary_not_found
+            expect_err(
+                try { run_cli(["overview", "--dir", data_dir, "--server-bin", "/nonexistent/folio-server-bin"])? },
+                "server_binary_not_found",
+            )
+
+            .None
+        } catch {
+            CliError { code, message, .. } => .Some("$code: $message")
+            std.sys.IoError { .. } => .Some("io_error")
+            std.Malformed { .. } => .Some("malformed")
+        }
+
+        if run_err is .Some(_) {
+            let stop_cfg = std.bytes.Bytes.new()
+            push_curl_kv(mut stop_cfg, "request", "GET")
+            push_curl_kv(mut stop_cfg, "url", "http://127.0.0.1:$port/__stop")
+            let stopped = try {
+                let _ = run_curl(stop_cfg.view_of(), 1024)?
+                true
+            } catch {
+                CliError { .. } => false
+            }
+            let _ = stopped
+        }
+
+        let res = std.sys.Thread.join(move server_thread)
+        if run_err is .Some(msg) {
+            std.r#test.fail_msg("unexpected local --dir test failure: $msg")
+        }
+        assert res.handled == 2
+        assert res.protocol_ok
+        assert res.request_id_ok
+    }
+}
+
+test "run() writes pretty JSON to stdout on success and error JSON to stderr on failure" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let rc_ok = run(["--help"])
+            assert rc_ok == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"usage\"")
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+
+            let rc_err = run(["space", "list", "--admin-token", "secret"])
+            assert rc_err == 1
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            let err_out = std.sys.Stdio.Capture.stderr_text()?
+            assert err_out.contains("\"error\":\"secret_cli_arg_forbidden\"")
+            assert !err_out.contains("secret\"")
+        }
+    }
+}

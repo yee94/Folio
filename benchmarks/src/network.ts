@@ -1,3 +1,4 @@
+import { startServer } from '../../integration/native-server.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -119,126 +120,33 @@ async function loadCryptoBridge(): Promise<CryptoBridge> {
   };
 }
 
-interface TransportServer {
-  mode: 'real' | 'fallback';
-  baseUrl: string;
-  createSpace(space: string, token: string): Promise<void>;
-  stop(): void;
-}
-
-async function startBenchmarkServer(): Promise<TransportServer> {
-  const repoRoot = resolve(import.meta.dir, '../..');
-  const serverPath = resolve(repoRoot, 'server/index.ts');
-  if (existsSync(serverPath)) {
-    try {
-      const mod = await import(serverPath);
-      if (typeof mod.startServer === 'function') {
-        const dataDir = mkdtempSync(join(tmpdir(), 'folio-bench-srv-'));
-        const adminToken = `folio_bench_admin_${randomBytes(12).toString('hex')}`;
-        const handle = mod.startServer({
-          dir: dataDir,
-          host: '127.0.0.1',
-          port: 0,
-          adminToken,
-          sweepIntervalMs: 0,
+async function startBenchmarkServer() {
+  const root = mkdtempSync(join(tmpdir(), 'folio-bench-srv-'));
+  const adminToken = randomBytes(32).toString('hex');
+  try {
+    const handle = await startServer({dir: join(root, 'data'), adminToken});
+    return {
+      baseUrl: handle.url,
+      async createSpace(space: string, token: string) {
+        const response = await fetch(`${handle.url}/v1/spaces`, {
+          method: 'POST',
+          headers: {Authorization: `Bearer ${adminToken}`, 'content-type': 'application/json'},
+          body: JSON.stringify({space, tokenHash: sha256Hex(token), mode: 'hosted', maxBytes: 256 * 1024 * 1024}),
         });
-        return {
-          mode: 'real',
-          baseUrl: handle.url,
-          async createSpace(space: string, token: string): Promise<void> {
-            const res = await fetch(`${handle.url}/v1/spaces`, {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${adminToken}`,
-                'content-type': 'application/json',
-              },
-              body: JSON.stringify({
-                space,
-                tokenHash: sha256Hex(token),
-                mode: 'hosted',
-                maxBytes: 256 * 1024 * 1024,
-              }),
-            });
-            if (!res.ok) {
-              throw new Error(`createSpace(${space}) failed: ${res.status} ${await res.text()}`);
-            }
-          },
-          stop(): void {
-            try {
-              handle.stop();
-            } finally {
-              rmSync(dataDir, { recursive: true, force: true });
-            }
-          },
-        };
-      }
-    } catch {
-      // Fall through to contract-compatible loopback server
-    }
+        if (!response.ok) throw Error(`createSpace failed: ${response.status}`);
+        await response.arrayBuffer();
+      },
+      async stop() {
+        await handle.stop();
+        rmSync(root, {recursive:true,force:true});
+      },
+    };
+  } catch(error) {
+    rmSync(root, {recursive:true,force:true});
+    throw error;
   }
-
-  const spaces = new Map<
-    string,
-    { token: string; blocks: Map<string, { kind: string; bytes: Uint8Array }> }
-  >();
-  const server = Bun.serve({
-    hostname: '127.0.0.1',
-    port: 0,
-    async fetch(req) {
-      const url = new URL(req.url);
-      const m = url.pathname.match(/^\/v1\/spaces\/([A-Za-z0-9_-]{1,96})\/blocks(?:\/([a-f0-9]{64}))?$/);
-      if (!m) return Response.json({ error: 'not_found' }, { status: 404 });
-      const spaceName = m[1]!;
-      const blockId = m[2];
-      const sp = spaces.get(spaceName);
-      if (!sp || req.headers.get('authorization') !== `Bearer ${sp.token}`) {
-        return Response.json({ error: 'unauthorized' }, { status: 401 });
-      }
-      if (!blockId && req.method === 'GET') {
-        const blocks = [...sp.blocks.entries()].map(([id, entry]) => ({
-          id,
-          kind: entry.kind,
-          size: entry.bytes.byteLength,
-        }));
-        return Response.json({ blocks });
-      }
-      if (blockId && req.method === 'PUT') {
-        const buf = new Uint8Array(await req.arrayBuffer());
-        const kind = req.headers.get('x-folio-kind') ?? 'journal';
-        sp.blocks.set(blockId, { kind, bytes: buf });
-        return Response.json({ ok: true, id: blockId, size: buf.byteLength }, { status: 201 });
-      }
-      if (blockId && req.method === 'GET') {
-        const entry = sp.blocks.get(blockId);
-        if (!entry) return Response.json({ error: 'not_found' }, { status: 404 });
-        return new Response(entry.bytes, {
-          headers: { 'content-type': 'application/octet-stream', 'x-folio-kind': entry.kind },
-        });
-      }
-      return Response.json({ error: 'not_found' }, { status: 404 });
-    },
-  });
-
-  return {
-    mode: 'fallback',
-    baseUrl: `http://127.0.0.1:${server.port}`,
-    async createSpace(space: string, token: string): Promise<void> {
-      spaces.set(space, { token, blocks: new Map() });
-    },
-    stop(): void {
-      server.stop(true);
-    },
-  };
 }
 
-/**
- * Runs real loopback HTTP measurements against the Folio v1 block-store HTTP contract.
- * Automatically uses the actual `server/index.ts` (SQLite + disk persistence + auth)
- * and `crypto/index.ts` (AEAD + Ed25519 signing/verification) when present in the repo,
- * falling back to an in-memory contract server only if unavailable.
- *
- * Always tears down the ephemeral loopback server and temp storage in finally.
- */
 export async function runNetworkEfficiencyMeasurements(options?: {
   diskFsyncWriteBytesPerSec?: number;
   rounds?: number;
@@ -247,7 +155,7 @@ export async function runNetworkEfficiencyMeasurements(options?: {
   const cryptoBridge = await loadCryptoBridge();
   const srv = await startBenchmarkServer();
   const transportMode: NetworkEfficiencyMeasurement['transportMode'] =
-    srv.mode === 'real' && cryptoBridge.mode === 'real'
+    cryptoBridge.mode === 'real'
       ? 'real-folio-server+crypto'
       : 'fallback-contract-loopback';
 
@@ -604,7 +512,7 @@ export async function runNetworkEfficiencyMeasurements(options?: {
       });
     }
   } finally {
-    srv.stop();
+    await srv.stop();
   }
 
   return results;

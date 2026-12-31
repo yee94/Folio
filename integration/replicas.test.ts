@@ -14,11 +14,11 @@ import { Replica, generateIdentity, generateKey, type Adapter } from "../sdk";
 import { directory, sync } from "../sdk/sync";
 import { SQLiteAdapter } from "../adapters/sqlite";
 import { MarkdownAdapter } from "../adapters/markdown";
-import { startServer } from "../server";
+import { startServer } from "./native-server";
 import { digest } from "../sdk/wire";
 import { remote } from "../sdk/sync";
 
-const cleanup: (() => void)[] = [];
+const cleanup: (() => void | Promise<void>)[] = [];
 test("interrupt a signed snapshot download, restart and reuse only verified chunks", async () => {
   const { root, create, notes, exchange } = setup();
   const body = randomBytes(2200000).toString("base64");
@@ -51,8 +51,8 @@ test("interrupt a signed snapshot download, restart and reuse only verified chun
     true,
   );
 }, 30000);
-afterEach(() => {
-  while (cleanup.length) cleanup.pop()!();
+afterEach(async () => {
+  while (cleanup.length) await cleanup.pop()!();
 });
 function setup() {
   const root = mkdtempSync(join(tmpdir(), "folio-qa-"));
@@ -230,7 +230,7 @@ test("Hosted HTTP: authenticated upload, stop both sender and server, restart, f
   const adminToken = generateKey(),
     token = generateKey(),
     dir = join(root, "relay");
-  let server = startServer({ dir, port: 0, host: "127.0.0.1", adminToken });
+  let server = await startServer({ dir, adminToken });
   cleanup.push(() => server.stop());
   const res = await fetch(`${server.url}/v1/spaces`, {
     method: "POST",
@@ -255,8 +255,8 @@ test("Hosted HTTP: authenticated upload, stop both sender and server, restart, f
   });
   expect(result.sent).toBe(1);
   a.close();
-  server.stop();
-  server = startServer({ dir, port: 0, host: "127.0.0.1", adminToken });
+  await server.stop();
+  server = await startServer({ dir, adminToken });
   await expect(
     remote(server.url, "qa", generateKey()).list(),
   ).rejects.toThrow();

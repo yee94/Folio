@@ -1,0 +1,631 @@
+namespace fadmin
+
+priv const MAX_ADMIN_TOKEN_STDIN_BYTES: u64 = 65_536
+
+priv struct TokenResolution {
+    token_hash: Option<str>
+    token_out: Option<str>
+    created_file: bool
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let removed = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = removed
+}
+
+priv fn build_usage_json() -> str {
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.key("usage")
+    w.begin_array()
+    w.str("folio-admin init --dir <dir> [--server-bin <path>]")
+    w.str("folio-admin overview (--dir <dir> | --url <url> (--admin-token-file <path> | --admin-token-stdin))")
+    w.str("folio-admin space create --space <id> --mode <hosted|journal|peer> --max-bytes <n> (--token-hash <hex> | --token-hash-file <path> | --generate-token-out <file>) [--retention-ms <ms>] [--max-batch-bytes <n>] [--tenant <id>] [--idempotency-key <key>]")
+    w.str("folio-admin space list")
+    w.str("folio-admin space get --space <id>")
+    w.str("folio-admin space update --space <id> [--mode <hosted|journal|peer>] [--max-bytes <n>] [--status <active|suspended>] [--retention-ms <ms>] [--max-batch-bytes <n>] [--token-hash <hex> | --token-hash-file <path> | --generate-token-out <file>] [--expected-policy-version <n>] [--purge] [--idempotency-key <key>]")
+    w.str("folio-admin space delete --space <id>")
+    w.str("folio-admin space purge --space <id> [--filter <all|disallowed|expired>]")
+    w.str("folio-admin audit [--space <id>] [--action <name>] [--request-id <id>] [--outcome <ok|denied|error>] [--limit <n>]")
+    w.str("folio-admin gc")
+    w.str("folio-admin session list")
+    w.str("folio-admin session create [--ttl-ms <ms>]")
+    w.str("folio-admin session revoke --id <session-id>")
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn resolve_admin_token(flags: Map<str, FlagValue>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let from_stdin = get_bool_flag(flags, "admin-token-stdin")?
+    if from_stdin {
+        let raw_bytes = try {
+            std.sys.Stdio.read_all_bytes(MAX_ADMIN_TOKEN_STDIN_BYTES)?
+        } catch {
+            std.sys.IoError { .. } => fail cli_err("admin_token_unreadable", "Failed to read admin token from stdin")
+        }
+        let raw_text = try {
+            raw_bytes.to_str()?
+        } catch {
+            std.Malformed { .. } => fail cli_err("invalid_admin_token", "Admin token on stdin is not valid UTF-8")
+        }
+        let token = raw_text.trim()
+        if token.is_empty() {
+            fail cli_err("missing_admin_token", "Empty admin token on stdin")
+        }
+        if has_ctl_or_space(token) {
+            fail cli_err("invalid_admin_token", "Admin token contains invalid whitespace or control characters")
+        }
+        return token
+    }
+
+    let file_opt: Option<str> = match get_str_flag(flags, "admin-token-file")? {
+        .Some(p) => .Some(p)
+        .None => std.sys.Env.var_non_empty("FOLIO_ADMIN_TOKEN_FILE")
+    }
+    let .Some(file_path) = file_opt else {
+        fail cli_err(
+            "missing_admin_token",
+            "Provide --admin-token-file, FOLIO_ADMIN_TOKEN_FILE, or --admin-token-stdin",
+        )
+    }
+    let content = try {
+        std.sys.Fs.read_text(file_path)?
+    } catch {
+        std.sys.IoError { .. } => fail cli_err("admin_token_unreadable", "Failed to read admin token file: $file_path")
+        std.Malformed { .. } => fail cli_err("invalid_admin_token", "Admin token file is not valid UTF-8: $file_path")
+    }
+    let token = content.trim()
+    if token.is_empty() {
+        fail cli_err("missing_admin_token", "Admin token file is empty")
+    }
+    if has_ctl_or_space(token) {
+        fail cli_err("invalid_admin_token", "Admin token contains invalid whitespace or control characters")
+    }
+    token
+}
+
+priv fn write_exclusive_secret_file(path: str, content: str) needs { std.sys.Fs } fails { CliError } {
+    // 384 == 0o600 (owner read/write only), CreateNew == O_CREAT | O_EXCL
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Exists {
+                fail cli_err("token_file_exists", "Refusing to overwrite existing token file: $path")
+            }
+            fail cli_err("token_file_write_failed", "Failed to create token file: $path")
+        }
+    }
+    let write_ok = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let close_ok = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok || !close_ok {
+        remove_file_quiet(path)
+        fail cli_err("token_file_write_failed", "Failed to write token file: $path")
+    }
+}
+
+priv fn resolve_token_hash(flags: Map<str, FlagValue>, required: bool) -> TokenResolution needs { std.sys.Fs, std.sys.Random } fails { CliError } {
+    let direct_hash = get_str_flag(flags, "token-hash")?
+    let hash_file = get_str_flag(flags, "token-hash-file")?
+    let gen_out = get_str_flag(flags, "generate-token-out")?
+
+    let count: u64 = 0
+    if direct_hash.is_some() { count += 1 }
+    if hash_file.is_some() { count += 1 }
+    if gen_out.is_some() { count += 1 }
+    if count > 1 {
+        fail cli_err(
+            "conflicting_flags",
+            "Specify only one of --token-hash, --token-hash-file, or --generate-token-out",
+        )
+    }
+
+    if direct_hash is .Some(h) {
+        if !is_valid_hex64(h) {
+            fail cli_err("invalid_token_hash", "--token-hash must be 64 lowercase hex chars")
+        }
+        return TokenResolution { token_hash: .Some(h), token_out: .None, created_file: false }
+    }
+    if hash_file is .Some(path) {
+        let raw = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => fail cli_err("token_hash_file_unreadable", "Failed to read token hash file: $path")
+            std.Malformed { .. } => fail cli_err("invalid_token_hash", "Token hash file is not valid UTF-8: $path")
+        }
+        let h = raw.trim()
+        if !is_valid_hex64(h) {
+            fail cli_err("invalid_token_hash", "Token hash file must contain 64 lowercase hex chars")
+        }
+        return TokenResolution { token_hash: .Some(h), token_out: .None, created_file: false }
+    }
+    if gen_out is .Some(out_path) {
+        let token = random_hex32()?
+        write_exclusive_secret_file(out_path, "$token\n")?
+        let hash = sha256_str_hex(token)
+        return TokenResolution { token_hash: .Some(hash), token_out: .Some(out_path), created_file: true }
+    }
+    if required {
+        fail cli_err("missing_token_hash", "Provide --token-hash, --token-hash-file, or --generate-token-out")
+    }
+    TokenResolution { token_hash: .None, token_out: .None, created_file: false }
+}
+
+priv fn cleanup_generated_token_on_err(res: TokenResolution) needs { std.sys.Fs } {
+    if res.created_file {
+        if res.token_out is .Some(path) {
+            remove_file_quiet(path)
+        }
+    }
+}
+
+priv fn inject_token_file(raw_json: str, token_file: str) -> str fails { CliError } {
+    let doc = try {
+        std.json.Doc.parse(raw_json)?
+    } catch {
+        std.json.Bad { .. } => fail cli_err("invalid_response", "Server response is not valid JSON")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail cli_err("invalid_response", "Server response is not a JSON object")
+    }
+    let w = std.json.Writer.with_capacity(raw_json.len() + token_file.len() + 32)
+    w.begin_object()
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        let key = f.key_str()
+        if key == "tokenFile" { continue }
+        let val_json = f.value.encode()
+        try {
+            w.field_raw(key, val_json)?
+        } catch {
+            std.json.Bad { .. } => fail cli_err("invalid_response", "Failed to encode server response field")
+        }
+    }
+    w.field_str("tokenFile", token_file)
+    w.end_object()
+    w.finish()
+}
+
+priv fn extract_init_json(overview_json: str) -> str fails { CliError } {
+    let doc = try {
+        std.json.Doc.parse(overview_json)?
+    } catch {
+        std.json.Bad { .. } => fail cli_err("invalid_response", "Overview response is not valid JSON")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail cli_err("invalid_response", "Overview response is not a JSON object")
+    }
+    let instance_id = match root.get("instanceId") {
+        .Some(n) => n.as_str() ?? ""
+        .None => ""
+    }
+    let fingerprint = match root.get("instanceFingerprint") {
+        .Some(n) => n.as_str() ?? ""
+        .None => ""
+    }
+    let ready = match root.get("ready") {
+        .Some(n) => n.as_bool() ?? true
+        .None => true
+    }
+    if instance_id.is_empty() || fingerprint.is_empty() {
+        fail cli_err("invalid_response", "Overview response missing instanceId or instanceFingerprint")
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("instanceId", instance_id)
+    w.field_str("instanceFingerprint", fingerprint)
+    w.field_bool("ready", ready)
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_audit_path(flags: Map<str, FlagValue>) -> str fails { CliError } {
+    let qs = ""
+    if get_str_flag(flags, "space")? is .Some(v) {
+        std.url.push_query(mut qs, "space", v)
+    }
+    if get_str_flag(flags, "action")? is .Some(v) {
+        std.url.push_query(mut qs, "action", v)
+    }
+    if get_str_flag(flags, "request-id")? is .Some(v) {
+        std.url.push_query(mut qs, "requestId", v)
+    }
+    if get_str_flag(flags, "outcome")? is .Some(v) {
+        std.url.push_query(mut qs, "outcome", v)
+    }
+    if get_u64_flag(flags, "limit")? is .Some(n) {
+        std.url.push_query(mut qs, "limit", "$n")
+    }
+    if qs.is_empty() {
+        "/v1/admin/audit"
+    } else {
+        "/v1/admin/audit?$qs"
+    }
+}
+
+priv fn build_create_payload(
+    space: str,
+    token_hash: str,
+    mode: str,
+    max_bytes: u64,
+    retention_ms: Option<u64>,
+    max_batch_bytes: Option<u64>,
+    tenant: Option<str>,
+) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("space", space)
+    w.field_str("tokenHash", token_hash)
+    w.field_str("mode", mode)
+    w.field_u64("maxBytes", max_bytes)
+    if retention_ms is .Some(v) {
+        w.field_u64("retentionMs", v)
+    }
+    if max_batch_bytes is .Some(v) {
+        w.field_u64("maxBatchBytes", v)
+    }
+    if tenant is .Some(v) {
+        w.field_str("tenant", v)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_update_payload(
+    mode: Option<str>,
+    max_bytes: Option<u64>,
+    retention_ms: Option<u64>,
+    max_batch_bytes: Option<u64>,
+    status: Option<str>,
+    token_hash: Option<str>,
+    expected_policy_version: Option<u64>,
+    purge: bool,
+) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    if mode is .Some(v) {
+        w.field_str("mode", v)
+    }
+    if max_bytes is .Some(v) {
+        w.field_u64("maxBytes", v)
+    }
+    if retention_ms is .Some(v) {
+        w.field_u64("retentionMs", v)
+    }
+    if max_batch_bytes is .Some(v) {
+        w.field_u64("maxBatchBytes", v)
+    }
+    if status is .Some(v) {
+        w.field_str("status", v)
+    }
+    if token_hash is .Some(v) {
+        w.field_str("tokenHash", v)
+    }
+    if expected_policy_version is .Some(v) {
+        w.field_u64("expectedPolicyVersion", v)
+    }
+    if purge {
+        w.field_bool("purge", true)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_purge_payload(filter: str) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_str("filter", filter)
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_session_create_payload(ttl_ms: Option<u64>) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    if ttl_ms is .Some(v) {
+        w.field_u64("ttlMs", v)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn require_space_flag(flags: Map<str, FlagValue>) -> str fails { CliError } {
+    let .Some(space) = get_str_flag(flags, "space")? else {
+        fail cli_err("missing_space", "--space is required")
+    }
+    if !is_valid_space_id(space) {
+        fail cli_err("invalid_space", "space must match ^[A-Za-z0-9_-]{1,96}$")
+    }
+    space
+}
+
+priv fn execute_admin_command(
+    cmd: str,
+    sub: str,
+    flags: Map<str, FlagValue>,
+    target: RemoteTarget,
+    idem_key: Option<str>,
+    allow_init: bool,
+) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { CliError } {
+    if cmd == "init" {
+        if !allow_init {
+            fail cli_err("unknown_command", "init requires --dir <dir> (or FOLIO_DIR); it is not a remote HTTP command")
+        }
+        let overview = call_remote(target, HttpCall { method: "GET", path: "/v1/admin/overview", body: .None, idem_key: .None })?
+        return extract_init_json(overview)?
+    }
+    if cmd == "overview" {
+        return call_remote(target, HttpCall { method: "GET", path: "/v1/admin/overview", body: .None, idem_key: .None })?
+    }
+    if cmd == "gc" {
+        return call_remote(target, HttpCall { method: "POST", path: "/v1/admin/gc", body: .Some("{}"), idem_key: .None })?
+    }
+    if cmd == "audit" {
+        let path = build_audit_path(flags)?
+        return call_remote(target, HttpCall { method: "GET", path: path, body: .None, idem_key: .None })?
+    }
+    if cmd == "space" {
+        if sub == "list" {
+            return call_remote(target, HttpCall { method: "GET", path: "/v1/spaces", body: .None, idem_key: .None })?
+        }
+        if sub == "get" {
+            let space = require_space_flag(flags)?
+            return call_remote(target, HttpCall { method: "GET", path: "/v1/spaces/$space", body: .None, idem_key: .None })?
+        }
+        if sub == "create" {
+            let space_opt = get_str_flag(flags, "space")?
+            let mode_opt = get_str_flag(flags, "mode")?
+            let max_bytes_opt = get_u64_flag(flags, "max-bytes")?
+            let .Some(space) = space_opt else {
+                fail cli_err("missing_arguments", "--space, --mode, and --max-bytes are required")
+            }
+            let .Some(mode) = mode_opt else {
+                fail cli_err("missing_arguments", "--space, --mode, and --max-bytes are required")
+            }
+            let .Some(max_bytes) = max_bytes_opt else {
+                fail cli_err("missing_arguments", "--space, --mode, and --max-bytes are required")
+            }
+            if !is_valid_space_id(space) {
+                fail cli_err("invalid_space", "space must match ^[A-Za-z0-9_-]{1,96}$")
+            }
+            if !is_valid_mode(mode) {
+                fail cli_err("invalid_mode", "--mode must be 'hosted', 'journal', or 'peer'")
+            }
+            let retention_ms = get_u64_flag(flags, "retention-ms")?
+            let max_batch_bytes = get_u64_flag(flags, "max-batch-bytes")?
+            let tenant = get_str_flag(flags, "tenant")?
+            let tok_res = resolve_token_hash(flags, true)?
+            let .Some(token_hash) = tok_res.token_hash else {
+                fail cli_err("missing_token_hash", "Provide --token-hash, --token-hash-file, or --generate-token-out")
+            }
+            let payload = build_create_payload(
+                space,
+                token_hash,
+                mode,
+                max_bytes,
+                retention_ms,
+                max_batch_bytes,
+                tenant,
+            )
+            let req = HttpCall {
+                method: "POST"
+                path: "/v1/spaces"
+                body: .Some(payload)
+                idem_key: idem_key.clone()
+            }
+            let raw = try {
+                call_remote(target, req)?
+            } catch {
+                CliError { status, code, message } => {
+                    cleanup_generated_token_on_err(tok_res)
+                    fail CliError { status: status, code: code, message: message }
+                }
+            }
+            if tok_res.token_out is .Some(out_path) {
+                return inject_token_file(raw, out_path)?
+            }
+            return raw
+        }
+        if sub == "update" {
+            let space = require_space_flag(flags)?
+            let mode = get_str_flag(flags, "mode")?
+            if mode is .Some(m) {
+                if !is_valid_mode(m) {
+                    fail cli_err("invalid_mode", "--mode must be 'hosted', 'journal', or 'peer'")
+                }
+            }
+            let status = get_str_flag(flags, "status")?
+            if status is .Some(st) {
+                if !is_valid_status(st) {
+                    fail cli_err("invalid_status", "--status must be 'active' or 'suspended'")
+                }
+            }
+            let max_bytes = get_u64_flag(flags, "max-bytes")?
+            let retention_ms = get_u64_flag(flags, "retention-ms")?
+            let max_batch_bytes = get_u64_flag(flags, "max-batch-bytes")?
+            let expected_pv = get_u64_flag(flags, "expected-policy-version")?
+            let purge = get_bool_flag(flags, "purge")?
+            let tok_res = resolve_token_hash(flags, false)?
+            let payload = build_update_payload(
+                mode,
+                max_bytes,
+                retention_ms,
+                max_batch_bytes,
+                status,
+                tok_res.token_hash,
+                expected_pv,
+                purge,
+            )
+            let req = HttpCall {
+                method: "PATCH"
+                path: "/v1/spaces/$space"
+                body: .Some(payload)
+                idem_key: idem_key.clone()
+            }
+            let raw = try {
+                call_remote(target, req)?
+            } catch {
+                CliError { status, code, message } => {
+                    cleanup_generated_token_on_err(tok_res)
+                    fail CliError { status: status, code: code, message: message }
+                }
+            }
+            if tok_res.token_out is .Some(out_path) {
+                return inject_token_file(raw, out_path)?
+            }
+            return raw
+        }
+        if sub == "delete" {
+            let space = require_space_flag(flags)?
+            return call_remote(target, HttpCall { method: "DELETE", path: "/v1/spaces/$space", body: .None, idem_key: .None })?
+        }
+        if sub == "purge" {
+            let space = require_space_flag(flags)?
+            let filter = get_str_flag(flags, "filter")? ?? "all"
+            if !is_valid_filter(filter) {
+                fail cli_err("invalid_filter", "filter must be 'all', 'disallowed', or 'expired'")
+            }
+            let payload = build_purge_payload(filter)
+            return call_remote(target, HttpCall { method: "POST", path: "/v1/spaces/$space/purge", body: .Some(payload), idem_key: .None })?
+        }
+    }
+    if cmd == "session" {
+        if sub == "list" {
+            return call_remote(target, HttpCall { method: "GET", path: "/v1/admin/sessions", body: .None, idem_key: .None })?
+        }
+        if sub == "create" {
+            let ttl_ms = get_u64_flag(flags, "ttl-ms")?
+            let payload = build_session_create_payload(ttl_ms)
+            return call_remote(target, HttpCall { method: "POST", path: "/v1/admin/sessions", body: .Some(payload), idem_key: .None })?
+        }
+        if sub == "revoke" {
+            let .Some(session_id) = get_str_flag(flags, "id")? else {
+                fail cli_err("missing_session_id", "--id is required")
+            }
+            if !is_valid_session_id(session_id) {
+                fail cli_err("invalid_session_id", "session id must match ^[A-Za-z0-9_-]{1,128}$")
+            }
+            return call_remote(target, HttpCall { method: "DELETE", path: "/v1/admin/sessions/$session_id", body: .None, idem_key: .None })?
+        }
+    }
+    let full_cmd = if sub.is_empty() { cmd.clone() } else { "$cmd $sub" }
+    fail cli_err("unknown_command", "Unknown command: $full_cmd")
+}
+
+priv fn validate_command_known(positionals: Vec<str>, is_local: bool) fails { CliError } {
+    let cmd = if positionals.len() > 0 { positionals[0].clone() } else { "" }
+    let sub = if positionals.len() > 1 { positionals[1].clone() } else { "" }
+    if cmd == "init" {
+        if !is_local || positionals.len() != 1 {
+            fail cli_err("unknown_command", "Unknown command: ${std.text.join(positionals, " ")}")
+        }
+        return
+    }
+    if cmd == "overview" || cmd == "gc" || cmd == "audit" {
+        if positionals.len() != 1 {
+            fail cli_err("unknown_command", "Unknown command: ${std.text.join(positionals, " ")}")
+        }
+        return
+    }
+    if cmd == "space" && positionals.len() == 2 {
+        if sub == "list" || sub == "get" || sub == "create" || sub == "update" || sub == "delete" || sub == "purge" {
+            return
+        }
+    }
+    if cmd == "session" && positionals.len() == 2 {
+        if sub == "list" || sub == "create" || sub == "revoke" {
+            return
+        }
+    }
+    fail cli_err("unknown_command", "Unknown command: ${std.text.join(positionals, " ")}")
+}
+
+priv fn pretty_json(raw: str) -> str {
+    try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => raw.clone()
+    }
+}
+
+priv fn encode_error_json(err: CliError) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("error", err.code)
+    w.field_str("message", err.message)
+    w.end_object()
+    w.finish()
+}
+
+pub fn run_cli(argv: Vec<str>) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } fails { CliError } {
+    let parsed = parse_args(argv)?
+    let cmd = if parsed.positionals.len() > 0 { parsed.positionals[0].clone() } else { "" }
+    let sub = if parsed.positionals.len() > 1 { parsed.positionals[1].clone() } else { "" }
+    let want_help = get_bool_flag(parsed.flags, "help")?
+
+    if cmd.is_empty() || cmd == "help" || want_help {
+        return pretty_json(build_usage_json())
+    }
+
+    let url_opt = get_str_flag(parsed.flags, "url")?
+    let idem_key = get_str_flag(parsed.flags, "idempotency-key")?
+
+    // Remote HTTP Admin API mode
+    if url_opt is .Some(url) {
+        validate_command_known(parsed.positionals, false)?
+        let admin_token = resolve_admin_token(parsed.flags)?
+        let target = RemoteTarget { base_url: url, admin_token: admin_token }
+        let raw = execute_admin_command(cmd, sub, parsed.flags, target, idem_key, false)?
+        return pretty_json(raw)
+    }
+
+    // Local direct storage admin mode (--dir or FOLIO_DIR) via ephemeral loopback folio-server
+    let dir_opt: Option<str> = match get_str_flag(parsed.flags, "dir")? {
+        .Some(d) => .Some(d)
+        .None => std.sys.Env.var_non_empty("FOLIO_DIR")
+    }
+    let .Some(dir) = dir_opt else {
+        fail cli_err("missing_target", "Specify --dir <dir> (or FOLIO_DIR) or --url <url>")
+    }
+    validate_command_known(parsed.positionals, true)?
+    let server_bin = get_str_flag(parsed.flags, "server-bin")?
+    let raw = run_with_local_server(dir, server_bin, cmd, sub, parsed.flags, idem_key)?
+    pretty_json(raw)
+}
+
+pub fn run(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let result: Result<str, CliError> = try { run_cli(argv)? }
+    match move result {
+        .Ok(output) => {
+            std.sys.Stdio.write_out("$output\n") ?? return 1
+            0
+        }
+        .Err(err) => {
+            let line = encode_error_json(err)
+            std.sys.Stdio.write_err_bytes("$line\n") ?? return 1
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run(std.os.args()) }
+}

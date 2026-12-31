@@ -3,7 +3,7 @@ name: folio
 services:
   folio:
     # Pin an explicit version tag or @sha256 digest in production; never rely on :latest.
-    image: ${FOLIO_IMAGE:-ghcr.io/yee94/folio-server:0.1.0-rc.3}
+    image: ${FOLIO_IMAGE:-ghcr.io/yee94/folio-server:0.1.0-rc.4}
     restart: unless-stopped
     init: true
     # Publish sync port on loopback only by default.
@@ -25,7 +25,7 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "bun", "/app/deploy/healthcheck.ts"]
+      test: ["CMD", "curl", "-qfsS", "--max-time", "3", "http://127.0.0.1:8080/readyz"]
       interval: 15s
       timeout: 4s
       start_period: 5s
