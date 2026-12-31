@@ -74,6 +74,19 @@ jobs:
             *) echo "unsupported desktop target ${platform}-${arch}" >&2; exit 1 ;;
           esac
           tar -czf "dist/folio-sdk-native-${platform}-${arch}.tar.gz" -C "build/bindings/desktop" "$target"
+      - if: runner.os == 'macOS'
+        name: Package Intel Mac SDK and verify architecture
+        run: |
+          bash bindings/scripts/package-desktop.sh macos-x64
+          lipo -verify_arch x86_64 build/bindings/desktop/macos-x64/lib/libfolio.dylib
+          tar -czf dist/folio-sdk-native-darwin-x86_64.tar.gz -C build/bindings/desktop macos-x64
+      - if: runner.os == 'Linux'
+        name: Verify standalone Bun replication binding
+        run: |
+          tar -czf dist/folio-sdk-bun.tar.gz sdk/replication.ts core/index.ts core/types.ts package.json CONTRACT.md
+          mkdir "$RUNNER_TEMP/folio-bun"
+          tar -xzf dist/folio-sdk-bun.tar.gz -C "$RUNNER_TEMP/folio-bun"
+          FOLIO_LIB_PATH="$PWD/build/libfolio.so" bun -e 'const sdk = await import(process.env.RUNNER_TEMP + "/folio-bun/sdk/replication.ts"); sdk.openReplica({scope:"standalone"}).close()'
       - if: runner.os == 'Linux'
         name: Build Android arm64 SDK and verify Kotlin against packaged classes
         run: |
@@ -171,6 +184,22 @@ jobs:
       - run: docker compose -f deploy/compose.yaml -f deploy/compose.admin.yaml config -q
       - run: docker build -f deploy/Dockerfile --build-arg FOLIO_REVISION="$GITHUB_SHA" -t folio-server:ci .
       - run: FOLIO_IMAGE=folio-server:ci FOLIO_SKIP_BUILD=1 bash deploy/smoke.sh
+      - if: runner.arch == 'ARM64'
+        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211
+      - if: runner.arch == 'ARM64'
+        name: Build and run native ARM64 SDK
+        run: |
+          bash bindings/scripts/package-desktop.sh linux-arm64
+          cp build/bindings/desktop/linux-arm64/lib/libfolio.so build/libfolio.so
+          clang -std=c11 -Icore -Ibindings/c bindings/c/folio_consumer.c bindings/c/folio_test.c -Lbuild -lfolio -lpthread -o build/folio-test
+          LD_LIBRARY_PATH="$PWD/build" build/folio-test
+          tar -czf folio-sdk-native-linux-aarch64.tar.gz -C build/bindings/desktop linux-arm64
+      - if: runner.arch == 'ARM64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-linux-arm64
+          path: folio-sdk-native-linux-aarch64.tar.gz
+          if-no-files-found: error
       - if: inputs.candidate || inputs.release
         run: docker save folio-server:ci | gzip > "folio-server-$(uname -m).tar.gz"
       - if: inputs.candidate || inputs.release
@@ -267,6 +296,7 @@ jobs:
           done
           for pkg in folio-linux-x86_64.tar.gz folio-darwin-arm64.tar.gz folio-windows-x64.tar.gz \
                      folio-sdk-native-linux-x86_64.tar.gz folio-sdk-native-darwin-arm64.tar.gz folio-sdk-native-windows-x86_64.tar.gz \
+                     folio-sdk-bun.tar.gz folio-sdk-native-darwin-x86_64.tar.gz folio-sdk-native-linux-aarch64.tar.gz \
                      folio-server-x86_64.tar.gz folio-server-aarch64.tar.gz; do
             test -s "$pkg"
           done
