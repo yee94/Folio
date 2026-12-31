@@ -145,6 +145,10 @@ priv fn push_curl_quoted(mut out: std.bytes.Bytes, value: str) {
 }
 
 priv fn push_curl_kv(mut out: std.bytes.Bytes, key: str, value: str) {
+    if key == "url" {
+        let parsed = std.url.parse(value) ?? return
+        if is_loopback_host(parsed.host) { out.push_str("noproxy = \"*\"\n") }
+    }
     out.push_str(key)
     out.push_str(" = ")
     push_curl_quoted(mut out, value)
