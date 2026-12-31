@@ -1,5 +1,7 @@
 # Folio v1 integration contract
 
+The proposed [embedded replication spec](specs/006-embedded-replication.md) covers incremental transactions and host-managed exchange. Its new interfaces are pending implementation.
+
 The embedded reducer uses Blood 0.0.28. The desktop TypeScript SDK starts the native file and SQLite executables. See [Space API](sdk/index.ts), [C ABI](core/folio.h) and [server contract](server/README.md) for the versioned boundaries. Keep credentials and private configuration outside the repository.
 
 ## Data
