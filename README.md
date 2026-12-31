@@ -6,13 +6,17 @@
 
 [下载](https://github.com/yee94/Folio/releases) · [底层 SDK](#底层-sdk) · [性能实测](#性能实测) · [包大小](#包大小) · [Markdown](#markdown) · [SQLite](#sqlite)
 
-![Blood 编写的 Folio Core SDK 提供合并、版本向量和事务。Markdown 和 SQLite 是上层适配器的使用示例，自定义业务数据可通过 C ABI、Swift 或 Kotlin 接入同一核心。](assets/folio-architecture.webp)
+![旅行日记应用在笔记本、手机和台式机上分别嵌入 Folio SDK，同步同一篇日记和收藏状态。](assets/folio-devices.webp)
+
+在笔记本上离线修改一篇日记，在手机上收藏它。联网后，应用交换改动，各端的 Folio SDK 将正文和收藏状态合并到本地副本。
 
 ## 底层 SDK
 
 - **自定义数据模型**　把应用设置、收藏夹或任务映射成键和操作。每个同步空间独立维护状态和版本向量。
 - **离线编辑与冲突处理**　操作携带设备标识、序号和依赖关系。各端收到相同的有效操作后得到一致结果，同时保留并发版本，供应用裁决。
 - **进程内集成**　通过 [C ABI v1](core/folio.h)、[Swift](bindings/swift/Sources/Folio/Folio.swift) 或 [Kotlin](bindings/android/kotlin/dev/yee94/folio/Folio.kt) 调用同一个 `folio_core`。应用可以暂存一批操作，分块读取合并结果，再提交或放弃，无需常驻服务。
+
+![Blood 编写的 Folio Core SDK 提供合并、版本向量和事务。Markdown 和 SQLite 是上层适配器的使用示例，自定义业务数据可通过 C ABI、Swift 或 Kotlin 接入同一核心。](assets/folio-architecture.webp)
 
 ### 示例：把编辑器的深色主题同步到手机
 
