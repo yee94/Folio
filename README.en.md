@@ -6,6 +6,8 @@
 
 [Download](https://github.com/yee94/Folio/releases) · [Native SDK](#native-sdk) · [Performance](#performance) · [Package sizes](#package-sizes) · [Markdown](#markdown) · [SQLite](#sqlite)
 
+![The Blood-based Folio Core SDK handles merges, version vectors and transactions. Markdown and SQLite illustrate the bundled adapters. Apps can use the same core for custom data through the C ABI, Swift or Kotlin.](assets/folio-architecture.webp)
+
 ## Native SDK
 
 - **Bring your own data model.** Map settings, bookmarks or tasks to keys and operations. Each scope keeps its own state and version vector.
@@ -84,8 +86,6 @@ try {
 ## Two examples
 
 Both examples use the bundled adapters. Choose a direct connection, a shared folder or a self-hosted server.
-
-![Two computers exchange encrypted changes directly, through a shared folder, or via a self-hosted server. Notes.md and app.db sync separately.](assets/folio-sync.webp)
 
 ### Markdown
 

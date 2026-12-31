@@ -6,6 +6,8 @@
 
 [下载](https://github.com/yee94/Folio/releases) · [底层 SDK](#底层-sdk) · [性能实测](#性能实测) · [包大小](#包大小) · [Markdown](#markdown) · [SQLite](#sqlite)
 
+![Blood 编写的 Folio Core SDK 提供合并、版本向量和事务。Markdown 和 SQLite 是上层适配器的使用示例，自定义业务数据可通过 C ABI、Swift 或 Kotlin 接入同一核心。](assets/folio-architecture.webp)
+
 ## 底层 SDK
 
 - **自定义数据模型**　把应用设置、收藏夹或任务映射成键和操作。每个同步空间独立维护状态和版本向量。
@@ -84,8 +86,6 @@ try {
 ## 两个使用示例
 
 下面分别用两个现成适配器同步 Markdown 笔记和 SQLite 记录。两种场景都支持直连、共享目录和自托管服务。
-
-![两台电脑可直连，也可通过共享目录或自托管服务交换加密改动。Notes.md 和 app.db 分别同步。](assets/folio-sync.webp)
 
 ### Markdown
 
