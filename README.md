@@ -2,11 +2,11 @@
 
 **中文** | [English](README.en.md)
 
-**Folio 是用 [Blood](https://github.com/anomalyco/blood) 编写的跨平台离线同步 SDK。** 应用可以在 macOS、Linux、Windows、iOS 和 Android 上嵌入同一套原生核心，合并多台设备对业务数据的修改。Android AAR 仅 **251 KiB**，本机内核批处理实测 **31.8 万次操作/秒**。
+**Folio 是用 [Blood](https://github.com/anomalyco/blood) 编写的跨平台离线同步 SDK。** 应用可以在 macOS、Linux、Windows、iOS 和 Android 上嵌入同一套原生核心，合并多台设备对业务数据的修改。五个平台的 [SDK 下载包](#包大小)均小于 **4 MiB**，本机内核批处理实测 **31.8 万次操作/秒**。
 
 [下载](https://github.com/yee94/Folio/releases) · [底层 SDK](#底层-sdk) · [性能实测](#性能实测) · [包大小](#包大小) · [Markdown](#markdown) · [SQLite](#sqlite)
 
-![旅行日记应用在笔记本、手机和台式机上分别嵌入 Folio SDK，同步同一篇日记和收藏状态。](assets/folio-devices.webp)
+![在火车上用笔记本离线编辑日记，在手机上收藏，回到家后在台式机上看到同步后的正文和书签。](assets/folio-journal.webp)
 
 在笔记本上离线修改一篇日记，在手机上收藏它。联网后，应用交换改动，各端的 Folio SDK 将正文和收藏状态合并到本地副本。
 
@@ -16,7 +16,7 @@
 - **离线编辑与冲突处理**　操作携带设备标识、序号和依赖关系。各端收到相同的有效操作后得到一致结果，同时保留并发版本，供应用裁决。
 - **进程内集成**　通过 [C ABI v1](core/folio.h)、[Swift](bindings/swift/Sources/Folio/Folio.swift) 或 [Kotlin](bindings/android/kotlin/dev/yee94/folio/Folio.kt) 调用同一个 `folio_core`。应用可以暂存一批操作，分块读取合并结果，再提交或放弃，无需常驻服务。
 
-![Blood 编写的 Folio Core SDK 提供合并、版本向量和事务。Markdown 和 SQLite 是上层适配器的使用示例，自定义业务数据可通过 C ABI、Swift 或 Kotlin 接入同一核心。](assets/folio-architecture.webp)
+![文件和 SQLite 适配器与通过 C ABI、Swift 或 Kotlin 接入的应用共用 Blood 编写的 Folio Core SDK，由核心处理合并、版本向量和事务。](assets/folio-core-sdk.webp)
 
 ### 示例：把编辑器的深色主题同步到手机
 

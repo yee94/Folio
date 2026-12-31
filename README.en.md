@@ -2,11 +2,11 @@
 
 [中文](README.md) | **English**
 
-**Folio is an embeddable, offline-first sync SDK written in [Blood](https://github.com/anomalyco/blood).** Use the same native core on macOS, Linux, Windows, iOS and Android to merge changes to your app’s own data. The Android AAR is **251 KiB**. The core processed **318,282 operations/s** in the local batch benchmark below.
+**Folio is an embeddable, offline-first sync SDK written in [Blood](https://github.com/anomalyco/blood).** Use the same native core on macOS, Linux, Windows, iOS and Android to merge changes to your app’s own data. Each [SDK download](#package-sizes) is under **4 MiB** across all five platforms. The core processed **318,282 operations/s** in the local batch benchmark below.
 
 [Download](https://github.com/yee94/Folio/releases) · [Native SDK](#native-sdk) · [Performance](#performance) · [Package sizes](#package-sizes) · [Markdown](#markdown) · [SQLite](#sqlite)
 
-![A travel journal embeds Folio SDK on a laptop, phone and desktop to sync the same entry and its bookmark.](assets/folio-devices.webp)
+![A traveler edits a journal entry offline on a train, bookmarks it on a phone and sees both changes on a desktop at home.](assets/folio-journal.webp)
 
 Edit a journal entry offline on your laptop and bookmark it on your phone. When the devices reconnect, your app exchanges changes and Folio merges the text and bookmark into each local copy.
 
@@ -16,7 +16,7 @@ Edit a journal entry offline on your laptop and bookmark it on your phone. When 
 - **Merge offline edits.** Each operation records a device ID, sequence number and dependencies. Replicas converge on the same result from the same valid history. Concurrent versions remain available for conflict resolution.
 - **Run in process.** [C ABI v1](core/folio.h), [Swift](bindings/swift/Sources/Folio/Folio.swift) and [Kotlin](bindings/android/kotlin/dev/yee94/folio/Folio.kt) expose the same `folio_core` engine. Stage a batch, read the result in chunks, then commit or abort. No background service is required.
 
-![The Blood-based Folio Core SDK handles merges, version vectors and transactions. Markdown and SQLite illustrate the bundled adapters. Apps can use the same core for custom data through the C ABI, Swift or Kotlin.](assets/folio-architecture.webp)
+![File and SQLite adapters and apps using the C ABI, Swift or Kotlin share the same Folio Core SDK. Written in Blood, it handles merges, version vectors and transactions.](assets/folio-core-sdk.webp)
 
 ### Example — Sync an editor’s dark theme to a phone
 
