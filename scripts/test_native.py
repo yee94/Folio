@@ -17,9 +17,9 @@ def exercise(kind, exe, server, admin, restart=None):
     with tempfile.TemporaryDirectory(prefix='folio-native-') as td:
         root = Path(td)
         env = os.environ.copy()
-        env['PATH'] = str(Path(env['SystemRoot']) / 'System32') if os.name == 'nt' else '/usr/bin:/bin'
-        if not server:
-            env['PATH'] = ''
+        env['PATH'] = ''
+        if server:
+            env['PATH'] = str(Path(os.environ['SYSTEMROOT']) / 'System32') if os.name == 'nt' else '/usr/bin:/bin'
         assert not shutil.which('bun', path=env['PATH'])
 
         def run(*args, fail=False):
