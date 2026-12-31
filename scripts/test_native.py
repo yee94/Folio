@@ -1,6 +1,7 @@
 """Exercise packaged executables in separate processes without JS or Blood on PATH."""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -111,6 +112,8 @@ def exercise(kind, exe, server, admin, restart=None):
         sync('a'); sync('b'); sync('a')
         conflicts=run('conflicts','a.json')
         assert len(conflicts)==1 and conflicts==run('conflicts','b.json')
+        assert 'ops' not in conflicts[0]
+        assert len(run('conflicts','a.json','--values')[0]['ops'])==2
         choice=conflicts[0]
         (root/'decision').write_text(json.dumps(dict(choice,value=None,branches=[])))
         assert run('resolve','a.json','decision',fail=True)=='stale_conflict'
@@ -124,6 +127,25 @@ def exercise(kind, exe, server, admin, restart=None):
                 db=sqlite3.connect(root / side)
                 assert db.execute('SELECT count(*) FROM calls').fetchone()[0]==0
                 db.close()
+        if not server and kind=='markdown':
+            (root/'fresh').mkdir()
+            run('init','fresh.json',scope,'fresh','--join','invite.secret')
+            body=base64.b64encode(secrets.token_bytes(2300000))
+            (root/'a/large.md').write_bytes(body)
+            manifest=sync('a','--snapshot')['snapshot']
+            parts=list((root/target/scope).glob('*.blob'))
+            assert len(parts)>=3
+            last=min(parts,key=lambda p:p.stat().st_size)
+            last.rename(root/'missing')
+            run('sync','fresh.json',target,'--bootstrap',manifest,fail=True)
+            assert not (root/'fresh/large.md').exists()
+            assert len(list((root/'fresh.json.folio').glob('*.part')))==len(parts)-1
+            (root/'missing').rename(last)
+            for part in parts:
+                if part!=last:
+                    part.unlink()
+            assert sync('fresh','--bootstrap',manifest)['received']==0
+            assert (root/'fresh/large.md').read_bytes()==body
         print(f'{kind}: {target}, three processes, bootstrap, replay, merge, conflict, resolution and deletion passed')
 
 

@@ -23,6 +23,8 @@ priv fn load(c: ftypes.Config, file: str, adapter: str) -> Replica needs { std.s
         persist(path, std.json.encode(book), true)?
         return Replica { dir: dir.clone(), actor: actor.clone(), sip: sip, st: move st, book: move book }
     }
+    let stat = std.sys.Fs.lstat(dir) ?? fail bad("stat_failed")
+    if stat.kind != .Dir { fail bad("invalid_state_directory") }
     let book = std.json.decode<Ledger>(read(path)?) ?? fail bad("invalid_ledger")
     if book.binding != binding { fail bad("storage_identity_mismatch") }
     let state = folio.parse_state_json(book.state, sip) ?? fail bad("invalid_state")

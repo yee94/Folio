@@ -22,3 +22,9 @@ sqlite3 "$demo/b.db" 'SELECT * FROM notes;'
 预期输出 `n1|Folio|`。每次命令只同步一轮。B 修改后先同步 B，再同步 A。不要选取含私密字段的列。删除也会传播，外键和触发器仍按目标数据库的定义执行。未选列需允许空值或有默认值。
 
 邀请文件包含空间密钥，仅通过可信加密渠道交给新设备。配置及同名 `.folio` 目录保存在私有目录，必须一起备份。RC2 已经使用的配置请从原设备导出新邀请，再用空业务库加入。不要删除旧进度来复用身份。试用阶段请使用数据副本。
+
+## 远端与冲突
+
+两端 `init` 追加 `--hosted https://sync.example.com` 选择自托管服务，或 `--journal URL` 只托管增量。管理员在回环地址执行 `./folio-sqlite provision CONFIG ADMIN_TOKEN_FILE http://127.0.0.1:8081`。同步时将交换目录参数替换为 `--server`。目录交换和完整托管支持 `sync CONFIG TARGET --snapshot` 生成快照，空目标使用 `sync CONFIG TARGET --bootstrap HASH` 从指定快照恢复。
+
+默认 `conflicts CONFIG` 只列键和分支 ID。仅在可信终端使用 `conflicts CONFIG --values` 查看所有候选值。解决文件保留对应的 `key` 和完整 `branches`，从选定操作复制 `value`，删除则使用 `null`。运行 `resolve CONFIG DECISION_JSON` 并再次同步。`missing` 非零时需补齐缺失前驱，退出码为 2。

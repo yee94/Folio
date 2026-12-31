@@ -19,6 +19,7 @@ priv fn parse_status_code(bytes: [u8], at: u64) -> Option<u64> {
 
 priv fn build_curl_command() -> std.sys.Command {
     let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--disable")
     std.sys.arg(mut cmd, "--silent")
     std.sys.arg(mut cmd, "--show-error")
     std.sys.arg(mut cmd, "--globoff")

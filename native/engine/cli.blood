@@ -2,7 +2,7 @@ namespace fengine
 
 priv fn usage(adapter: str) -> str {
     let location = if adapter == "markdown" { "DIRECTORY" } else { "DATABASE TABLES_JSON" }
-    "folio-$adapter\n  init CONFIG SPACE $location [--join INVITATION] [--hosted URL | --journal URL]\n  public CONFIG\n  invite CONFIG PRIVATE_FILE\n  trust CONFIG PEER_PUBLIC_JSON\n  status|capture|conflicts CONFIG\n  resolve CONFIG DECISION_JSON\n  sync CONFIG EXCHANGE_DIRECTORY|--server [--snapshot | --bootstrap HASH]\n  provision CONFIG ADMIN_TOKEN_FILE [LOCAL_ADMIN_URL]\n  capabilities\n"
+    "folio-$adapter\n  init CONFIG SPACE $location [--join INVITATION] [--hosted URL | --journal URL]\n  public CONFIG\n  invite CONFIG PRIVATE_FILE\n  trust CONFIG PEER_PUBLIC_JSON\n  status|capture CONFIG\n  conflicts CONFIG [--values]\n  resolve CONFIG DECISION_JSON\n  sync CONFIG EXCHANGE_DIRECTORY|--server [--snapshot | --bootstrap HASH]\n  provision CONFIG ADMIN_TOKEN_FILE [LOCAL_ADMIN_URL]\n  capabilities\n"
 }
 
 priv fn execute(args: Vec<str>, adapter: str) -> (str, u8) needs { Adapter, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } fails { ftypes.Failure } {
@@ -43,6 +43,7 @@ priv fn execute(args: Vec<str>, adapter: str) -> (str, u8) needs { Adapter, std.
             return ("{\"scope\":\"${c.scope}\",\"provisioned\":true}", 0)
         }
         "status" | "capture" | "conflicts" if args.len() == 2 => ()
+        "conflicts" if args.len() == 3 && args[2] == "--values" => ()
         "resolve" if args.len() == 3 => ()
         "sync" if args.len() == 3 || args.len() == 4 && args[3] == "--snapshot" || args.len() == 5 && args[3] == "--bootstrap" => {
             if args[2].is_empty() { fail bad("destination_required") }
@@ -56,7 +57,7 @@ priv fn execute(args: Vec<str>, adapter: str) -> (str, u8) needs { Adapter, std.
     }
     let r = load(c, file, adapter)?
     if cmd == "status" { return (status(r, c, 0, 0, 0, 0, "")?, 0) }
-    if cmd == "conflicts" { return (report_conflicts(r.st), 0) }
+    if cmd == "conflicts" { return (report_conflicts(r.st, args.len() == 3)?, 0) }
     let count = capture(mut r, c)?
     if cmd == "sync" { return exchange(mut r, c, args, count)? }
     if cmd == "resolve" { resolve_choice(mut r, c, args[2])? }

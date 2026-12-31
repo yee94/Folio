@@ -89,7 +89,7 @@ priv fn branches(tips: Vec<folio.Op>) -> Vec<str> {
     ids
 }
 
-priv fn report_conflicts(st: folio.State) -> str {
+priv fn report_conflicts(st: folio.State, values: bool) -> str fails { ftypes.Failure } {
     let w = std.json.Writer.with_capacity(128)
     w.begin_array()
     let vals = st.heads.values_view()
@@ -98,6 +98,7 @@ priv fn report_conflicts(st: folio.State) -> str {
             w.begin_object()
             w.field_str("key", vals[i][0].key)
             w.field("branches", branches(vals[i]))
+            if values { w.field_raw("ops", folio.encode_ops(vals[i])) ?? fail bad("invalid_op") }
             w.end_object()
         }
     }

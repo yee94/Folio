@@ -34,56 +34,6 @@ bash scripts/build-cli.sh sqlite
 
 移动端交付操作合并、实例事务和分块读取。文件访问、传输、密钥托管和应用生命周期由宿主实现。Markdown 和 SQLite 的开箱即用示例运行于桌面 Bun 宿主。
 
-## 开始使用
-
-从[私有发布页](https://github.com/yee94/Folio/releases)下载匹配平台的压缩包并核对 `SHA256SUMS`，解压后在目录内运行。预编译包需要 Bun 1.5.0，使用时无需 Blood 编译器。自行从源码构建还需要 [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)。
-
-```sh
-export PATH="$HOME/.blood/bin:$PATH"
-bun run build
-bun test integration
-```
-
-运行 `bun cli/main.ts help` 查看命令。示例在临时目录生成两个独立写入身份，交换目录里只保存密文。请在同一个终端依次执行。
-
-### 同步两个 Markdown 目录
-
-```sh
-demo=$(mktemp -d)
-mkdir "$demo/a" "$demo/b"
-printf '# Folio\n\n第一篇笔记\n' > "$demo/a/note.md"
-bun cli/main.ts init "$demo/a.json" notes markdown "$demo/a"
-bun cli/main.ts invite "$demo/a.json" "$demo/invite.secret"
-bun cli/main.ts init "$demo/b.json" notes markdown "$demo/b" --join "$demo/invite.secret" > "$demo/b.pub"
-bun cli/main.ts trust "$demo/a.json" "$demo/b.pub"
-bun cli/main.ts sync "$demo/a.json" "$demo/exchange"
-bun cli/main.ts sync "$demo/b.json" "$demo/exchange"
-cmp "$demo/a/note.md" "$demo/b/note.md"
-```
-
-在 B 编辑后，再分别运行 B、A 的 `sync`。每次调用执行一轮同步。跨机时通过可信加密渠道把 `invite.secret` 交给 B，在 B 上运行 `init --join` 并将生成的 `b.pub` 交回 A 核对，再执行 `trust`。邀请文件含空间密钥和令牌，持有者可解密空间内容，配对后删除。不要把邀请放入交换目录或发送源配置。每份写入身份只能由一个实例持有。
-
-### 同步两份 SQLite 数据库
-
-示例依赖系统 `sqlite3` 工具。两端预先建立相同表结构。`keys` 是稳定业务键，`columns` 必须包含全部键。只同步声明的列，`local_note` 留在本机。
-
-```sh
-demo=$(mktemp -d)
-sqlite3 "$demo/a.db" 'CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT NOT NULL, local_note TEXT);'
-sqlite3 "$demo/b.db" 'CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT NOT NULL, local_note TEXT);'
-sqlite3 "$demo/a.db" "INSERT INTO notes VALUES('n1','Folio','local only');"
-printf '%s\n' '[{"name":"notes","keys":["id"],"columns":["id","title"]}]' > "$demo/tables.json"
-bun cli/main.ts init "$demo/a.json" records sqlite "$demo/a.db" "$demo/tables.json"
-bun cli/main.ts invite "$demo/a.json" "$demo/invite.secret"
-bun cli/main.ts init "$demo/b.json" records sqlite "$demo/b.db" "$demo/tables.json" --join "$demo/invite.secret" > "$demo/b.pub"
-bun cli/main.ts trust "$demo/a.json" "$demo/b.pub"
-bun cli/main.ts sync "$demo/a.json" "$demo/exchange"
-bun cli/main.ts sync "$demo/b.json" "$demo/exchange"
-sqlite3 "$demo/b.db" 'SELECT * FROM notes;'
-```
-
-预期输出 `n1|Folio|`。删除和更新也会传播。不要让两个不同的同步工具同时改写同一数据集。
-
 ### 以 TypeScript 宿主为例
 
 ```ts
@@ -110,7 +60,7 @@ try {
 ### 冲突与恢复
 
 - 用 `status CONFIG` 查询连续进度、冲突数和是否有待恢复的写入。`sent` 只表示本轮已交付的块数，`peerApplied: unknown` 表示没有接收端的应用证明。`missing` 非零时先补齐前驱，CLI 返回状态码 2。
-- `conflicts CONFIG` 返回对象键和分支 ID。SDK 的 `conflicts()` 另含分支内容。保存选择为 JSON 文件，字段为 `key`、当前完整 `branches` 列表和 `value`。Markdown 的值是完整正文，SQLite 使用适配器编码后的整条记录，`null` 表示删除。`resolve CONFIG DECISION_JSON` 提交新操作，下轮同步传播裁决。
+- `conflicts CONFIG` 返回对象键和分支 ID。要查看正文或行值，请在私有终端运行 `conflicts CONFIG --values`。SDK 的 `conflicts()` 也包含分支内容。保存选择为 JSON 文件，字段为 `key`、当前完整 `branches` 列表和 `value`。Markdown 的值是完整正文，SQLite 使用适配器编码后的整条记录，`null` 表示删除。`resolve CONFIG DECISION_JSON` 提交新操作，下轮同步传播裁决。
 - `sync CONFIG DIRECTORY --snapshot` 发布加密快照，返回其哈希。新建空目标用 `sync CONFIG DIRECTORY --bootstrap HASH` 安装指定基线并补尾部。已有数据的目标会拒绝直接恢复。快照和操作都必须来自可信写入者。
 - 配置文件包含私钥、空间密钥和访问令牌。原生 CLI 的 `CONFIG.folio/` 含明文状态、进度及待发记录。二者放在私有目录，随业务数据一起做一致性备份。不要在写入身份不变时删除或回滚元数据。
 
