@@ -121,7 +121,24 @@ def exercise(kind, exe, server, admin, restart=None):
             assert hashlib.sha256(data).hexdigest()==block.stem and b'before' not in data
             block.write_bytes(data[:-1]+bytes([data[-1]^1]))
             assert run('sync','c',target,fail=True)=='corrupt_block'
+            assert run('status','c')['vector']=={}
             block.write_bytes(data)
+            if kind=='sqlite':
+                # Interrupt application after receiving the journal. A fresh process must retry it.
+                db=sqlite3.connect(root/'c')
+                db.execute("CREATE TRIGGER pause BEFORE INSERT ON calls BEGIN SELECT RAISE(ABORT,'paused'); END")
+                db.close()
+                observed('c',fail=True)
+                db=sqlite3.connect(root/'c')
+                assert db.execute('SELECT count(*) FROM calls').fetchone()==(0,)
+                db.execute('DROP TRIGGER pause')
+                db.close()
+                assert not sync('c')['pendingApply']
+            else:
+                assert sync('c')['received']==1
+            check('c','原文','before')
+            assert sync('c')['received']==0
+            assert list(block.parent.glob('*.journal'))==[block]
         put('a','edited','before'); put('b','原文','after')
         sync('a'); sync('b'); sync('a')
         for side in 'ab':

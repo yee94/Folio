@@ -1,9 +1,9 @@
 import { startServer } from '../../integration/native-server.ts';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { execFileSync } from 'node:child_process';
 import type { NetworkEfficiencyMeasurement } from './types.ts';
 import { computeDistribution, createRng } from './stats.ts';
 import { computeAllProfileLowerBounds } from './physics.ts';
@@ -63,61 +63,31 @@ function estimateRequestHeaderBytes(method: string, path: string, extraHeaders =
   return method.length + path.length + 14 + extraHeaders + 140;
 }
 
-interface CryptoBridge {
-  mode: 'real' | 'fallback';
-  sealEnvelope(scope: string, body: Uint8Array): Uint8Array;
-  openAndVerifyEnvelope(scope: string, wire: Uint8Array): Uint8Array;
-}
-
-async function loadCryptoBridge(): Promise<CryptoBridge> {
-  const repoRoot = resolve(import.meta.dir, '../..');
-  const cryptoPath = resolve(repoRoot, 'crypto/index.ts');
-  if (existsSync(cryptoPath)) {
-    try {
-      const mod = await import(cryptoPath);
-      if (
-        typeof mod.generateKey === 'function' &&
-        typeof mod.generateIdentity === 'function' &&
-        typeof mod.seal === 'function' &&
-        typeof mod.open === 'function' &&
-        typeof mod.sign === 'function' &&
-        typeof mod.verify === 'function'
-      ) {
-        const key: string = mod.generateKey();
-        const identity: { publicKey: string; privateKey: string } = mod.generateIdentity();
-        const actorBytes = Buffer.from(sha256Hex(identity.publicKey), 'hex');
-        return {
-          mode: 'real',
-          sealEnvelope(scope: string, body: Uint8Array): Uint8Array {
-            const sig: Uint8Array = mod.sign(identity.privateKey, body);
-            return mod.seal(key, scope, Buffer.concat([actorBytes, sig, body]));
-          },
-          openAndVerifyEnvelope(scope: string, wire: Uint8Array): Uint8Array {
-            const plain: Uint8Array = mod.open(key, scope, wire);
-            const sig = plain.subarray(32, 96);
-            const body = plain.subarray(96);
-            if (!mod.verify(identity.publicKey, body, sig)) {
-              throw new Error('signature_verification_failed');
-            }
-            return body;
-          },
-        };
-      }
-    } catch {
-      // Fall through to fallback framing
+// Prepare real signed journals outside HTTP timings. The server stores opaque bytes.
+function nativeJournals(files: Uint8Array[], batch = false): Buffer[] {
+  const cwd = mkdtempSync(join(tmpdir(), 'folio-bench-files-'));
+  const exe = resolve(import.meta.dir, '../../build/folio-file' + (process.platform === 'win32' ? '.exe' : ''));
+  const run = (...args: string[]) => JSON.parse(execFileSync(exe, args, { cwd, encoding: 'utf8' }));
+  try {
+    mkdirSync(join(cwd, 'source'));
+    mkdirSync(join(cwd, 'exchange'));
+    const { scope } = run('init', 'source', '--exchange', 'exchange');
+    const dir = join(cwd, 'exchange', scope);
+    const journals: Buffer[] = [];
+    const seen = new Set<string>();
+    for (const [i, data] of files.entries()) {
+      writeFileSync(join(cwd, 'source', `part-${i}.bin`), data);
+      if (batch && i + 1 < files.length) continue;
+      run('sync', 'source');
+      const added = readdirSync(dir).filter(name => name.endsWith('.journal') && !seen.has(name));
+      if (added.length !== 1) throw Error(`Expected one journal, got ${added.length}`);
+      seen.add(added[0]!);
+      journals.push(readFileSync(join(dir, added[0]!)));
     }
+    return journals;
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
   }
-
-  return {
-    mode: 'fallback',
-    sealEnvelope(_scope: string, body: Uint8Array): Uint8Array {
-      // 96B actor+sig + 28B AEAD header/tag estimate matching sdk/wire.ts
-      return Buffer.concat([Buffer.alloc(124), body]);
-    },
-    openAndVerifyEnvelope(_scope: string, wire: Uint8Array): Uint8Array {
-      return wire.subarray(124);
-    },
-  };
 }
 
 async function startBenchmarkServer() {
@@ -152,13 +122,14 @@ export async function runNetworkEfficiencyMeasurements(options?: {
   rounds?: number;
 }): Promise<NetworkEfficiencyMeasurement[]> {
   const rounds = options?.rounds ?? 3;
-  const cryptoBridge = await loadCryptoBridge();
+  const opCount = 100;
+  const smallOps = Array.from({ length: opCount }, (_, i) =>
+    Buffer.from(JSON.stringify({ idx: i, kind: 'event', detail: `small_record_payload_${i % 16}` })),
+  );
+  const singles = nativeJournals(smallOps);
+  const [batch] = nativeJournals(smallOps, true);
   const srv = await startBenchmarkServer();
-  const transportMode: NetworkEfficiencyMeasurement['transportMode'] =
-    cryptoBridge.mode === 'real'
-      ? 'real-folio-server+crypto'
-      : 'fallback-contract-loopback';
-
+  const transportMode = 'native-file-journals+folio-server';
   const results: NetworkEfficiencyMeasurement[] = [];
   let spaceSeq = 0;
 
@@ -183,13 +154,12 @@ export async function runNetworkEfficiencyMeasurements(options?: {
 
       const putBlock = async (
         counter: WireCounter,
-        kind: 'journal' | 'snapshot' | 'blob',
         bytes: Uint8Array,
       ): Promise<string> => {
         const id = sha256Hex(bytes);
         const res = await fetch(`${blocksUrl}/${id}`, {
           method: 'PUT',
-          headers: { ...headers, 'x-folio-kind': kind },
+          headers: { ...headers, 'x-folio-kind': 'journal' },
           body: bytes,
         });
         const respText = await res.text();
@@ -232,9 +202,8 @@ export async function runNetworkEfficiencyMeasurements(options?: {
     {
       const sp = await openSpace('f06_noop');
       const seedCounter = createWireCounter();
-      for (let i = 0; i < 10; i++) {
-        const wire = cryptoBridge.sealEnvelope(sp.space, new TextEncoder().encode(`seed-block-${i}`));
-        await sp.putBlock(seedCounter, 'journal', wire);
+      for (const wire of singles.slice(0, 10)) {
+        await sp.putBlock(seedCounter, wire);
       }
       const durations: number[] = [];
       let lastCounter = createWireCounter();
@@ -269,36 +238,18 @@ export async function runNetworkEfficiencyMeasurements(options?: {
     }
 
     // -----------------------------------------------------------------------
-    // 2. NET-P04-per-op-vs-batch: 100 small ops unbatched PUTs vs 1 gzip+AEAD+Ed25519 batch PUT
+    // 2. NET-P04-per-op-vs-batch: 100 small ops unbatched PUTs vs 1 native journal PUT
     // -----------------------------------------------------------------------
     {
-      const opCount = 100;
-      const smallOps = Array.from({ length: opCount }, (_, i) => ({
-        scope: 'bench_p04',
-        actor: '0000000000000001',
-        seq: i + 1,
-        deps: i === 0 ? {} : { '0000000000000001': i },
-        key: `events/op_${String(i).padStart(5, '0')}`,
-        kind: 'put',
-        value: `{"idx":${i},"kind":"event","detail":"small_record_payload_${i % 16}"}`,
-      }));
-      const logicalBytes = smallOps.reduce(
-        (acc, o) => acc + Buffer.byteLength(o.key) + Buffer.byteLength(o.value),
-        0,
-      );
-
-      // 2a. Unbatched (1 HTTP PUT per op, each individually gzipped + Ed25519 signed + AEAD sealed + persisted)
+      const logicalBytes = smallOps.reduce((sum, data) => sum + data.byteLength, 0);
       const perOpDurations: number[] = [];
       let perOpCounter = createWireCounter();
       for (let r = 0; r < rounds; r++) {
         const sp = await openSpace('p04_unbatched');
         const c = createWireCounter();
         const t0 = performance.now();
-        for (const op of smallOps) {
-          const raw = Buffer.from(JSON.stringify({ v: 1, scope: sp.space, packet: { kind: 'journal', ops: [op] } }));
-          const body = gzipSync(raw, { level: 3 });
-          const wire = cryptoBridge.sealEnvelope(sp.space, body);
-          await sp.putBlock(c, 'journal', wire);
+        for (const wire of singles) {
+          await sp.putBlock(c, wire);
         }
         perOpDurations.push(performance.now() - t0);
         perOpCounter = c;
@@ -327,17 +278,14 @@ export async function runNetworkEfficiencyMeasurements(options?: {
         notes: `Demonstrates serial RTT, per-block fsync, and per-request HTTP + crypto envelope amplification (${transportMode}).`,
       });
 
-      // 2b. Batched (1 gzipped + Ed25519 signed + AEAD sealed block PUT for all 100 ops)
+      // 2b. Batched (1 native journal PUT for all 100 ops)
       const batchDurations: number[] = [];
       let batchCounter = createWireCounter();
       for (let r = 0; r < rounds; r++) {
         const sp = await openSpace('p04_batched');
         const c = createWireCounter();
         const t0 = performance.now();
-        const raw = Buffer.from(JSON.stringify({ v: 1, scope: sp.space, packet: { kind: 'journal', ops: smallOps } }));
-        const body = gzipSync(raw, { level: 3 });
-        const wire = cryptoBridge.sealEnvelope(sp.space, body);
-        await sp.putBlock(c, 'journal', wire);
+        await sp.putBlock(c, batch!);
         batchDurations.push(performance.now() - t0);
         batchCounter = c;
       }
@@ -348,7 +296,7 @@ export async function runNetworkEfficiencyMeasurements(options?: {
         scenarioId: 'NET-P04-batched-100ops',
         specRef: 'specs/001 P04 / specs/005 F06',
         transportMode,
-        description: `Folio batched: ${opCount} small ops packed into 1 gzip(3)+Ed25519+AEAD block PUT`,
+        description: `Folio batched: ${opCount} small ops packed into 1 native journal PUT`,
         logicalPayloadBytes: logicalBytes,
         httpBodyBytes: batchCounter.httpBodyBytes,
         estimatedHttpHeaderBytes: batchCounter.estimatedHttpHeaderBytes,
@@ -382,46 +330,41 @@ export async function runNetworkEfficiencyMeasurements(options?: {
       const sp = await openSpace(`f05_resume_${kind}`);
       const uploadCounter = createWireCounter();
       const chunkIds: string[] = [];
-      for (let off = 0; off < totalSize; off += chunkSize) {
-        const slice = rawPayload.subarray(off, Math.min(off + chunkSize, totalSize));
-        // Only keep gzip if it actually saves bytes (avoid expanding incompressible data)
-        const gz = gzipSync(slice, { level: 3 });
-        const best = gz.byteLength < slice.byteLength ? gz : slice;
-        const wire = cryptoBridge.sealEnvelope(sp.space, best);
-        chunkIds.push(await sp.putBlock(uploadCounter, 'blob', wire));
+      const parts = Array.from({ length: totalSize / chunkSize }, (_, i) =>
+        rawPayload.subarray(i * chunkSize, (i + 1) * chunkSize),
+      );
+      for (const wire of nativeJournals(parts)) {
+        chunkIds.push(await sp.putBlock(uploadCounter, wire));
       }
 
-      // Measure interrupted download at 50% (4 of 8 chunks) + resume of remaining 4 chunks
-      // with full SHA-256 + AEAD decrypt + Ed25519 signature verification on every chunk.
+      // Simulate reconnect at the HTTP layer. Native restore is tested by test_native.py.
       const durations: number[] = [];
       let resumeCounter = createWireCounter();
       let retransmittedVerifiedBytes = 0;
       for (let r = 0; r < rounds; r++) {
         const c = createWireCounter();
         const verified = new Set<string>();
-        const t0 = performance.now();
-
-        // Phase 1: download first half, verify SHA-256 + AEAD + signature
-        const half = Math.floor(chunkIds.length / 2);
-        for (let i = 0; i < half; i++) {
-          const id = chunkIds[i]!;
+        const download = async (id: string) => {
           const bytes = await sp.getBlock(c, id);
           if (sha256Hex(bytes) !== id) throw new Error('chunk_hash_mismatch');
-          cryptoBridge.openAndVerifyEnvelope(sp.space, bytes);
+          if (verified.has(id)) retransmittedVerifiedBytes += bytes.byteLength;
           verified.add(id);
+        };
+        const t0 = performance.now();
+
+        // Phase 1: download first half, verify content IDs
+        const half = Math.floor(chunkIds.length / 2);
+        for (let i = 0; i < half; i++) {
+          await download(chunkIds[i]!);
         }
 
         // Simulated disconnect + reconnect: list blocks, skip all verified IDs, fetch only missing
         const listing = await sp.listBlocks(c);
         for (const blk of listing.blocks) {
           if (verified.has(blk.id)) continue;
-          const bytes = await sp.getBlock(c, blk.id);
-          if (sha256Hex(bytes) !== blk.id) throw new Error('chunk_hash_mismatch');
-          cryptoBridge.openAndVerifyEnvelope(sp.space, bytes);
-          if (verified.has(blk.id)) retransmittedVerifiedBytes += bytes.byteLength;
-          verified.add(blk.id);
+          await download(blk.id);
         }
-        if (verified.size !== chunkIds.length) {
+        if (chunkIds.some(id => !verified.has(id))) {
           throw new Error(`resume_incomplete: ${verified.size}/${chunkIds.length}`);
         }
         durations.push(performance.now() - t0);
@@ -434,7 +377,7 @@ export async function runNetworkEfficiencyMeasurements(options?: {
         scenarioId: `NET-F05-resume-4MiB-${kind}`,
         specRef: 'specs/005 F05 / specs/001 P04',
         transportMode,
-        description: `4 MiB ${kind} chunked download (8x512 KiB) interrupted at 50% + SHA-256/AEAD/Ed25519 verified resume`,
+        description: `4 MiB ${kind} chunked download (8x512 KiB) interrupted at 50% + SHA-256 verified HTTP resume`,
         logicalPayloadBytes: totalSize,
         httpBodyBytes: resumeCounter.httpBodyBytes,
         estimatedHttpHeaderBytes: resumeCounter.estimatedHttpHeaderBytes,
@@ -470,20 +413,17 @@ export async function runNetworkEfficiencyMeasurements(options?: {
 
       const durations: number[] = [];
       let deltaCounter = createWireCounter();
-      let changedChunks = 0;
+      const changed = [];
+      for (let off = 0; off < totalSize; off += chunkSize) {
+        const part = modified.subarray(off, off + chunkSize);
+        if (!baseChunkHashes.has(sha256Hex(part))) changed.push(part);
+      }
+      const journals = nativeJournals(changed);
       for (let r = 0; r < rounds; r++) {
         const sp = await openSpace('f05_overwrite');
         const c = createWireCounter();
-        changedChunks = 0;
         const t0 = performance.now();
-        for (let off = 0; off < totalSize; off += chunkSize) {
-          const ch = modified.subarray(off, off + chunkSize);
-          if (!baseChunkHashes.has(sha256Hex(ch))) {
-            changedChunks++;
-            const wire = cryptoBridge.sealEnvelope(sp.space, ch);
-            await sp.putBlock(c, 'blob', wire);
-          }
-        }
+        for (const wire of journals) await sp.putBlock(c, wire);
         durations.push(performance.now() - t0);
         deltaCounter = c;
       }
@@ -493,7 +433,7 @@ export async function runNetworkEfficiencyMeasurements(options?: {
         scenarioId: 'NET-F05-local-overwrite-4MiB',
         specRef: 'specs/005 F05 / specs/001 T15',
         transportMode,
-        description: `4 MiB file with 80 KiB (2%) localized overwrite -> signed/encrypted upload of ${changedChunks}/8 changed chunks`,
+        description: `Simulated 4 MiB file with 80 KiB (2%) localized overwrite -> signed/encrypted upload of ${journals.length}/8 changed chunks`,
         logicalPayloadBytes: 80 * 1024,
         httpBodyBytes: deltaCounter.httpBodyBytes,
         estimatedHttpHeaderBytes: deltaCounter.estimatedHttpHeaderBytes,

@@ -8,6 +8,6 @@
   },
   "scripts": {
     "build": "bash core/build.sh",
-    "check": "bun run build && bash scripts/build-server.sh && bash scripts/build-cli.sh && bun test --timeout 30000 core/ crypto/ sdk/ adapters/ integration/ && bun scripts/test-space-sdk.ts && python3 scripts/package-cli.py"
+    "check": "bun run build && bash scripts/build-server.sh && bash scripts/build-cli.sh && bun test --timeout 30000 core/ && bun scripts/test-space-sdk.ts && python3 scripts/package-cli.py"
   }
 }

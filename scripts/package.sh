@@ -17,10 +17,10 @@ mkdir -p "$stage/$name/build"
 cp "$lib" "$stage/$name/build/"
 cp build/folio-server build/folio-admin build/folio-file build/folio-sqlite "$stage/$name/build/"
 tar -czf "dist/folio-host-${platform}-${arch}.tar.gz" -C build folio-server folio-admin -C "$PWD/server" README.md
-git ls-files -z -- README.md RELEASE.md specs benchmarks package.json workspace.blood package.lock core bindings sdk cli native adapters crypto server integration skills deploy scripts examples | tar --null -T - -cf - | tar -xf - -C "$stage/$name"
+git ls-files -z -- README.md RELEASE.md specs benchmarks package.json workspace.blood package.lock core bindings sdk cli native server integration skills deploy scripts examples | tar --null -T - -cf - | tar -xf - -C "$stage/$name"
 (
   cd "$stage/$name"
-  bun test integration
+  python3 scripts/test_spaces.py
   bun scripts/test-space-sdk.ts
 )
 tar -czf "dist/$name.tar.gz" -C "$stage" "$name"

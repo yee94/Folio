@@ -12,7 +12,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 function encodePacket(kind: 'journal' | 'snapshot', scope: string, payload: unknown): Uint8Array {
-  // Mirrors sdk/wire.ts framing (JSON + gzip level 3) without fabricating crypto when crypto/ is absent.
+  // Kernel-only estimate, excluding native journal encryption and signatures.
   const raw = encoder.encode(JSON.stringify({ v: 1, scope, packet: { kind, data: payload } }));
   return gzipSync(raw, { level: 3 });
 }
@@ -54,7 +54,7 @@ export async function createFolioCoreEngine(): Promise<BenchmarkEngine> {
         if (!out || out.scope !== 'bench_probe' || out.vector?.probe_actor !== 1) {
           unavailableReason = 'core/index.ts reduce() smoke check returned malformed state';
         } else {
-          reduceFn = (await import('../../../sdk/delta.ts')).applyDelta as ReduceFn;
+          reduceFn = mod.reduce as ReduceFn;
           bindingVersion =
             typeof mod.FOLIO_ABI_MAJOR === 'number' && typeof mod.FOLIO_ABI_MINOR === 'number'
               ? `abi-${mod.FOLIO_ABI_MAJOR}.${mod.FOLIO_ABI_MINOR}`
@@ -74,11 +74,11 @@ export async function createFolioCoreEngine(): Promise<BenchmarkEngine> {
     version: bindingVersion,
     available: reduceFn !== null,
     unavailableReason,
-    bindingPath: 'sdk/delta.ts -> core/index.ts -> build/libfolio.{dylib,so,dll}',
+    bindingPath: 'core/index.ts -> build/libfolio.{dylib,so,dll}',
     concurrencyModel: 'mvr-with-delete-tips',
     notes:
       reduceFn !== null
-        ? 'SDK applyDelta invokes Blood on the affected registers and full version vector. Kernel wire estimate uses JSON+gzip(3), excluding encryption and signature costs.'
+        ? 'Blood reduces the full state via the C ABI. Kernel wire estimate uses JSON+gzip(3), excluding encryption and signature costs.'
         : 'Unavailable until core/index.ts and native libfolio shared library are built; never substituted with a JS mock.',
   };
 
@@ -165,7 +165,7 @@ export async function createFolioCoreEngine(): Promise<BenchmarkEngine> {
               controlOverheadBytes: Math.max(0, totalWireBytes - workload.finalLogicalBytes),
               wireAmplification:
                 workload.finalLogicalBytes > 0 ? totalWireBytes / workload.finalLogicalBytes : 0,
-              encodingNote: 'JSON + gzip(level 3) matching sdk/wire.ts (no AEAD/Ed25519 tag yet)',
+              encodingNote: 'JSON + gzip(level 3) estimate without encryption or signatures',
             },
             observed: stateToObserved(targetState),
           };

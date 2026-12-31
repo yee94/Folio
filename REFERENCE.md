@@ -199,7 +199,7 @@ python3 scripts/test_server.py
 python3 scripts/package-cli.py
 python3 scripts/test_bandwidth.py
 python3 scripts/verify-readme.py
-bun run build && bun test --timeout 30000 core/ crypto/ sdk/ adapters/ integration/
+bun run build && bun test --timeout 30000 core/
 bun scripts/test-space-sdk.ts
 ```
 

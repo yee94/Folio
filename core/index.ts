@@ -1,7 +1,7 @@
 import { CString, FFIType, dlopen, ptr, type Pointer } from "bun:ffi";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Op, State } from "../sdk/types.ts";
+import type { Op, State } from "./types.ts";
 
 export type { Op, State };
 

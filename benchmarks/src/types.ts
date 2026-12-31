@@ -1,4 +1,4 @@
-import type { Op, State } from '../../sdk/types.ts';
+import type { Op, State } from '../../core/types.ts';
 
 export type { Op, State };
 
@@ -222,7 +222,7 @@ export interface LinkLowerBoundEstimate {
 export interface NetworkEfficiencyMeasurement {
   scenarioId: string;
   specRef: string;
-  transportMode: 'real-folio-server+crypto' | 'fallback-contract-loopback';
+  transportMode: 'native-file-journals+folio-server';
   description: string;
   logicalPayloadBytes: number;
   httpBodyBytes: number;

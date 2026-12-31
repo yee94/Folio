@@ -250,7 +250,7 @@ pub fn pack(c: ftypes.Config, kind: str, packet_json: str) -> std.bytes.Bytes ne
         fail bad("batch_too_large")
     }
 
-    // Gzip compress at level 3 (matching sdk/wire.ts).
+    // Gzip compress at level 3.
     let body = std.compress.gzip.compress_level(raw.view_of(), 3u8)
 
     // Sign compressed bytes bound to (scope, epoch=1, contentType=kind, writerPubHex).

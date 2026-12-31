@@ -31,8 +31,17 @@ try {
   const other = await Folio.file.join(b, ticket, { ...options, limitKiB: 64 });
   writeFileSync(join(a, "photo.png"), Buffer.of(0, 255, 1));
   const stages: string[] = [];
+  const stopThrowing = first.observe(() => { throw Error("observer failed"); });
+  const events: import("../sdk").SyncProgress[] = [];
+  const unsubscribe = first.observe(event => { events.push(event); });
   first.observe((e) => stages.push(e.state));
   const snapshot = await first.snapshot();
+  unsubscribe();
+  stopThrowing();
+  assert.ok(events.length > 1);
+  assert.ok(events.every((e, i) => e.seq === i + 1 && e.item === undefined && Object.isFrozen(e)));
+  await first.sync();
+  assert.ok(stages.length > events.length);
   assert.equal(stages.at(-1), "completed");
   assert.ok(snapshot.snapshot);
   await other.restore(snapshot.snapshot);

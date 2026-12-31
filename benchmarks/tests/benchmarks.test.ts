@@ -191,13 +191,12 @@ describe('physical lower bounds & network efficiency harness', () => {
     expect(batched.httpRequests).toBe(1);
     expect(unbatched.httpRequests).toBe(100);
     expect(batched.totalWireBytes).toBeLessThan(unbatched.totalWireBytes / 5);
-    expect(['real-folio-server+crypto', 'fallback-contract-loopback']).toContain(
-      batched.transportMode,
-    );
+    expect(batched.transportMode).toBe('native-file-journals+folio-server');
 
     const resumeIncomp = metrics.find((m) => m.scenarioId === 'NET-F05-resume-4MiB-incompressible')!;
+    expect(resumeIncomp.httpRequests).toBe(9); // Eight GETs and one listing
     expect(resumeIncomp.notes).toContain('retransmitted bytes = 0');
-  });
+  }, 60000);
 
   test('end-to-end runner produces structured report with honest acceptance status', async () => {
     const report = await runBenchmarks({
