@@ -90,7 +90,9 @@ priv fn space_command(mut p: Progress, args: Vec<str>, adapter: str) -> (str,u8)
     safe_dir(dir)?
     let file = std.path.join(dir,"space")
     if cmd == "init" || cmd == "join" || cmd == "request" || cmd == "invite" || cmd == "bandwidth" {
-        let .Some(lock) = std.sys.Fs.try_lock_path("$file.lock") ?? fail bad("lock_failed") else { fail bad("busy") }
+        // Sessions read an immutable config snapshot. Serialize config writers
+        // separately so a long transfer never prevents scheduling a new limit.
+        let .Some(lock) = std.sys.Fs.try_lock_path("$file.settings.lock") ?? fail bad("lock_failed") else { fail bad("busy") }
         defer std.sys.Fs.Lock.release(move lock)
         if cmd == "bandwidth" {
             if args.len() > 3 { fail bad("invalid_arguments") }

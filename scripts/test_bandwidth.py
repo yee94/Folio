@@ -96,9 +96,23 @@ def check(http, long_transfer=False):
             if http:
                 if long_transfer: run('bandwidth','a','64')
                 measured('a',64 if long_transfer else 128)
-            assert measured('b',64)['bytesIn']>0
+            if http:
+                assert measured('b',64)['bytesIn']>0
+            else:
+                with subprocess.Popen([exe,'sync','b','--progress'],cwd=root,
+                                      stdout=subprocess.PIPE,stderr=subprocess.PIPE) as sync:
+                    changed=False
+                    for line in sync.stderr:
+                        event=json.loads(line)
+                        if event.get('action')=='download' and not changed:
+                            for side in 'ab': assert run('bandwidth',side,'0')['limitKiB']==0
+                            changed=True
+                    assert sync.wait(timeout=10)==0 and changed
+                    assert event['state']=='completed' and event['limitKiB']==64
+                    assert event['elapsedMs']>=event['bytesIn']*970/65536
             assert (root/'a/large.bin').read_bytes()==(root/'b/large.bin').read_bytes()
-            for side in 'ab': run('bandwidth',side,'0')
+            if http:
+                for side in 'ab': run('bandwidth',side,'0')
             (root/'b/unlimited.bin').write_bytes(secrets.token_bytes(170000))
             measured('b',0)
 
