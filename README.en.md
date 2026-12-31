@@ -2,13 +2,92 @@
 
 [中文](README.md) | **English**
 
-**Edit notes or app data offline on multiple devices and sync changes both ways when you reconnect.** Use `folio-file` for folders and `folio-sqlite` for database rows keyed by primary key. Run the native CLIs directly or embed the sync engine in your app.
+**Folio is an embeddable, offline-first sync SDK written in [Blood](https://github.com/anomalyco/blood).** Use the same native core on macOS, Linux, Windows, iOS and Android to merge changes to your app’s own data. The Android AAR is **251 KiB**. The core processed **318,282 operations/s** in the local batch benchmark below.
+
+[Download](https://github.com/yee94/Folio/releases) · [Native SDK](#native-sdk) · [Performance](#performance) · [Package sizes](#package-sizes) · [Markdown](#markdown) · [SQLite](#sqlite)
+
+## Native SDK
+
+- **Bring your own data model.** Map settings, bookmarks or tasks to keys and operations. Each scope keeps its own state and version vector.
+- **Merge offline edits.** Each operation records a device ID, sequence number and dependencies. Replicas converge on the same result from the same valid history. Concurrent versions remain available for conflict resolution.
+- **Run in process.** [C ABI v1](core/folio.h), [Swift](bindings/swift/Sources/Folio/Folio.swift) and [Kotlin](bindings/android/kotlin/dev/yee94/folio/Folio.kt) expose the same `folio_core` engine. Stage a batch, read the result in chunks, then commit or abort. No background service is required.
+
+For example, an editor can store its theme under `editor.theme`. This Swift snippet applies the first change from a laptop to an empty replica.
+
+```swift
+import Folio
+
+let replica = try FolioInstance(scope: "preferences")
+defer { replica.close() }
+let changes = """
+[{"scope":"preferences","actor":"laptop","seq":1,"deps":{},
+  "key":"editor.theme","kind":"put","value":"dark"}]
+"""
+_ = try replica.submitBatch(changes)
+let result = try replica.readResult()
+try replica.commit()
+let state = try replica.readState()
+```
+
+`result` contains the staged merge result. Persist `state` and restore it with `FolioInstance(stateJSON:)` on restart. Your app manages durable storage, identity, sequence numbers, keys and transport. [C example](bindings/c/folio_example.c) · [Integration guide](bindings/README.md)
+
+## Desktop SDK and adapters
+
+Folio ships two ready-to-use adapters. **File** handles ordinary files, including Markdown, code and images. **SQLite** tracks rows by primary key and can share selected columns. Both provide CLI commands for pairing, encrypted transfer and continuous sync. For a different storage model, map your changes to native SDK operations.
+
+Desktop apps can import `@yee94/folio` from source or the desktop bundle. This example opens a paired folder and runs one sync using `folio-file` on `PATH`. For databases use `Folio.sqlite.open()`.
+
+```ts
+import { Folio } from '@yee94/folio'
+
+const space = await Folio.file.open('/Users/me/Notes')
+try {
+  await space.sync()
+} finally {
+  space.close()
+}
+```
+
+[TypeScript examples](scripts/test-space-sdk.ts) · [C / Swift](bindings/README.md) · [Android / Kotlin](bindings/android/README.md) · [Progress events](sdk/progress.md)
+
+## Performance
+
+**CLI sync, RC8.** Median of 10 runs on an Apple M4 Pro with 64 GiB RAM. Two local replicas exchanged encrypted changes via a directory. Timing covers both `sync` processes, from startup on A until B finishes writing. Pairing and verification are outside the timer. Each run checks all destination data.
+
+| Workload | Initial sync | Update one item |
+| --- | ---: | ---: |
+| 100 Markdown files, 1 KiB each | 660.5 ms | 70.1 ms |
+| 1,000 SQLite rows, 100-byte body each | 69.6 ms | 60.4 ms |
+
+[Reproduce](benchmarks/cli_roundtrip.py) with both CLIs on `PATH` using `python3 benchmarks/cli_roundtrip.py`. Network latency varies by deployment.
+
+**Core benchmark.** The [10-round baseline](benchmarks/results/baseline.md) at `33469d8` used Bun 1.5.0 and the Blood core on M4 Pro, excluding disk and network I/O.
+
+| Workload | Result |
+| --- | ---: |
+| Encode, decode and apply 1,000 operations | 3.142 ms median · 318,282 ops/s |
+| Apply 125 mixed changes across two replicas | 0.857 ms median |
+| Single change, 100 B or 4 KiB | 0.041 ms P95 |
+
+## Package sizes
+
+[RC8 downloads](https://github.com/yee94/Folio/releases/tag/v0.1.0-rc.8), compressed. The desktop bundle includes the native library, CLIs and a reference host. The Apple package includes the XCFramework and Swift sources.
+
+| Platform | SDK bundle | File CLI | SQLite CLI | Server + admin |
+| --- | ---: | ---: | ---: | ---: |
+| macOS arm64 | 3.60 MiB | 0.96 MiB | 0.98 MiB | 0.99 MiB |
+| Linux x64 | 3.84 MiB | 1.04 MiB | 1.06 MiB | 1.05 MiB |
+| Windows x64 | 3.98 MiB | 1.07 MiB | 1.10 MiB | 1.11 MiB |
+| iOS / macOS arm64 | 1.79 MiB | — | — | — |
+| Android arm64-v8a | 251 KiB | — | — | — |
+
+## Two examples
+
+Both examples use the bundled adapters. Choose a direct connection, a shared folder or a self-hosted server.
 
 ![Two computers exchange encrypted changes directly, through a shared folder, or via a self-hosted server. Notes.md and app.db sync separately.](assets/folio-sync.webp)
 
-[Download a prerelease](https://github.com/yee94/Folio/releases) · [Connect two computers](#connect-two-computers) · [Sync SQLite rows](#sync-sqlite-rows) · [Embed Folio](#embed-folio) · [Reference in Chinese](REFERENCE.md)
-
-## Try it on one computer
+### Markdown
 
 Download `folio-file-<platform>.tar.gz` from [Releases](https://github.com/yee94/Folio/releases), verify it against `SHA256SUMS`, and extract it. Choose `darwin-arm64` for Apple silicon, `linux-x86_64` for Linux x64, or `windows-x86_64` for Windows x64. The CLI runs without Node.js or Bun.
 
@@ -44,6 +123,35 @@ These last two lines confirm the round trip. The script removes the temporary fo
 Hello from A
 Hello from B
 ```
+
+### SQLite
+
+Download and extract `folio-sqlite-<platform>.tar.gz`. On macOS or Linux with the SQLite library and `sqlite3` installed, run this from the extracted directory. A shares `id` and `title` while keeping `local_note` private.
+
+```sh
+(
+set -eu
+demo=$(mktemp -d)
+trap 'rm -rf "$demo"' EXIT
+mkdir "$demo/exchange"
+for db in a b; do
+  sqlite3 "$demo/$db.db" 'CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT, local_note TEXT);'
+done
+sqlite3 "$demo/a.db" "INSERT INTO notes VALUES('n1','Folio','local only');"
+
+./folio-sqlite init "$demo/a.db" --tables notes --columns id,title --exchange "$demo/exchange"
+key=$(./folio-sqlite request "$demo/b.db")
+./folio-sqlite invite "$demo/a.db" "$key" "$demo/b.folio-invite"
+./folio-sqlite join "$demo/b.db" "$demo/b.folio-invite" --exchange "$demo/exchange"
+./folio-sqlite sync "$demo/a.db"
+./folio-sqlite sync "$demo/b.db"
+sqlite3 "$demo/b.db" 'SELECT * FROM notes;'
+)
+```
+
+The last line should be `n1|Folio|`. The empty third field confirms that B received the title without the private note. B inherits the column selection from the invitation.
+
+Include every primary key column. Omitted columns must allow nulls or have defaults. Omitting `--tables` selects all ordinary application tables. [Full SQL example](cli/sqlite/README.md)
 
 ## Connect two computers
 
@@ -83,37 +191,6 @@ folio-file sync ~/Notes --progress
 | Both use [Tandem](https://github.com/yee94/tandem) with system name resolution | Listen on `127.0.0.1:9090` on A. On B use `--peer macmini.tandem:9090`, replacing `macmini` with A’s device name. |
 | You have a shared drive, cloud folder or USB drive | Add `--exchange DIR` to `init` and `join` as in the local demo. Point both at the same exchange folder. Run `sync` on the writer first, then on the other computer once the encrypted files arrive. |
 | The computers are rarely online together | [Deploy folio-server and provision a space](deploy/README.md). Add `--hosted https://sync.example.com` to `init` and `join` using your server URL. Run `watch` on both computers. |
-
-## Sync SQLite rows
-
-Download `folio-sqlite-<platform>.tar.gz` and make sure the system SQLite library is available. Create compatible tables on both devices first. Given `notes(id TEXT PRIMARY KEY, title TEXT, local_note TEXT)`, run this on A to share titles while keeping annotations local.
-
-```sh
-folio-sqlite init app.db --tables notes --columns id,title
-```
-
-Follow the direct connection steps starting with `request` on B. Replace `folio-file` with `folio-sqlite` and `~/Notes` with each device’s database path. B inherits the column selection from the invitation. After syncing, run `SELECT * FROM notes` on B. New rows should contain `id` and `title` with an empty `local_note`.
-
-Include every primary key column. Omitted columns must allow nulls or have defaults. Omitting `--tables` selects all ordinary application tables. [Full SQL example](cli/sqlite/README.md)
-
-## Embed Folio
-
-Desktop apps can import `@yee94/folio` from source or the desktop bundle. This example opens a paired folder and runs one sync using `folio-file` on `PATH`. For databases use `Folio.sqlite.open()`.
-
-```ts
-import { Folio } from '@yee94/folio'
-
-const space = await Folio.file.open('/Users/me/Notes')
-try {
-  await space.sync()
-} finally {
-  space.close()
-}
-```
-
-[TypeScript examples](scripts/test-space-sdk.ts) · [C / Swift](bindings/README.md) · [Android / Kotlin](bindings/android/README.md) · [Progress events](sdk/progress.md)
-
-Mobile bindings handle merges, transactions and chunk reads. Your app manages file access, networking, key storage and lifecycle.
 
 ## Before using real data
 
