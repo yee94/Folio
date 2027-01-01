@@ -125,14 +125,19 @@ describe("Folio 006 Embedded Replication SDK (F1-F5 / FR01-FR06, FR08)", () => {
             FolioError,
             createExchange,
             loadFolioLibrary,
+            openPlanner,
             openReplica,
           } from "./sdk/replication.ts";
 
-          const v10Lib = loadFolioLibrary(process.argv[1]);
+            const v10Lib = loadFolioLibrary(process.argv[1]);
           try {
             if ((v10Lib.capabilities & FOLIO_CAP_DELTA_TX) !== 0n) throw new Error("unexpected DELTA_TX");
             if ((v10Lib.capabilities & FOLIO_CAP_CHECKPOINT_STREAM) !== 0n) throw new Error("unexpected CHECKPOINT_STREAM");
             if ((v10Lib.capabilities & FOLIO_CAP_REPLICATION) !== 0n) throw new Error("unexpected REPLICATION");
+            if (v10Lib.hasCapability(64n) || v10Lib.hasCapability(128n)) throw new Error('unexpected 1.2 features');
+            let plannerError;
+            try { openPlanner({lib:v10Lib}); } catch (error) { plannerError = error; }
+            if (plannerError?.code !== FOLIO_STATUS.ERR_UNSUPPORTED) throw new Error('expected unsupported planner');
 
             let errDelta = null;
             try {

@@ -27,7 +27,7 @@ extern "C" {
 
 /* ABI versioning */
 #define FOLIO_ABI_MAJOR 1u
-#define FOLIO_ABI_MINOR 1u
+#define FOLIO_ABI_MINOR 2u
 
 /* Capability bitmask returned by folio_capabilities() */
 #define FOLIO_CAP_JSON_REDUCE       (1ULL << 0)
@@ -36,6 +36,8 @@ extern "C" {
 #define FOLIO_CAP_DELTA_TX          (1ULL << 3)
 #define FOLIO_CAP_CHECKPOINT_STREAM (1ULL << 4)
 #define FOLIO_CAP_REPLICATION       (1ULL << 5)
+#define FOLIO_CAP_PLANNER           (1ULL << 6)
+#define FOLIO_CAP_PART_READ         (1ULL << 7)
 
 /* Fixed-width status codes (int32_t) */
 #define FOLIO_OK                      0
@@ -319,6 +321,13 @@ extern int32_t folio_exchange_progress(
 );
 
 extern int32_t folio_exchange_close(folio_handle_t handle);
+
+/* planner/1. Submit one UTF-8 JSON command. Read the buffered JSON response
+ * before the next submit. Reads may be repeated without dispatching work. */
+extern int32_t folio_planner_open(const uint8_t *config, size_t len, folio_handle_t *handle);
+extern int32_t folio_planner_submit(folio_handle_t handle, const uint8_t *command, size_t len, uint64_t *total);
+extern int32_t folio_planner_read(folio_handle_t handle, uint64_t offset, uint8_t *out, size_t cap, uint64_t *written, uint64_t *total);
+extern int32_t folio_planner_close(folio_handle_t handle);
 
 /* --------------------------------------------------------------------------
  * Spec 006 F5: Streaming Checkpoints (FOLIO_CAP_CHECKPOINT_STREAM)

@@ -27,6 +27,11 @@ fun main() {
 
     // 2. ABI negotiation via FolioAbi.verify() (loads libfolio + libfolio_jni via FolioNative.ensureLoaded())
     val abi = FolioAbi.verify()
+    FolioPlanner("""{"binding":"test","policyEpoch":1,"targets":[{"scope":"P","required":null}],"durableState":[],"budget":{"maxBatchBytes":512,"maxStagedBytes":512,"maxInFlightBytes":512}}""").use {
+        requireCheck(it.command("""{"kind":"next","now":0}""").contains("unknown_target"), "planner target")
+        requireCheck(it.command("""{"kind":"progress"}""").contains("targetKnown"), "planner progress")
+    }
+    println("[PASS] Kotlin planner/1")
     requireCheck(abi.major == FolioAbi.EXPECTED_MAJOR, "unexpected ABI major: ${abi.major}")
     requireCheck(abi.minor >= FolioAbi.EXPECTED_MINOR, "unexpected ABI minor: ${abi.minor}")
     requireCheck(

@@ -6,7 +6,9 @@ import type { Op, State } from "./types.ts";
 export type { Op, State };
 
 export const FOLIO_ABI_MAJOR = 1;
-export const FOLIO_ABI_MINOR = 1;
+export const FOLIO_ABI_MINOR = 2;
+export const FOLIO_CAP_PLANNER = 64n;
+export const FOLIO_CAP_PART_READ = 128n;
 
 export const FOLIO_CAP_JSON_REDUCE = 1n << 0n;
 export const FOLIO_CAP_INSTANCE_TX = 1n << 1n;
@@ -259,6 +261,13 @@ const REPLICATION_SYMBOLS = {
   },
 } as const;
 
+const PLANNER_SYMBOLS = {
+  folio_planner_open: REPLICATION_SYMBOLS.folio_exchange_open,
+  folio_planner_submit: SYMBOLS.folio_submit_batch,
+  folio_planner_read: SYMBOLS.folio_read_result,
+  folio_planner_close: SYMBOLS.folio_close,
+} as const;
+type PlannerLib = ReturnType<typeof dlopen<typeof PLANNER_SYMBOLS>>;
 type NativeLib = ReturnType<typeof dlopen<typeof SYMBOLS>>;
 type DeltaLib = ReturnType<typeof dlopen<typeof DELTA_SYMBOLS>>;
 type CheckpointLib = ReturnType<typeof dlopen<typeof CHECKPOINT_SYMBOLS>>;
@@ -385,6 +394,8 @@ export class FolioLibrary {
   private deltaLib: DeltaLib | null = null;
   private checkpointLib: CheckpointLib | null = null;
   private replicationLib: ReplicationLib | null = null;
+  private plannerLib: PlannerLib | null = null;
+  private readonly planners = new Set<bigint>();
   private closed = false;
 
   constructor(libPath?: string) {
@@ -455,6 +466,45 @@ export class FolioLibrary {
       this.checkpointLib = dlopen(this.path, CHECKPOINT_SYMBOLS);
     }
     return this.checkpointLib;
+  }
+
+  private plannerSymbols() {
+    this.ensureOpen();
+    if (!this.hasCapability(FOLIO_CAP_PLANNER)) {
+      throw new FolioError(FOLIO_STATUS.ERR_UNSUPPORTED, 'planner/1 unsupported');
+    }
+    return (this.plannerLib ??= dlopen(this.path, PLANNER_SYMBOLS)).symbols;
+  }
+
+  private checkPlanner(rc: number, op: string) {
+    this.checkTrap(op);
+    if (rc !== FOLIO_STATUS.OK) throw new FolioError(rc, statusMessage(rc, op));
+  }
+
+  rawPlannerOpen(config: object): bigint {
+    const bytes = encoder.encode(JSON.stringify(config));
+    const out = new BigUint64Array(1);
+    this.checkPlanner(this.plannerSymbols().folio_planner_open(ptr(bytes), bytes.length, ptr(out)), 'folio_planner_open');
+    this.planners.add(out[0]!);
+    return out[0]!;
+  }
+
+  rawPlannerCommand<T>(handle: bigint, command: object): T {
+    const api = this.plannerSymbols();
+    const bytes = encoder.encode(JSON.stringify(command));
+    const total = new BigUint64Array(1);
+    this.checkPlanner(api.folio_planner_submit(handle, ptr(bytes), bytes.length, ptr(total)), 'folio_planner_submit');
+    if (!total[0]) return undefined as T;
+    const out = new Uint8Array(u64ToSafeNumber(total[0], 'planner output'));
+    const written = new BigUint64Array(1);
+    this.checkPlanner(api.folio_planner_read(handle, 0n, ptr(out), out.length, ptr(written), ptr(total)), 'folio_planner_read');
+    return JSON.parse(decoder.decode(out));
+  }
+
+  rawPlannerClose(handle: bigint) {
+    if (!this.planners.has(handle)) return;
+    this.checkPlanner(this.plannerSymbols().folio_planner_close(handle), 'folio_planner_close');
+    this.planners.delete(handle);
   }
 
   private requireReplicationLib(): ReplicationLib {
@@ -1054,6 +1104,8 @@ export class FolioLibrary {
     if (this.closed) {
       return;
     }
+    for (const handle of this.planners) this.rawPlannerClose(handle);
+    this.plannerLib?.close();
     this.closed = true;
     this.deltaLib?.close();
     this.checkpointLib?.close();

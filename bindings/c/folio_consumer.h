@@ -40,6 +40,11 @@ const char *folio_status_name(int32_t status);
  * Returns FOLIO_OK on compatibility, FOLIO_ERR_INVALID_STATE otherwise. */
 int32_t folio_c_verify_abi(uint64_t required_caps, folio_call_error_t *err);
 
+/* planner/1 is serial. JSON commands match CONTRACT.md. Free each result with folio_buf_free. */
+int32_t folio_c_planner_open(const uint8_t *config, size_t len, folio_client_t *plan, folio_call_error_t *err);
+int32_t folio_c_planner_command(folio_client_t *plan, const uint8_t *json, size_t len, folio_buf_t *result, folio_call_error_t *err);
+int32_t folio_c_planner_close(folio_client_t *plan, folio_call_error_t *err);
+
 /* Stateless JSON reduce with automatic buffer-too-small resize & retry.
  * Always checks blood_last_trap_code() on the calling thread. */
 int32_t folio_c_reduce_json(

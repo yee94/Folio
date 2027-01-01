@@ -41,6 +41,12 @@ struct SwiftFolioStandaloneTests {
             let abi = try FolioABI.verify()
             assertTrue(abi.major == FolioABI.expectedMajor, "ABI major mismatch")
             assertTrue((abi.capabilities & FolioCapabilities.allV1) == FolioCapabilities.allV1, "Missing v1 caps")
+            let planner = try FolioPlanner(config: Data(#"{"binding":"test","policyEpoch":1,"targets":[{"scope":"P","required":null}],"durableState":[],"budget":{"maxBatchBytes":512,"maxStagedBytes":512,"maxInFlightBytes":512}}"#.utf8))
+            let waiting = try planner.command(Data(#"{"kind":"next","now":0}"#.utf8))
+            assertTrue(String(decoding: waiting, as: UTF8.self).contains("unknown_target"), "planner target")
+            try planner.close()
+            try planner.close()
+            print("[PASS] Swift planner/1")
 
             var rejectedCaps = false
             do {

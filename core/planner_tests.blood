@@ -1,0 +1,95 @@
+namespace folio
+
+priv fn test_plan() -> Planner fails { ReduceError } {
+    let config = """
+    {"binding":"fixture","policyEpoch":1,"targets":[{"scope":"P","formatEpoch":1,"required":{"a":6}}],"durableState":[],
+     "budget":{"maxBatchBytes":1024,"maxStagedBytes":3072,"maxInFlightBytes":2048,"maxBatchOps":3,"leaseMs":10}}
+    """
+    planner_open(config, std.crypto.SipKey.from_bytes(b"folio-fallback01"))?
+}
+
+priv fn step_plan(mut h: Planner, cmd: str) -> str {
+    let rc = planner_submit(mut h, cmd) catch { ReduceError { code, .. } => code }
+    assert rc == 0
+    std.text.from_utf8_slice(h.output.view_of()) ?? ""
+}
+
+priv fn start_plan(mut h: Planner) -> str {
+    let _ = step_plan(mut h, """
+    {"kind":"update","now":0,"sources":[
+      {"ref":"A","policyEpoch":1,"expiresAt":1000,"coverage":[{"scope":"P","formatEpoch":1,"available":[{"actor":"a","fromInclusive":1,"throughInclusive":3}]}]},
+      {"ref":"B","policyEpoch":1,"expiresAt":1000,"coverage":[{"scope":"P","formatEpoch":1,"available":[{"actor":"a","fromInclusive":4,"throughInclusive":6}]}]}]}
+    """)
+    step_plan(mut h, "{\"kind\":\"next\",\"now\":0}")
+}
+
+test "007 FR01 FR04 reverse arrivals cannot advance over a hole" {
+    let h = test_plan()?
+    let actions = start_plan(mut h)
+    assert actions.contains("\"sourceRef\":\"B\"")
+    let b = """
+    {"kind":"report","now":0,"event":{"type":"received","lease":"L2","bytes":512,"ops":[
+    {"scope":"P","actor":"a","seq":4,"deps":{"a":3},"key":"k4","kind":"put","value":"v4"}]}}
+    """
+    let _ = step_plan(mut h, b)
+    let _ = step_plan(mut h, b)
+    assert !step_plan(mut h, "{\"kind\":\"next\",\"now\":0}").contains("\"commit\"")
+    let s = step_plan(mut h, "{\"kind\":\"progress\"}")
+    assert s.contains("\"duplicateBytes\":512") && s.contains("\"uniqueAppliedOps\":0")
+}
+
+test "007 FR02 FR03 timeout at exact boundary releases once" {
+    let h = test_plan()?
+    let _ = start_plan(mut h)
+    let s = step_plan(mut h, "{\"kind\":\"next\",\"now\":10}")
+    assert s.contains("\"release\"") && !s.contains("nextWake")
+    assert step_plan(mut h, "{\"kind\":\"next\",\"now\":20}") == "[]"
+}
+
+test "007 FR07 FR09 cancellation drains once" {
+    let h = test_plan()?
+    let _ = start_plan(mut h)
+    let _ = step_plan(mut h, "{\"kind\":\"cancel\"}")
+    assert step_plan(mut h, "{\"kind\":\"next\",\"now\":100}").contains("\"release\"")
+    assert step_plan(mut h, "{\"kind\":\"next\",\"now\":200}") == "[]"
+}
+
+test "007 FR05 FR08 FR10 rebase only from durable state" {
+    let h = test_plan()?
+    let _ = start_plan(mut h)
+    let _ = step_plan(mut h, "{\"kind\":\"report\",\"event\":{\"type\":\"rebase\",\"scope\":\"P\",\"vector\":{\"a\":6},\"revision\":1}}")
+    assert step_plan(mut h, "{\"kind\":\"next\",\"now\":0}").contains("\"durableCut\":{\"P\":{\"a\":6}}")
+}
+
+test "007 FR06 negotiated part request is bound to peer checkpoint and offset" {
+    let key = std.crypto.SipKey.from_bytes(b"folio-fallback01")
+    let ex = open_exchange_state("""
+    {"scope":"P","formatEpoch":1,"transferId":"x","role":"initiator","partRead":true,"manualWant":true}
+    """, key)?
+    let cmd = """
+    {"kind":"want_part","checkpointId":"cp","partId":"p","manifestDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","offset":2,"byteBudget":8}
+    """
+    assert exchange_provide_json(mut ex, cmd) == FOLIO_ERR_UNSUPPORTED
+    let peer = open_exchange_state("""
+    {"scope":"P","formatEpoch":1,"transferId":"x","role":"responder","partRead":true,"manualWant":true,"checkpointId":"cp"}
+    """, key)?
+    let buf: [u8; 2048] = [0;2048]
+    let n: u64 = 0
+    let total: u64 = 0
+    for turn in 0..2 {
+        if turn == 0 {
+            assert exchange_next_action(mut ex, 2048, mut buf, mut n, mut total) == FOLIO_OK
+        } else {
+            assert exchange_next_action(mut peer, 2048, mut buf, mut n, mut total) == FOLIO_OK
+        }
+        let doc = std.json.Doc.parse_bytes(buf[0..n])?
+        let .Some(f) = doc.root().get("frameBase64") else { assert false; return }
+        let frame = std.enc.base64_decode_vec_with(f.as_str() ?? "", .Standard, .Strict)?
+        if turn == 0 { assert exchange_receive_bytes(mut peer, frame.view_of()) == FOLIO_OK }
+        else { assert exchange_receive_bytes(mut ex, frame.view_of()) == FOLIO_OK }
+    }
+    assert exchange_provide_json(mut ex, cmd) == FOLIO_OK
+    assert exchange_provide_json(mut ex, cmd) == FOLIO_ERR_BUSY
+    assert exchange_cancel(mut ex, "closed") == FOLIO_OK
+    assert exchange_provide_json(mut ex, cmd) == FOLIO_ERR_CANCELLED
+}

@@ -367,6 +367,44 @@ static int32_t read_all_chunks(
     }
 }
 
+int32_t folio_c_planner_open(const uint8_t *config, size_t len, folio_client_t *plan, folio_call_error_t *err) {
+    if (!plan || !config) return FOLIO_ERR_INVALID_ARG;
+    plan->handle = 0;
+    plan->closed = true;
+    if (folio_c_verify_abi(FOLIO_CAP_PLANNER, err) != FOLIO_OK) {
+        set_error(err, FOLIO_ERR_UNSUPPORTED, 0, "missing planner/1");
+        return FOLIO_ERR_UNSUPPORTED;
+    }
+    int32_t rc = folio_planner_open(config, len, &plan->handle);
+    if (check_trap(err)) return FOLIO_ERR_INTERNAL;
+    plan->closed = rc != FOLIO_OK;
+    set_error(err, rc, 0, NULL);
+    return rc;
+}
+
+int32_t folio_c_planner_command(folio_client_t *plan, const uint8_t *json, size_t len, folio_buf_t *result, folio_call_error_t *err) {
+    if (!plan || !json || !result) return FOLIO_ERR_INVALID_ARG;
+    result->data = NULL;
+    result->len = 0;
+    if (plan->closed) return FOLIO_ERR_INVALID_HANDLE;
+    uint64_t total = 0;
+    int32_t rc = folio_planner_submit(plan->handle, json, len, &total);
+    if (check_trap(err)) return FOLIO_ERR_INTERNAL;
+    set_error(err, rc, 0, NULL);
+    if (rc != FOLIO_OK || !total) return rc;
+    return read_all_chunks(plan, folio_planner_read, 0, result, err);
+}
+
+int32_t folio_c_planner_close(folio_client_t *plan, folio_call_error_t *err) {
+    if (!plan) return FOLIO_ERR_INVALID_ARG;
+    if (plan->closed) return FOLIO_OK;
+    int32_t rc = folio_planner_close(plan->handle);
+    if (check_trap(err)) return FOLIO_ERR_INTERNAL;
+    if (rc == FOLIO_OK) { plan->closed = true; plan->handle = 0; }
+    set_error(err, rc, 0, NULL);
+    return rc;
+}
+
 int32_t folio_c_read_result(
     folio_client_t *client,
     size_t chunk_size,

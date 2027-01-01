@@ -3,6 +3,35 @@ namespace folio
 pub const DEFAULT_CHECKPOINT_CHUNK_BYTES: u64 = 65536
 pub const MAX_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024
 
+pub struct PartRequest {
+    pub checkpoint: str
+    pub digest: str
+    pub part: str
+    pub offset: u64
+    pub budget: u64
+}
+
+pub fn read_part_request(n: std.json.DocNode, max_bytes: u64) -> PartRequest fails { ReduceError } {
+    let cp = parse_req_str(n, "checkpointId", "wantPart")?
+    let digest = parse_req_str(n, "manifestDigest", "wantPart")?
+    let part = parse_req_str(n, "partId", "wantPart")?
+    let offset = if n.get("offset") is .Some(v) { parse_u64_counter(v, "offset")? } else { MAX_CHECKPOINT_BYTES }
+    let budget = if n.get("byteBudget") is .Some(v) { parse_u64_counter(v, "byteBudget")? } else { 0 }
+    if cp.is_empty() || part.is_empty() || digest.len() != 64 || !std.enc.is_lower_hex(digest)
+        || budget == 0 || budget > max_bytes || offset + budget > MAX_CHECKPOINT_BYTES {
+        fail ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "invalid checkpoint part request" }
+    }
+    PartRequest { checkpoint: move cp, digest: move digest, part: move part, offset: offset, budget: budget }
+}
+
+pub fn write_part_request(mut w: std.json.Writer, r: PartRequest) {
+    w.field_str("checkpointId", r.checkpoint)
+    w.field_str("manifestDigest", r.digest)
+    w.field_str("partId", r.part)
+    w.field_u64("offset", r.offset)
+    w.field_u64("byteBudget", r.budget)
+}
+
 pub struct CheckpointPartMeta {
     pub part_id: str
     pub byte_length: u64
@@ -127,12 +156,17 @@ pub fn parse_checkpoint_manifest(
         fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "checkpoint.parts must be non-empty array" }
     }
     let parts: Vec<CheckpointPartMeta> = Vec.with_capacity(parts_n.len())
+    let ids = std.SecureMap.with_key<str, u64>(sip_key)
     let it = parts_n.elems()
     while it.next(parts_n) is .Some(pn) {
         if !pn.is_object() {
             fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "checkpoint part must be object" }
         }
         let pid = parse_req_str(pn, "partId", "checkpoint.part")?
+        if pid.is_empty() || ids.contains(pid) {
+            fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "invalid or duplicate partId" }
+        }
+        ids.insert(pid.clone(), 1)
         let .Some(bl_n) = pn.get("byteLength") else {
             fail ReduceError { code: FOLIO_ERR_CORRUPT_CHECKPOINT, msg: "missing part.byteLength" }
         }
@@ -376,6 +410,7 @@ pub fn begin_checkpoint_import(
         fail ReduceError { code: FOLIO_ERR_UNAUTHORIZED, msg: "checkpoint policyEpoch mismatch" }
     }
 
+    if max_bytes > MAX_CHECKPOINT_BYTES { max_bytes = MAX_CHECKPOINT_BYTES }
     // Verify total size against quota before receiving any bytes
     let total_bytes: u64 = 0
     for i in 0..manifest.parts.len() {

@@ -305,6 +305,17 @@ int main(int argc, char **argv) {
     test_stateless_reduce_and_resize();
     test_instance_lifecycle_chunked_and_reopen();
     test_delta_and_covers();
+    const char *cfg = "{\"binding\":\"test\",\"policyEpoch\":1,\"targets\":[{\"scope\":\"P\",\"required\":null}],\"durableState\":[],\"budget\":{\"maxBatchBytes\":512,\"maxStagedBytes\":512,\"maxInFlightBytes\":512}}";
+    const char *next = "{\"kind\":\"next\",\"now\":0}";
+    folio_client_t planner;
+    folio_buf_t result;
+    assert(folio_c_planner_open((const uint8_t *)cfg, strlen(cfg), &planner, NULL) == FOLIO_OK);
+    assert(folio_c_planner_command(&planner, (const uint8_t *)next, strlen(next), &result, NULL) == FOLIO_OK);
+    require_contains(&result, "unknown_target");
+    folio_buf_free(&result);
+    assert(folio_c_planner_close(&planner, NULL) == FOLIO_OK);
+    assert(folio_c_planner_close(&planner, NULL) == FOLIO_OK);
+    printf("[PASS] C planner/1 unknown target and close\n");
     printf("ALL C ABI TESTS PASSED\n");
     return 0;
 }

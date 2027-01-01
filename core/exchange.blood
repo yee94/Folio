@@ -55,9 +55,14 @@ pub struct ExchangeState {
     pub saved: bool
     pub pending_manifest_raw: str
     pub pending_chunks: Vec<ExchangeChunkSlot>
+    pub part_read: bool
+    pub peer_part_read: bool
+    pub manual_want: bool
+    pub requested_part: Option<PartRequest>
+    pub serving_part: Option<PartRequest>
 }
 
-priv fn parse_ranges_array(node: std.json.DocNode, ctx: str) -> Vec<SeqRange> fails { ReduceError } {
+pub fn parse_ranges_array(node: std.json.DocNode, ctx: str) -> Vec<SeqRange> fails { ReduceError } {
     if !node.is_array() {
         fail ReduceError { code: FOLIO_ERR_MALFORMED_JSON, msg: "expected array for $ctx" }
     }
@@ -163,6 +168,7 @@ priv fn enqueue_hello(mut ex: ExchangeState) {
     pw.str("delta")
     pw.str("checkpoint")
     pw.str("auth")
+    if ex.part_read { pw.str("partRead/1") }
     pw.end_array()
     pw.field_u64("maxFrameBytes", ex.local_max_frame)
     pw.field_u64("maxBatchBytes", ex.local_max_batch)
@@ -326,12 +332,53 @@ pub fn open_exchange_state(cfg_json: [u8], sip_key: std.crypto.SipKey) -> Exchan
         saved: true
         pending_manifest_raw: ""
         pending_chunks: []
+        part_read: if root.get("partRead") is .Some(v) { v.as_bool() ?? false } else { false }
+        peer_part_read: false
+        manual_want: if root.get("manualWant") is .Some(v) { v.as_bool() ?? false } else { false }
+        requested_part: .None
+        serving_part: .None
     }
 
     if ex.role == "initiator" {
         enqueue_hello(mut ex)
     }
     ex
+}
+
+priv fn exchange_part(mut ex: ExchangeState, n: std.json.DocNode, sending: bool, chunk: bool) -> i32 {
+    if !ex.part_read || !ex.peer_part_read || !ex.hello_received { return FOLIO_ERR_UNSUPPORTED }
+    if ex.failed || ex.cancelled { return FOLIO_ERR_CANCELLED }
+    let req = read_part_request(n, ex.neg_max_batch) catch { ReduceError { code, .. } => return code }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    if !sending { w.field_str("action", if chunk { "part" } else { "need_part" }) }
+    write_part_request(mut w, req)
+    if chunk {
+        let pending = if sending { ex.serving_part.clone() } else { ex.requested_part.clone() }
+        let .Some(r) = pending else { return FOLIO_ERR_NO_PENDING }
+        if r.checkpoint != req.checkpoint || r.digest != req.digest || r.part != req.part || r.offset != req.offset || r.budget != req.budget {
+            return FOLIO_ERR_CORRUPT_CHECKPOINT
+        }
+        let .Some(data) = n.get("bytesBase64") else { return FOLIO_ERR_INVALID_ARG }
+        let text = data.as_str() ?? ""
+        let bytes = std.enc.base64_decode_vec_with(text, .Standard, .Strict) catch { std.Malformed { .. } => return FOLIO_ERR_INVALID_ARG }
+        if bytes.is_empty() || bytes.len() > r.budget { return FOLIO_ERR_FRAME_TOO_LARGE }
+        w.field_str("bytesBase64", text)
+    } else {
+        if !sending && req.checkpoint != ex.checkpoint_id { return FOLIO_ERR_CORRUPT_CHECKPOINT }
+        if (sending && ex.requested_part.is_some()) || (!sending && ex.serving_part.is_some()) { return FOLIO_ERR_BUSY }
+    }
+    w.end_object()
+    if sending {
+        let payload = w.finish()
+        if payload.len() + ex.scope.len() + ex.transfer_id.len() + 128 > ex.neg_max_frame { return FOLIO_ERR_FRAME_TOO_LARGE }
+        enqueue_send_envelope(mut ex, if chunk { "chunk" } else { "wantPart" }, payload)
+        if chunk { ex.serving_part = .None } else { ex.requested_part = .Some(move req) }
+    } else {
+        ex.action_queue.push(w.finish_bytes())
+        if chunk { ex.requested_part = .None } else { ex.serving_part = .Some(move req) }
+    }
+    FOLIO_OK
 }
 
 priv fn handle_envelope(mut ex: ExchangeState, frame_bytes: [u8]) -> i32 {
@@ -386,6 +433,15 @@ priv fn handle_envelope(mut ex: ExchangeState, frame_bytes: [u8]) -> i32 {
     }
 
     if env_type == "hello" {
+        ex.peer_part_read = false
+        if payload.get("features") is .Some(features) {
+            if features.is_array() {
+                let it = features.elems()
+                while it.next(features) is .Some(f) {
+                    if (f.as_str() ?? "") == "partRead/1" { ex.peer_part_read = true }
+                }
+            }
+        }
         // Verify version overlap
         let ver_ok = false
         if payload.get("versions") is .Some(vs) {
@@ -460,6 +516,7 @@ priv fn handle_envelope(mut ex: ExchangeState, frame_bytes: [u8]) -> i32 {
         }
         let peer_cp: str = if payload.get("checkpointId") is .Some(cp) { cp.as_str() ?? "" } else { "" }
         ex.peer_coverage_received = true
+        if ex.manual_want { return FOLIO_OK }
 
         // Compute wanted ranges from peer_avail minus our applied_vector
         let want_ranges: Vec<SeqRange> = []
@@ -509,6 +566,11 @@ priv fn handle_envelope(mut ex: ExchangeState, frame_bytes: [u8]) -> i32 {
         return FOLIO_OK
     }
 
+    if env_type == "wantPart" || (env_type == "chunk" && payload.get("manifestDigest").is_some()) {
+        let .Some(transfer) = root.get("transferId") else { return FOLIO_ERR_INVALID_ARG }
+        if (transfer.as_str() ?? "") != ex.transfer_id { return FOLIO_ERR_SCOPE_MISMATCH }
+        return exchange_part(mut ex, payload, false, env_type == "chunk")
+    }
     if env_type == "want" {
         let .Some(rn) = payload.get("ranges") else { return FOLIO_ERR_MALFORMED_JSON }
         let want_ranges = match try parse_ranges_array(rn, "want.ranges") {
@@ -837,6 +899,22 @@ pub fn exchange_provide_json(mut ex: ExchangeState, input: [u8]) -> i32 {
         .None => return FOLIO_ERR_MALFORMED_JSON
     }
 
+    if kind == "want_part" || kind == "part" { return exchange_part(mut ex, root, true, kind == "part") }
+    if kind == "want" {
+        if !ex.manual_want || !ex.peer_coverage_received || ex.failed { return FOLIO_ERR_INVALID_STATE }
+        let .Some(rn) = root.get("ranges") else { return FOLIO_ERR_INVALID_ARG }
+        let ranges = parse_ranges_array(rn, "want") catch { ReduceError { code, .. } => return code }
+        let budget = if root.get("byteBudget") is .Some(b) { b.as_u64() ?? 0 } else { 0 }
+        if ranges.is_empty() || budget == 0 || budget > ex.neg_max_batch { return FOLIO_ERR_INVALID_ARG }
+        let w = std.json.Writer.with_capacity(128)
+        w.begin_object()
+        w.key("ranges")
+        write_ranges_array(mut w, ranges)
+        w.field_u64("byteBudget", budget)
+        w.end_object()
+        enqueue_send_envelope(mut ex, "want", w.finish())
+        return FOLIO_OK
+    }
     if kind == "local_ops" {
         let batch_id: str = if root.get("batchId") is .Some(b) { b.as_str() ?? "" } else { "" }
         let .Some(envs_node) = root.get("envelopes") else { return FOLIO_ERR_MALFORMED_JSON }
@@ -957,6 +1035,11 @@ pub fn exchange_provide_json(mut ex: ExchangeState, input: [u8]) -> i32 {
                 if ep != ex.policy_epoch {
                     ex.policy_epoch = ep
                     ex.failed = true
+                    ex.action_queue = []
+                    ex.requested_part = .None
+                    ex.serving_part = .None
+                    ex.pending_chunks = []
+                    ex.pending_manifest_raw = ""
                     enqueue_error_frame(mut ex, "policy_epoch_changed", "authorization policyEpoch changed; auto-retry disabled", false, "")
                 }
             }
@@ -974,6 +1057,10 @@ pub fn exchange_cancel(mut ex: ExchangeState, reason: str) -> i32 {
     ex.cancelled = true
     let r = if reason.is_empty() { "cancelled" } else { reason }
     ex.cancel_reason = r.clone()
+    ex.requested_part = .None
+    ex.serving_part = .None
+    ex.pending_chunks = []
+    ex.pending_manifest_raw = ""
     // Clear queued work and emit cancel envelope while preserving applied/progress state
     ex.action_queue = []
     let pw = std.json.Writer.with_capacity(96)

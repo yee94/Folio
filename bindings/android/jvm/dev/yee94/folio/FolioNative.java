@@ -55,4 +55,7 @@ public final class FolioNative {
     public static native long restoreDelta(byte[] reqJson, int[] statusOut);
     public static native long submitDelta(long handle, byte[] reqJson, int[] statusOut);
     public static native byte[] coversJson(byte[] reqJson, int[] statusOut);
+    public static native long plannerOpen(byte[] config, int[] statusOut);
+    public static native byte[] plannerCommand(long handle, byte[] json, int[] statusOut);
+    public static native int plannerClose(long handle);
 }

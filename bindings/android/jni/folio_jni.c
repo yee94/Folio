@@ -234,6 +234,39 @@ static jbyteArray jni_read_all(
     }
 }
 
+JNIEXPORT jlong JNICALL Java_dev_yee94_folio_FolioNative_plannerOpen(JNIEnv *env, jclass cls, jbyteArray json, jintArray status) {
+    (void)cls;
+    uint64_t caps = folio_capabilities();
+    if (check_blood_trap(env)) return 0;
+    if (!(caps & FOLIO_CAP_PLANNER)) { write_status(env, status, FOLIO_ERR_UNSUPPORTED); return 0; }
+    uint8_t *buf; size_t len; uint64_t handle = 0;
+    if (!copy_jbytes_in(env, json, &buf, &len)) return 0;
+    int32_t rc = folio_planner_open(buf, len, &handle);
+    free(buf);
+    if (check_blood_trap(env)) return 0;
+    write_status(env, status, rc);
+    return (jlong)handle;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_dev_yee94_folio_FolioNative_plannerCommand(JNIEnv *env, jclass cls, jlong h, jbyteArray json, jintArray status) {
+    (void)cls;
+    uint8_t *buf; size_t len; uint64_t total = 0;
+    if (!copy_jbytes_in(env, json, &buf, &len)) return NULL;
+    int32_t rc = folio_planner_submit((uint64_t)h, buf, len, &total);
+    free(buf);
+    if (check_blood_trap(env)) return NULL;
+    write_status(env, status, rc);
+    if (rc != FOLIO_OK) return NULL;
+    if (!total) return make_jbytes_out(env, NULL, 0);
+    return jni_read_all(env, folio_planner_read, h, 0, status);
+}
+
+JNIEXPORT jint JNICALL Java_dev_yee94_folio_FolioNative_plannerClose(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls;
+    int32_t rc = folio_planner_close((uint64_t)h);
+    return check_blood_trap(env) ? FOLIO_ERR_INTERNAL : rc;
+}
+
 JNIEXPORT jint JNICALL Java_dev_yee94_folio_FolioNative_abiMajor(JNIEnv *env, jclass cls) {
     (void)cls;
     uint32_t v = folio_abi_major();

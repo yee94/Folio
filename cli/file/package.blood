@@ -1,7 +1,7 @@
 Package {
     name: "folio_file_cli"
     entry: "file_cli.main"
-    version: "0.1.0"
+    version: "0.2.0"
     deps: [
         Dep { name: "folio_types", caps: [] }
         Dep { name: "folio_engine", caps: [.Fs, .Random, .Process, .Env, .Stdio, .Clock, .Net], allow_ffi: true }

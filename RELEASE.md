@@ -1,4 +1,10 @@
-Folio 0.1.0 提供嵌入式增量复制协议 `folio.replication/1` 和新版托管服务。原生 ABI v1.1 向后兼容 v1.0。
+Folio 0.2.0 增加多来源增量复制与快照恢复。原生 ABI 升级至 1.2，保留 `folio.replication/1` 和既有单来源交换。
+
+- `planner/1` 按覆盖范围分派读取，断源后补缺，按依赖和持久进度确认。宿主控制时钟、授权、网络和存储。
+- `partRead/1` 支持从多个来源读取同一签名清单的不同块。恢复时可重放本地未上传的操作，保留冲突与删除记录。
+- Bun、C、Swift 和 Kotlin 绑定支持按能力启用计划器。运行 `bun run simulate` 可查看文档库复制样例。
+
+### 既有能力
 
 - **F1 增量事务**：新增 `folio_submit_delta`、`folio_restore_delta`、`folio_read_key` 与 `FOLIO_CAP_DELTA_TX`，仅对改动键维护候选覆盖层并只编码变化键，提交/放弃均为 O(|changed|)，避免全状态复制与全量编码。
 - **F2 宿主事务与五端绑定**：提供 Bun 原生绑定 `sdk/replication.ts`（含 `bun:sqlite` 单事务参考宿主与崩溃恢复）、C11、Swift/XCFramework、Android JNI/Kotlin v1.1 扩展与能力协商（旧 v1.0 库缺能力明确返回 `FOLIO_ERR_UNSUPPORTED`）。

@@ -148,8 +148,9 @@ fi
 
 TMP_HEADER=""
 if [ "$CHECK_HEADER" -eq 1 ]; then
-  TMP_HEADER="$(mktemp "${TMPDIR:-/tmp}/folio_check_header.XXXXXX.h")"
-  trap 'rm -f "$TMP_HEADER"' EXIT
+  TMP_HEADER_DIR="$(mktemp -d "${TMPDIR:-/tmp}/folio_check_header.XXXXXX")"
+  TMP_HEADER="$TMP_HEADER_DIR/folio.h"
+  trap 'rm -f "$TMP_HEADER"; rmdir "$TMP_HEADER_DIR"' EXIT
   ARGS+=(--emit-header "$TMP_HEADER")
 fi
 
@@ -195,6 +196,10 @@ if [ "$CHECK_HEADER" -eq 1 ]; then
     folio_exchange_provide \
     folio_exchange_cancel \
     folio_exchange_progress \
+    folio_planner_open \
+    folio_planner_submit \
+    folio_planner_read \
+    folio_planner_close \
     folio_exchange_close
   do
     if ! grep -q " ${sym}(" "$TMP_HEADER"; then

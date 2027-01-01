@@ -77,4 +77,7 @@ object FolioNative {
     @JvmStatic external fun restoreDelta(reqJson: ByteArray, statusOut: IntArray): Long
     @JvmStatic external fun submitDelta(handle: Long, reqJson: ByteArray, statusOut: IntArray): Long
     @JvmStatic external fun coversJson(reqJson: ByteArray, statusOut: IntArray): ByteArray?
+    @JvmStatic external fun plannerOpen(config: ByteArray, statusOut: IntArray): Long
+    @JvmStatic external fun plannerCommand(handle: Long, json: ByteArray, statusOut: IntArray): ByteArray?
+    @JvmStatic external fun plannerClose(handle: Long): Int
 }

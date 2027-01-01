@@ -88,6 +88,8 @@ public enum FolioCapabilities {
     public static let deltaTx: UInt64 = UInt64(FOLIO_CAP_DELTA_TX)
     public static let checkpointStream: UInt64 = UInt64(FOLIO_CAP_CHECKPOINT_STREAM)
     public static let replication: UInt64 = UInt64(FOLIO_CAP_REPLICATION)
+    public static let planner = UInt64(FOLIO_CAP_PLANNER)
+    public static let partRead = UInt64(FOLIO_CAP_PART_READ)
     public static let allV1: UInt64 = jsonReduce | instanceTx | chunkedRead
     public static let allReplication: UInt64 = allV1 | deltaTx | checkpointStream | replication
 }
@@ -112,6 +114,47 @@ private func mapError(_ rc: Int32, detail: String? = nil) -> FolioError {
         return .status(status, detail: detail)
     }
     return .unknownStatus(rc)
+}
+
+/// Serialize commands and close on the owning executor. Commands use the planner/1 JSON contract.
+public final class FolioPlanner {
+    private var handle: UInt64 = 0
+
+    public init(config: Data) throws {
+        let abi = try FolioABI.verify()
+        guard abi.capabilities & FolioCapabilities.planner != 0 else { throw mapError(-13) }
+        var h: UInt64 = 0
+        let rc = config.withUnsafeBytes { folio_planner_open($0.bindMemory(to: UInt8.self).baseAddress, $0.count, &h) }
+        try checkBloodTrap()
+        guard rc == 0 else { throw mapError(rc) }
+        handle = h
+    }
+
+    public func command(_ json: Data) throws -> Data {
+        var length: UInt64 = 0
+        let rc = json.withUnsafeBytes { folio_planner_submit(handle, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, &length) }
+        try checkBloodTrap()
+        guard rc == 0 else { throw mapError(rc) }
+        guard length > 0 else { return Data() }
+        guard let count = Int(exactly: length) else { throw FolioError.chunkOverflow }
+        var out = Data(count: count)
+        var written: UInt64 = 0
+        let status = out.withUnsafeMutableBytes {
+            folio_planner_read(handle, 0, $0.bindMemory(to: UInt8.self).baseAddress, count, &written, &length)
+        }
+        try checkBloodTrap()
+        guard status == 0 else { throw mapError(status) }
+        return out
+    }
+
+    public func close() throws {
+        if handle == 0 { return }
+        let rc = folio_planner_close(handle)
+        try checkBloodTrap()
+        guard rc == 0 else { throw mapError(rc) }
+        handle = 0
+    }
+    deinit { try? close() }
 }
 
 /// ABI verification and stateless JSON reducer entry points.

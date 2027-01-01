@@ -256,6 +256,7 @@ verify_aar() {
     "dev/yee94/folio/FolioAbi.class" \
     "dev/yee94/folio/FolioAbiInfo.class" \
     "dev/yee94/folio/FolioInstance.class" \
+    "dev/yee94/folio/FolioPlanner.class" \
     "dev/yee94/folio/FolioStatus.class" \
     "dev/yee94/folio/FolioCapabilities.class" \
     "dev/yee94/folio/FolioException.class" \
@@ -267,7 +268,7 @@ verify_aar() {
   javap_out="$("$JAVA_HOME/bin/javap" -p -cp "$verify_dir/unpacked/classes.jar:$KOTLIN_STDLIB_JAR" dev.yee94.folio.FolioNative)"
   local native_count
   native_count="$(grep -c 'public static final native ' <<< "$javap_out" || true)"
-  [ "$native_count" -eq 19 ] || die "expected 19 native JNI methods on FolioNative, found $native_count"
+  [ "$native_count" -eq 22 ] || die "expected 22 native JNI methods on FolioNative, found $native_count"
   echo "  [PASS] classes.jar contains all Kotlin wrapper classes + $native_count static native JNI methods"
 
   echo "build-aar: [verify 3/5] checking embedded arm64-v8a native libraries..."

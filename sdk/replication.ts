@@ -1,6 +1,9 @@
 import { Database } from "bun:sqlite";
+import { createHash } from 'node:crypto';
 import {
   FOLIO_ABI_MAJOR,
+  FOLIO_CAP_PART_READ,
+  FOLIO_CAP_PLANNER,
   FOLIO_ABI_MINOR,
   FOLIO_CAP_CHECKPOINT_STREAM,
   FOLIO_CAP_CHUNKED_READ,
@@ -23,6 +26,8 @@ import {
 } from "../core/index.ts";
 
 export const FOLIO_CONTRACT_ID = "folio.replication/1";
+export { FOLIO_CAP_PLANNER, FOLIO_CAP_PART_READ } from "../core/index.ts";
+export * from "./planner.ts";
 
 export {
   FOLIO_ABI_MAJOR,
@@ -201,6 +206,8 @@ export interface OpenReplicaOptions {
 }
 
 export interface ExchangeConfig {
+  manualWant?: boolean;
+  partRead?: boolean;
   scope: string;
   formatEpoch?: number;
   transferId: string;
@@ -218,7 +225,10 @@ export interface ExchangeConfig {
   lib?: FolioLibrary;
 }
 
+export type PartRequest = {checkpointId:string; manifestDigest:string; partId:string; offset:number; byteBudget:number};
 export type ExchangeAction =
+  | ({action:'need_part'} & PartRequest)
+  | ({action:'part'; bytes:Uint8Array} & PartRequest)
   | { action: "send"; frame: Uint8Array; envelopeType: string; byteLength: number }
   | { action: "need_local_ops"; ranges: Range[]; byteBudget: number }
   | { action: "need_checkpoint"; checkpointId: string }
@@ -288,6 +298,7 @@ export interface ApplyRemoteOptions {
 }
 
 export interface InstallCheckpointOptions {
+  requiredBlocksPresent?: readonly string[];
   formatEpoch?: number;
   policyEpoch?: number;
   maxBytes?: number;
@@ -719,6 +730,100 @@ export function importCheckpoint(
   return new CheckpointImportStream(lib, res.streamHandle, manifest);
 }
 
+export function checkpointDigest(manifest: CheckpointManifest): string {
+  return createHash('sha256').update(JSON.stringify(manifest)).digest('hex');
+}
+
+/** Offline sources can use the same requests as negotiated partRead/1 peers. */
+export function readCheckpointPart(manifest: CheckpointManifest, request: PartRequest, data: Uint8Array) {
+  const meta = manifest.parts.find(p => p.partId === request.partId);
+  if (!meta || request.checkpointId !== manifest.checkpointId || request.manifestDigest !== checkpointDigest(manifest)
+      || meta.byteLength !== data.length || !Number.isSafeInteger(request.offset) || request.offset < 0
+      || !Number.isSafeInteger(request.byteBudget) || request.byteBudget <= 0 || request.offset >= data.length) {
+    throw new FolioError(FOLIO_STATUS.ERR_CORRUPT_CHECKPOINT, 'part request outside manifest');
+  }
+  return data.subarray(request.offset, request.offset + request.byteBudget);
+}
+
+export function openCheckpointRecovery(input: CheckpointManifest, options: CheckpointImportOptions & {
+  trustedSigners:string[]; policyEpoch:number; cache?:Map<string,Uint8Array>;
+}) {
+  const manifest: CheckpointManifest = structuredClone(input);
+  const digest = checkpointDigest(manifest);
+  const cache = options.cache ?? new Map<string,Uint8Array>();
+  const opts = {...options, formatEpoch:options.formatEpoch ?? 1, trustedSigners:[...options.trustedSigners], allowIncomparable:true};
+  const verifier = importCheckpoint(manifest, opts);
+  const complete = new Map<string,Uint8Array>();
+  const partial = new Map<string,{bytes:Uint8Array;offset:number}>();
+  const index = new Map(manifest.parts.map((m,i)=>[m.partId,i]));
+  let closed = false;
+  function check() {
+    if (closed) throw new FolioError(FOLIO_STATUS.ERR_CANCELLED, 'checkpoint recovery closed');
+  }
+  for (const [i,m] of manifest.parts.entries()) {
+    const key = `${digest}:${m.partId}`;
+    const data = cache.get(key);
+    if (!data) continue;
+    try {
+      verifier.addPart(i,m.partId,data);
+      complete.set(m.partId,data);
+    } catch (error) {
+      if (!(error instanceof FolioError) || error.code !== FOLIO_STATUS.ERR_CORRUPT_CHECKPOINT) {
+        verifier.close();throw error;
+      }
+      cache.delete(key);
+    }
+  }
+  const pending = new Map<string,PartRequest & {sourceRef:string}>();
+  return {
+    next(sources:readonly {ref:string;partIds:readonly string[]}[], limit=32768) {
+      check();
+      if (!Number.isSafeInteger(limit) || limit < 1) throw new FolioError(FOLIO_STATUS.ERR_INVALID_ARG,'invalid budget');
+      for (const [id,r] of pending) {
+        if (!sources.some(s=>s.ref===r.sourceRef && s.partIds.includes(id))) pending.delete(id);
+      }
+      const busy = new Set([...pending.values()].map(r=>r.sourceRef));
+      for (const m of manifest.parts) {
+        if (complete.has(m.partId) || pending.has(m.partId)) continue;
+        const source = sources.find(s=>!busy.has(s.ref) && s.partIds.includes(m.partId));
+        if (!source) continue;
+        const offset = partial.get(m.partId)?.offset ?? 0;
+        const request = {sourceRef:source.ref, checkpointId:manifest.checkpointId, manifestDigest:digest,
+          partId:m.partId,offset,byteBudget:Math.min(limit,m.byteLength-offset)};
+        pending.set(m.partId,request);
+        return {...request};
+      }
+      return null;
+    },
+    receive(request:PartRequest & {sourceRef:string}, bytes:Uint8Array) {
+      check();
+      const {partId}=request;
+      const r=pending.get(partId);
+      if (!r || r.sourceRef!==request.sourceRef || request.checkpointId!==manifest.checkpointId || request.manifestDigest!==digest
+          || request.offset!==r.offset || request.byteBudget!==r.byteBudget || !bytes.length || bytes.length>r.byteBudget) {
+        throw new FolioError(FOLIO_STATUS.ERR_CORRUPT_CHECKPOINT,'unrequested checkpoint fragment');
+      }
+      const i=index.get(partId)!;
+      const part=partial.get(partId) ?? {bytes:new Uint8Array(manifest.parts[i]!.byteLength),offset:0};
+      part.bytes.set(bytes,r.offset);
+      part.offset+=bytes.length;
+      if (part.offset===part.bytes.length) {
+        partial.delete(partId);
+        try { verifier.addPart(i,partId,part.bytes); }
+        catch(error) { if(r.offset>0) pending.delete(partId); throw error; }
+        cache.set(`${digest}:${partId}`,part.bytes);
+        complete.set(partId,part.bytes);
+      } else partial.set(partId,part);
+      pending.delete(partId);
+    },
+    install(host:SqliteReplicationHost,requiredBlocksPresent:readonly string[]=[]) {
+      check();
+      host.installCheckpoint(opts.scope,manifest,complete,{...opts,requiredBlocksPresent});
+    },
+    close() { closed=true;verifier.close();partial.clear();complete.clear();pending.clear(); },
+  };
+}
+
 /* --------------------------------------------------------------------------
  * F3 + F4: Coverage, Native Ed25519 Auth & Sans-I/O Partition Exchange
  * -------------------------------------------------------------------------- */
@@ -859,6 +964,10 @@ export class PartitionExchange {
         byteLength: Number(raw.byteLength ?? 0),
       };
     }
+    if (raw.action === 'part') {
+      const {bytesBase64,...part} = raw;
+      return {...part, bytes:decodeBase64(String(bytesBase64))} as ExchangeAction;
+    }
     if (raw.action === "install_checkpoint") {
       const parts = Array.isArray(raw.parts)
         ? (raw.parts as Array<{ partId: string; bytesBase64: string }>).map((p) => ({
@@ -873,6 +982,18 @@ export class PartitionExchange {
       };
     }
     return raw as unknown as ExchangeAction;
+  }
+
+  private request(input:object) {
+    this.ensureOpen();
+    const rc = this.lib.rawExchangeProvide(this.handle,enc.encode(JSON.stringify(input)));
+    if (rc !== FOLIO_STATUS.OK) throw new FolioError(rc,`exchange request failed (${rc})`);
+  }
+
+  want(ranges: Range[], byteBudget: number) { this.request({kind:'want',ranges,byteBudget}); }
+  wantPart(request: PartRequest) { this.request({...request,kind:'want_part'}); }
+  providePart(request: PartRequest, bytes: Uint8Array) {
+    this.request({...request,kind:'part',bytesBase64:encodeBase64(bytes)});
   }
 
   provideLocalOps(batchId: string, envelopes: SignedEnvelope[], ranges: Range[], more = false): void {
@@ -999,9 +1120,14 @@ export class PartitionExchange {
 
 export function createExchange(config: ExchangeConfig): PartitionExchange {
   const { lib } = resolveLib(config.lib);
+  if (config.manualWant && !lib.hasCapability(FOLIO_CAP_PLANNER)) {
+    throw new FolioError(FOLIO_STATUS.ERR_UNSUPPORTED, 'bounded want unavailable');
+  }
   const cfgBytes = enc.encode(
     JSON.stringify({
       scope: config.scope,
+      manualWant: config.manualWant ?? false,
+      partRead: !!config.partRead && lib.hasCapability(FOLIO_CAP_PART_READ),
       formatEpoch: config.formatEpoch ?? 1,
       transferId: config.transferId,
       role: config.role,
@@ -1211,7 +1337,7 @@ export class SqliteReplicationHost {
   }
 
   private loadScopeFromDb(scope: string): { state: State; prunedFloor: Vector } {
-    const vector: Vector = {};
+    const vector: Vector = Object.create(null);
     const vecRows = this.db
       .query<{ actor: string; seq: number }, [string]>("SELECT actor, seq FROM vectors WHERE scope = ?")
       .all(scope);
@@ -1219,7 +1345,7 @@ export class SqliteReplicationHost {
       if (r.seq > 0) vector[r.actor] = r.seq;
     }
 
-    const prunedFloor: Vector = {};
+    const prunedFloor: Vector = Object.create(null);
     const pfRows = this.db
       .query<{ actor: string; seq: number }, [string]>("SELECT actor, seq FROM pruned_floor WHERE scope = ?")
       .all(scope);
@@ -1227,7 +1353,7 @@ export class SqliteReplicationHost {
       if (r.seq > 0) prunedFloor[r.actor] = r.seq;
     }
 
-    const heads: Record<string, Op[]> = {};
+    const heads: Record<string, Op[]> = Object.create(null);
     const headRows = this.db
       .query<{ key: string; heads_json: string }, [string]>("SELECT key, heads_json FROM heads WHERE scope = ?")
       .all(scope);
@@ -1286,7 +1412,7 @@ export class SqliteReplicationHost {
 
   vector(scope: string): Record<string, number> {
     this.ensureOpen();
-    const out: Record<string, number> = {};
+    const out: Record<string, number> = Object.create(null);
     const rows = this.db
       .query<{ actor: string; seq: number }, [string]>("SELECT actor, seq FROM vectors WHERE scope = ?")
       .all(scope);
@@ -1500,6 +1626,15 @@ export class SqliteReplicationHost {
     return pending.candidate;
   }
 
+  private requireBase(scope: string, expected: Vector): void {
+    const current = this.vector(scope);
+    for (const actor of new Set([...Object.keys(expected), ...Object.keys(current)])) {
+      if ((expected[actor] ?? 0) !== (current[actor] ?? 0)) {
+        throw new FolioError(FOLIO_STATUS.ERR_STALE_BASE, 'concurrent SQLite baseline vector conflict');
+      }
+    }
+  }
+
   async applyRemoteBatch(
     scope: string,
     batchId: string,
@@ -1534,13 +1669,24 @@ export class SqliteReplicationHost {
       }
     }
 
+    this.crashHook?.('before_stage');
     const ops = envelopes.map((e) => e.op);
     const pending = rep.stage(batchId, opts?.expectedVector ?? null, ops);
 
     try {
       const cand = pending.candidate;
+      this.crashHook?.('during_read_candidate');
       const acceptedSet = new Set(cand.accepted.map((a) => `${a.actor}:${a.seq}`));
       const persistTx = this.db.transaction(() => {
+        this.requireBase(scope, cand.baseVector);
+        if (this.policy) {
+          const policy: AuthPolicy = {...this.policy, scope, nowMs: opts?.nowMs ?? Date.now(), requiredOperation:'write'};
+          for (const env of envelopes) {
+            if (env.formatEpoch !== this.formatEpoch || !verifyEnvelope(env, policy, this.lib).valid) {
+              throw new FolioError(FOLIO_STATUS.ERR_UNAUTHORIZED, 'authorization changed before commit');
+            }
+          }
+        }
         const upsertHead = this.db.query(
           "INSERT INTO heads(scope, key, heads_json) VALUES (?, ?, ?) ON CONFLICT(scope, key) DO UPDATE SET heads_json = excluded.heads_json"
         );
@@ -1574,14 +1720,23 @@ export class SqliteReplicationHost {
             insertOutbox.run(target, opId, scope, env.op.actor, env.op.seq, envJson);
           }
         }
+        this.crashHook?.('during_db_tx');
       });
       persistTx.immediate();
     } catch (err) {
       pending.abort();
+      if (err instanceof FolioError && err.code === FOLIO_STATUS.ERR_STALE_BASE) this.invalidateReplica(scope);
       throw err;
     }
 
-    pending.commit();
+    try {
+      this.crashHook?.('after_db_before_commit');
+      pending.commit();
+    } catch (err) {
+      this.invalidateReplica(scope);
+      throw err;
+    }
+    this.crashHook?.('after_commit_before_ack');
     this.notify(
       scope,
       pending.candidate.changed.map((c) => c.key)
@@ -1647,13 +1802,13 @@ export class SqliteReplicationHost {
         .query<{ seq: number; envelope_json: string }, [string, string, number, number]>(
           "SELECT seq, envelope_json FROM journal WHERE scope = ? AND actor = ? AND seq >= ? AND seq <= ? ORDER BY seq ASC"
         )
-        .all(scope, r.actor, r.fromInclusive, r.throughInclusive);
+        .iterate(scope, r.actor, r.fromInclusive, r.throughInclusive);
 
       let firstSeq = 0;
       let lastSeq = 0;
       for (const row of rows) {
-        const len = row.envelope_json.length;
-        if (envelopes.length > 0 && usedBytes + len > maxBytes) {
+        const len = Buffer.byteLength(row.envelope_json);
+        if (usedBytes + len > maxBytes) {
           more = true;
           break;
         }
@@ -1706,6 +1861,12 @@ export class SqliteReplicationHost {
     this.ensureOpen();
     const partMap = parts instanceof Map ? parts : new Map(parts.map((p) => [p.partId, p.bytes]));
     const currentVec = this.vector(scope);
+    if (manifest.requiredBlocks.some(id => !opts?.requiredBlocksPresent?.includes(id))) {
+      throw new FolioError(FOLIO_STATUS.ERR_MISSING_DEPS, 'checkpoint required block missing');
+    }
+    if (this.policy && manifest.policyEpoch !== this.policy.policyEpoch) {
+      throw new FolioError(FOLIO_STATUS.ERR_UNAUTHORIZED, 'checkpoint policy changed');
+    }
 
     // Pre-verify binding, policyEpoch, signer, quota, and cut coverage against current local vector!
     const imp = importCheckpoint(manifest, {
@@ -1738,7 +1899,37 @@ export class SqliteReplicationHost {
       throw err;
     }
 
-    const newState = newReplica.readState();
+    let newState: State;
+    try {
+      // Replay every surviving local branch on the isolated candidate in journal order.
+      // Never advance the pruning floor beyond the signed checkpoint cut.
+      if (opts?.allowIncomparable) {
+        const rows = this.db.query<{op_json:string}, [string,string]>(
+          `SELECT j.op_json FROM journal AS j LEFT JOIN json_each(?) AS cut ON cut.key = j.actor
+           WHERE j.scope = ? AND j.seq > COALESCE(cut.value, 0) ORDER BY j.rowid`
+        ).iterate(JSON.stringify(manifest.cut), scope);
+        let tail: Op[] = [];
+        let size = 0;
+        for (const row of rows) {
+          const bytes = Buffer.byteLength(row.op_json);
+          if (tail.length && size + bytes > 262144) {
+            newReplica.stage('checkpoint-tail', null, tail).commit();
+            tail = [];
+            size = 0;
+          }
+          tail.push(JSON.parse(row.op_json) as Op);
+          size += bytes;
+        }
+        if (tail.length) newReplica.stage('checkpoint-tail', null, tail).commit();
+      }
+      newState = newReplica.readState();
+      if (!covers({scope, vector:newState.vector}, {scope, vector:currentVec}, this.lib).covers) {
+        throw new FolioError(FOLIO_STATUS.ERR_INCOMPARABLE, 'local tail incomplete');
+      }
+    } catch (error) {
+      newReplica.close();
+      throw error;
+    }
     const maxGenRow = this.db
       .query<{ g: number | null }, [string]>("SELECT MAX(generation) AS g FROM checkpoints WHERE scope = ?")
       .get(scope);
@@ -1746,6 +1937,7 @@ export class SqliteReplicationHost {
 
     // Atomic single-transaction generation switch in SQLite (previous view stays intact on any error)
     const switchTx = this.db.transaction(() => {
+      this.requireBase(scope, currentVec);
       this.db.query("DELETE FROM heads WHERE scope = ?").run(scope);
       this.db.query("DELETE FROM projections WHERE scope = ?").run(scope);
       this.db.query("DELETE FROM vectors WHERE scope = ?").run(scope);
@@ -1763,7 +1955,7 @@ export class SqliteReplicationHost {
       );
       for (const [actor, seq] of Object.entries(newState.vector)) {
         insVec.run(scope, actor, seq);
-        upsertPf.run(scope, actor, seq);
+        if (manifest.cut[actor]) upsertPf.run(scope, actor, manifest.cut[actor]);
       }
 
       this.db.query("UPDATE checkpoints SET active = 0 WHERE scope = ?").run(scope);
@@ -1772,8 +1964,16 @@ export class SqliteReplicationHost {
           "INSERT OR REPLACE INTO checkpoints(scope, checkpoint_id, generation, manifest_json, active) VALUES (?, ?, ?, ?, 1)"
         )
         .run(scope, manifest.checkpointId, nextGen, JSON.stringify(manifest));
+      this.crashHook?.('during_db_tx');
     });
-    switchTx.immediate();
+    try {
+      switchTx.immediate();
+      this.crashHook?.('after_db_before_commit');
+    } catch (error) {
+      newReplica.close();
+      this.invalidateReplica(scope);
+      throw error;
+    }
 
     const oldRep = this.replicas.get(scope);
     this.replicas.set(scope, newReplica);

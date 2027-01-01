@@ -83,7 +83,7 @@ jobs:
       - if: runner.os == 'Linux'
         name: Verify standalone Bun replication binding
         run: |
-          tar -czf dist/folio-sdk-bun.tar.gz sdk/replication.ts core/index.ts core/types.ts package.json CONTRACT.md
+          tar -czf dist/folio-sdk-bun.tar.gz sdk/replication.ts sdk/planner.ts core/index.ts core/types.ts package.json CONTRACT.md
           mkdir "$RUNNER_TEMP/folio-bun"
           tar -xzf dist/folio-sdk-bun.tar.gz -C "$RUNNER_TEMP/folio-bun"
           FOLIO_LIB_PATH="$PWD/build/libfolio.so" bun -e 'const sdk = await import(process.env.RUNNER_TEMP + "/folio-bun/sdk/replication.ts"); sdk.openReplica({scope:"standalone"}).close()'

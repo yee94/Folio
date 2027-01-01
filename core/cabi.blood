@@ -81,7 +81,7 @@ priv fn copy_chunk(
 pub fn folio_abi_major() -> u32 { 1 }
 
 @export("folio_abi_minor")
-pub fn folio_abi_minor() -> u32 { 1 }
+pub fn folio_abi_minor() -> u32 { 2 }
 
 @export("folio_capabilities")
 pub fn folio_capabilities() -> u64 {
@@ -91,6 +91,8 @@ pub fn folio_capabilities() -> u64 {
         | FOLIO_CAP_DELTA_TX
         | FOLIO_CAP_CHECKPOINT_STREAM
         | FOLIO_CAP_REPLICATION
+        | FOLIO_CAP_PLANNER
+        | FOLIO_CAP_PART_READ
 }
 
 @export("folio_reduce_json")
@@ -787,6 +789,57 @@ pub fn folio_checkpoint_close(stream_handle: u64) -> i32 {
     } else {
         FOLIO_ERR_INVALID_HANDLE
     }
+}
+
+@export("folio_planner_open")
+pub fn folio_planner_open(config: [u8], mut handle: u64) -> i32 {
+    handle = 0
+    let key = provide { std.sys.Random.Live } { make_sip_key() }
+    let plan = planner_open(config, key) catch { ReduceError { code, .. } => return code }
+    match std.hot.try_box_new_shared(move plan) {
+        .Ok(h) => {
+            handle = h
+            FOLIO_OK
+        }
+        .Err(_) => FOLIO_ERR_INTERNAL
+    }
+}
+
+@export("folio_planner_submit")
+pub fn folio_planner_submit(handle: u64, command: [u8], mut total: u64) -> i32 {
+    total = 0
+    match move std.hot.try_box_claim<Planner>(handle) {
+        .Claimed(p) => {
+            p.generation = handle
+            p.output = std.bytes.Bytes.new()
+            let rc = planner_submit(mut p, command) catch { ReduceError { code, .. } => code }
+            total = p.output.len()
+            std.hot.box_put(handle, move p)
+            rc
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_planner_read")
+pub fn folio_planner_read(handle: u64, offset: u64, mut out: [u8], mut written: u64, mut total: u64) -> i32 {
+    written = 0
+    total = 0
+    match move std.hot.try_box_claim<Planner>(handle) {
+        .Claimed(p) => {
+            let rc = copy_chunk(p.output.view_of(), offset, mut out, mut written, mut total)
+            std.hot.box_put(handle, move p)
+            rc
+        }
+        .Busy => FOLIO_ERR_BUSY
+        .Invalid => FOLIO_ERR_INVALID_HANDLE
+    }
+}
+
+@export("folio_planner_close")
+pub fn folio_planner_close(handle: u64) -> i32 {
+    if std.hot.try_box_drop<Planner>(handle) { FOLIO_OK } else { FOLIO_ERR_INVALID_HANDLE }
 }
 
 @export("folio_exchange_open")

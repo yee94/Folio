@@ -1,0 +1,694 @@
+namespace folio
+
+pub const FOLIO_CAP_PLANNER: u64 = 64
+pub const FOLIO_CAP_PART_READ: u64 = 128
+
+struct PlanPartition {
+    scope: str
+    format: u64
+    epoch: u64
+    known: bool
+    target: std.SecureMap<str, u64>
+    vector: std.SecureMap<str, u64>
+    revision: u64
+    unique: u64
+    received: u64
+    duplicate: u64
+    reassigned: u64
+    advanced: u64
+    reason: str
+    storage_blocked: bool
+}
+
+struct Offer {
+    source: str
+    scope: str
+    format: u64
+    epoch: u64
+    expiry: u64
+    ranges: Vec<SeqRange>
+    group: str
+    cost: u64
+    checkpoint: bool
+    legacy: bool
+    failed: bool
+}
+
+struct Assignment {
+    id: str
+    source: str
+    group: str
+    scope: str
+    actor: str
+    start: u64
+    end: u64
+    expires: u64
+    progress: u64
+    bytes: u64
+    ops: Vec<Op>
+    committing: bool
+}
+
+struct Released {
+    id: str
+    reason: str
+}
+
+struct RetryRange {
+    scope: str
+    actor: str
+    start: u64
+    end: u64
+    blocked_on: std.SecureMap<str, u64>
+}
+
+pub struct Planner {
+    pub generation: u64
+    pub output: std.bytes.Bytes
+    key: std.crypto.SipKey
+    partitions: Vec<PlanPartition>
+    offers: Vec<Offer>
+    work: Vec<Assignment>
+    releases: Vec<Released>
+    retries: Vec<RetryRange>
+    history: std.SecureMap<str, str>
+    owners: std.SecureMap<str, u64>
+    turn: u64
+    batch: u64
+    batch_ops: u64
+    flight: u64
+    staged: u64
+    sources: u64
+    ttl: u64
+    now: u64
+    cursor: u64
+    serial: u64
+    cancelled: bool
+    complete: bool
+    wait: str
+    wake: u64
+}
+
+priv fn invalid_plan() -> ReduceError {
+    ReduceError { code: FOLIO_ERR_INVALID_ARG, msg: "invalid planner input" }
+}
+
+priv fn plan_number(n: std.json.DocNode, name: str, fallback: u64) -> u64 fails { ReduceError } {
+    if n.get(name) is .Some(v) { parse_u64_counter(v, name)? } else { fallback }
+}
+
+priv fn plan_text(n: std.json.DocNode, name: str) -> str fails { ReduceError } {
+    let s = parse_req_str(n, name, "planner")?
+    if s.is_empty() { fail invalid_plan() }
+    s
+}
+
+pub fn planner_open(config: [u8], key: std.crypto.SipKey) -> Planner fails { ReduceError } {
+    let doc = std.json.Doc.parse_bytes(config) catch { std.json.Bad { .. } => fail invalid_plan() }
+    let root = doc.root()
+    let _ = plan_text(root, "binding")?
+    let epoch = plan_number(root, "policyEpoch", 0)?
+    let .Some(b) = root.get("budget") else { fail invalid_plan() }
+    let .Some(ts) = root.get("targets") else { fail invalid_plan() }
+    let .Some(ds) = root.get("durableState") else { fail invalid_plan() }
+    if !ts.is_array() || !ds.is_array() || epoch == 0 { fail invalid_plan() }
+    let batch = plan_number(b, "maxBatchBytes", 0)?
+    let count = plan_number(b, "maxBatchOps", 256)?
+    let flight = plan_number(b, "maxInFlightBytes", 0)?
+    let staged = plan_number(b, "maxStagedBytes", 0)?
+    let sources = plan_number(b, "maxSources", 2)?
+    let ttl = plan_number(b, "leaseMs", 30000)?
+    if batch == 0 || batch > 67108864 || flight < batch || staged < batch || sources == 0 || count == 0 || ttl == 0 { fail invalid_plan() }
+    let parts: Vec<PlanPartition> = []
+    let it = ts.elems()
+    while it.next(ts) is .Some(t) {
+        let scope = plan_text(t, "scope")?
+        for p in parts { if p.scope == scope { fail invalid_plan() } }
+        let format = plan_number(t, "formatEpoch", 1)?
+        let .Some(req) = t.get("required") else { fail invalid_plan() }
+        let target = if req.is_null() { std.SecureMap.with_key<str, u64>(key) } else { parse_counter_map(req, key, "required")? }
+        let vector = std.SecureMap.with_key<str, u64>(key)
+        let revision: u64 = 0
+        let di = ds.elems()
+        let seen = false
+        while di.next(ds) is .Some(d) {
+            if plan_text(d, "scope")? != scope { continue }
+            if seen { fail invalid_plan() }
+            seen = true
+            let .Some(v) = d.get("vector") else { fail invalid_plan() }
+            vector = parse_counter_map(v, key, "vector")?
+            revision = plan_number(d, "revision", 0)?
+        }
+        parts.push(PlanPartition {
+            scope: move scope, format: format, epoch: epoch, known: !req.is_null(), target: move target,
+            vector: move vector, revision: revision, unique: 0, received: 0, duplicate: 0, reassigned: 0, advanced: 0, reason: "", storage_blocked: false
+        })
+    }
+    Planner {
+        output: std.bytes.Bytes.new(), generation: 0, key: key, partitions: move parts, offers: [], work: [], batch: batch,
+        batch_ops: count, flight: flight, staged: staged, sources: sources, ttl: ttl, now: 0, cursor: 0,
+        serial: 0, cancelled: false, complete: false, wait: "", wake: 0,
+        releases: [], retries: [], history: std.SecureMap.with_key<str, str>(key), owners: std.SecureMap.with_key<str, u64>(key), turn: 0
+    }
+}
+
+priv fn parse_sources(n: std.json.DocNode, batch: u64, key: std.crypto.SipKey) -> Vec<Offer> fails { ReduceError } {
+    let .Some(ss) = n.get("sources") else { fail invalid_plan() }
+    if !ss.is_array() { fail invalid_plan() }
+    let offers: Vec<Offer> = []
+    let it = ss.elems()
+    while it.next(ss) is .Some(s) {
+        let source = plan_text(s, "ref")?
+        let expiry = plan_number(s, "expiresAt", 0)?
+        let epoch = plan_number(s, "policyEpoch", 0)?
+        let group = ""
+        let cost: u64 = 0
+        if s.get("cost") is .Some(c) {
+            if c.get("sharedBudgetRef") is .Some(g) { group = g.as_str() ?? "" }
+            cost = plan_number(c, "setupMs", 0)? + plan_number(c, "rttMs", 0)? + plan_number(c, "queueMs", 0)?
+            let speed = plan_number(c, "receiveBps", 0)?
+            if speed > 0 { cost += batch * 1000 / speed }
+        }
+        let .Some(cs) = s.get("coverage") else { fail invalid_plan() }
+        if !cs.is_array() { fail invalid_plan() }
+        let ci = cs.elems()
+        while ci.next(cs) is .Some(c) {
+            let scope = plan_text(c, "scope")?
+            let format = plan_number(c, "formatEpoch", 1)?
+            let legacy = c.get("available").is_none()
+            let ranges = if c.get("available") is .Some(a) { parse_ranges_array(a, "coverage")? } else { [] }
+            if legacy {
+                let .Some(v) = c.get("applied") else { fail invalid_plan() }
+                let vec = parse_counter_map(v, key, "legacy applied")?
+                for actor in vec.keys_view() {
+                    ranges.push(SeqRange { actor: actor.clone(), from_inclusive: 1, through_inclusive: map_u64_get(vec, actor) })
+                }
+            }
+            offers.push(Offer {
+                source: source.clone(), scope: move scope, format: format, epoch: epoch, expiry: expiry,
+                ranges: move ranges, group: group.clone(), cost: cost, checkpoint: c.get("checkpointId").is_some(), failed: false, legacy: legacy
+            })
+        }
+    }
+    offers
+}
+
+priv fn plan_min(x: u64, y: u64) -> u64 { if x < y { x } else { y } }
+priv fn plan_max(x: u64, y: u64) -> u64 { if x > y { x } else { y } }
+
+priv fn active_offer(o: Offer, part: PlanPartition, now: u64) -> bool {
+    !o.failed && o.expiry > now && o.scope == part.scope && o.format == part.format && o.epoch == part.epoch
+}
+
+priv fn retire(mut p: Planner, i: u64, reason: str, retry: bool) {
+    if !reason.is_empty() {
+        p.releases.push(Released { id: p.work[i].id.clone(), reason: reason.clone() })
+    }
+    if retry {
+        let a = p.work[i]
+        let deps = std.SecureMap.with_key<str, u64>(p.key)
+        for op in a.ops { need_vector(mut deps, op.deps, a.actor) }
+        p.retries.push(RetryRange { scope: a.scope.clone(), actor: a.actor.clone(), start: a.start, end: a.end, blocked_on: move deps })
+    }
+    let _ = p.work.swap_remove(i) catch { std.NotFound { .. } => return }
+}
+
+priv fn lose_source(mut p: Planner, i: u64, reason: str) {
+    for o in mut p.offers {
+        if o.scope == p.work[i].scope && o.source == p.work[i].source { o.failed = true }
+    }
+    for part in mut p.partitions {
+        if part.scope == p.work[i].scope { part.reason = reason.clone() }
+    }
+    retire(mut p, i, reason, true)
+}
+
+priv fn expire_plan(mut p: Planner) {
+    let i: u64 = 0
+    while i < p.work.len() {
+        if p.work[i].ops.is_empty() && p.work[i].expires <= p.now {
+            lose_source(mut p, i, "source_lost")
+        } else { i += 1 }
+    }
+}
+
+priv fn replace_offers(mut p: Planner, move offers: Vec<Offer>) {
+    p.offers = move offers
+    for part in mut p.partitions { part.storage_blocked = false }
+    let i: u64 = 0
+    while i < p.work.len() {
+        if !p.work[i].ops.is_empty() { i += 1; continue }
+        let k = map_u64_get(p.owners, p.work[i].id)
+        let expiry: u64 = 0
+        for o in p.offers {
+            if o.source != p.work[i].source || !active_offer(o, p.partitions[k], p.now) { continue }
+            for r in o.ranges {
+                if r.actor == p.work[i].actor && r.from_inclusive <= p.work[i].start && r.through_inclusive >= p.work[i].end { expiry = o.expiry }
+            }
+        }
+        if expiry == 0 {
+            p.partitions[k].reason = "source_lost"
+            retire(mut p, i, "source_lost", true)
+        } else {
+            p.work[i].expires = plan_min(p.work[i].expires, expiry)
+            i += 1
+        }
+    }
+}
+
+priv fn need_vector(mut dest: std.SecureMap<str, u64>, deps: std.SecureMap<str, u64>, skip: str) {
+    let keys = deps.keys_view()
+    let vals = deps.values_view()
+    for i in 0..keys.len() {
+        if keys[i] != skip && vals[i] > map_u64_get(dest, keys[i]) { dest.insert(keys[i].clone(), vals[i]) }
+    }
+}
+
+priv fn plan_receive(mut p: Planner, e: std.json.DocNode, id: str) -> i32 fails { ReduceError } {
+    if !p.owners.contains(id) { return FOLIO_OK }
+    let k = map_u64_get(p.owners, id)
+    let bytes = plan_number(e, "bytes", 0)?
+    let .Some(raw) = e.get("ops") else { fail invalid_plan() }
+    if bytes == 0 || bytes > p.batch || raw.raw_bytes().len() > p.batch { return FOLIO_ERR_FRAME_TOO_LARGE }
+    let scope = p.partitions[k].scope.clone()
+    let parsed = parse_op_array(raw, p.key, "ops")?
+    let ops: Vec<Op> = []
+    for item in move parsed { ops.push(validate_and_normalize_op(move item, scope, p.key)?) }
+    if ops.is_empty() { fail invalid_plan() }
+    let index = for i in 0..p.work.len() { if p.work[i].id == id { break i } } else { p.work.len() }
+    let duplicate = index == p.work.len() || !p.work[index].ops.is_empty()
+    let identical = true
+    for j in 0..ops.len() {
+        let op = ops[j]
+        if !duplicate && (op.actor != p.work[index].actor || op.seq != p.work[index].start + j || op.seq > p.work[index].end) { fail invalid_plan() }
+        let key = "$k:${op_id_key(op.actor, op.seq)}"
+        if p.history.get_view_str(key) is .Some(digest) {
+            if digest != op_digest(op) { return FOLIO_ERR_CONFLICT_DUP }
+        } else { identical = false }
+    }
+    p.partitions[k].received += bytes
+    if duplicate {
+        if identical { p.partitions[k].duplicate += bytes }
+        return FOLIO_OK
+    }
+    for op in ops {
+        p.history.insert("$k:${op_id_key(op.actor, op.seq)}", op_digest(op))
+        need_vector(mut p.partitions[k].target, op.deps, op.actor)
+    }
+    p.work[index].bytes = plan_max(bytes, raw.raw_bytes().len())
+    p.work[index].end = ops[ops.len()-1].seq
+    p.work[index].ops = move ops
+    FOLIO_OK
+}
+
+priv fn plan_report(mut p: Planner, e: std.json.DocNode) -> i32 fails { ReduceError } {
+    let t = plan_text(e, "type")?
+    if t == "policyChanged" || t == "rebase" {
+        let scope = if t == "rebase" || e.get("scope").is_some() { plan_text(e, "scope")? } else { "" }
+        let epoch = plan_number(e, "epoch", 0)?
+        for k in 0..p.partitions.len() {
+            if !scope.is_empty() && scope != p.partitions[k].scope { continue }
+            if t == "policyChanged" {
+                if epoch <= p.partitions[k].epoch { continue }
+                p.partitions[k].epoch = epoch
+                p.partitions[k].storage_blocked = false
+                p.partitions[k].reason = "policy"
+            } else {
+                let rev = plan_number(e, "revision", 0)?
+                if rev <= p.partitions[k].revision { continue }
+                let .Some(v) = e.get("vector") else { fail invalid_plan() }
+                let vec = parse_counter_map(v, p.key, "vector")?
+                let (ok, _, _, _) = covers_check(scope, 1, vec, scope, 1, p.partitions[k].vector)
+                if !ok { return FOLIO_ERR_STALE_BASE }
+                p.partitions[k].vector = move vec
+                p.partitions[k].storage_blocked = false
+                p.partitions[k].revision = rev
+                p.partitions[k].advanced = p.now
+            }
+            let i: u64 = 0
+            while i < p.work.len() {
+                let obsolete = t == "policyChanged" || p.work[i].committing || p.work[i].start <= map_u64_get(p.partitions[k].vector, p.work[i].actor)
+                if obsolete && p.work[i].scope == p.partitions[k].scope { retire(mut p, i, t, false) } else { i += 1 }
+            }
+        }
+        return FOLIO_OK
+    }
+    let id = plan_text(e, if t == "committed" { "batchRef" } else { "lease" })?
+    if t == "received" { return plan_receive(mut p, e, id)? }
+    let i = for j in 0..p.work.len() { if p.work[j].id == id { break j } } else { return FOLIO_OK }
+    let k = map_u64_get(p.owners, id)
+    if t == "failed" {
+        let reason = plan_text(e, "reason")?
+        if p.work[i].committing {
+            p.work[i].committing = false
+            p.partitions[k].storage_blocked = true
+            p.partitions[k].reason = "storage"
+        } else if p.work[i].ops.is_empty() {
+            lose_source(mut p, i, if reason == "gap" { "pruned" } else { "source_lost" })
+        }
+    } else if t == "progress" {
+        let n = plan_number(e, "bytes", 0)?
+        if n > p.batch { fail invalid_plan() }
+        if n > p.work[i].progress && p.work[i].ops.is_empty() {
+            p.work[i].progress = n
+            for o in p.offers {
+                if o.source == p.work[i].source && active_offer(o, p.partitions[k], p.now) {
+                    p.work[i].expires = plan_min(p.now + p.ttl, o.expiry)
+                }
+            }
+        }
+    } else if t == "committed" {
+        if !p.work[i].committing { return FOLIO_OK }
+        let rev = plan_number(e, "durableRevision", 0)?
+        let .Some(v) = e.get("applied") else { fail invalid_plan() }
+        let vec = parse_counter_map(v, p.key, "applied")?
+        let expected = p.partitions[k].vector.clone()
+        expected.insert(p.work[i].actor.clone(), p.work[i].end)
+        if rev <= p.partitions[k].revision || !deps_equivalent(expected, vec) { return FOLIO_ERR_STALE_BASE }
+        p.partitions[k].revision = rev
+        p.partitions[k].unique += p.work[i].ops.len()
+        p.partitions[k].vector = move vec
+        p.partitions[k].advanced = p.now
+        p.partitions[k].reason = ""
+        retire(mut p, i, "", false)
+    } else { fail invalid_plan() }
+    FOLIO_OK
+}
+
+priv fn plan_complete(mut p: Planner, mut w: std.json.Writer) {
+    p.complete = true
+    w.begin_object()
+    w.field_str("type", "complete")
+    w.key("durableCut")
+    w.begin_object()
+    for part in p.partitions {
+        w.key(part.scope)
+        write_counter_map(mut w, part.target)
+    }
+    w.end_object()
+    w.end_object()
+}
+
+priv fn plan_stats(p: Planner, scope: str) -> (u64, u64, u64, u64, bool) {
+    let count: u64 = 0
+    let staged: u64 = 0
+    let wake: u64 = 0
+    let committing = false
+    for a in p.work {
+        if !scope.is_empty() && scope != a.scope { continue }
+        if a.ops.is_empty() {
+            count += 1
+            if wake == 0 || a.expires < wake { wake = a.expires }
+        } else {
+            staged += a.bytes
+            if a.committing { committing = true }
+        }
+    }
+    (count, count * p.batch, staged, wake, committing)
+}
+
+priv fn missing_count(part: PlanPartition) -> u64 {
+    let (_, _, gaps, _) = covers_check(part.scope, part.format, part.vector, part.scope, part.format, part.target)
+    gaps.len()
+}
+
+priv fn plan_progress(p: Planner, mut w: std.json.Writer) {
+    for part in p.partitions {
+        let (count, flight, staged, _, committing) = plan_stats(p, part.scope)
+        let missing = missing_count(part)
+        let phase = if p.cancelled { "cancelled" } else if !part.known { "planning" }
+            else if missing == 0 { "caught_up" } else if committing || part.storage_blocked { "committing" }
+            else if part.reason == "pruned" { "baseline" } else if staged > 0 { "dependency" }
+            else if flight > 0 { "receiving" } else { "planning" }
+        w.begin_object()
+        w.field_str("scope", part.scope)
+        w.field_bool("targetKnown", part.known)
+        w.field_u64("missingRanges", missing)
+        w.field_u64("activeSources", count)
+        w.field_u64("inFlightBytes", flight)
+        w.field_u64("stagedBytes", staged)
+        w.field_u64("uniqueAppliedOps", part.unique)
+        w.field_u64("receivedBytes", part.received)
+        w.field_u64("duplicateBytes", part.duplicate)
+        w.field_u64("reassignedBytes", part.reassigned)
+        w.field_str("waitReason", part.reason)
+        w.field_u64("lastDurableAdvance", part.advanced)
+        w.field_str("phase", phase)
+        w.end_object()
+    }
+}
+
+priv fn emit_commit(mut p: Planner, k: u64, mut w: std.json.Writer) {
+    let part = p.partitions[k]
+    if part.storage_blocked { return }
+    for a in p.work { if a.scope == part.scope && a.committing { return } }
+    for i in 0..p.work.len() {
+        let a = p.work[i]
+        if a.scope != part.scope || a.ops.is_empty() || a.start != map_u64_get(part.vector, a.actor) + 1 { continue }
+        let deps = std.SecureMap.with_key<str, u64>(p.key)
+        for op in a.ops { need_vector(mut deps, op.deps, a.actor) }
+        if a.start > 1 { deps.insert(a.actor.clone(), a.start - 1) }
+        let (ok, _, _, _) = covers_check(part.scope, part.format, part.vector, part.scope, part.format, deps)
+        if !ok { continue }
+        w.begin_object()
+        w.field_str("type", "commit")
+        w.field_str("batchRef", a.id)
+        w.field_str("scope", part.scope)
+        w.field_u64("expectedRevision", part.revision)
+        w.key("dependencies")
+        write_counter_map(mut w, deps)
+        w.key("ops")
+        w.begin_array()
+        for op in a.ops { write_op(mut w, op) }
+        w.end_array()
+        w.end_object()
+        p.work[i].committing = true
+        return
+    }
+}
+
+priv fn next_gap(p: Planner, scope: str, r: SeqRange, start: u64, end: u64) -> (u64,u64) {
+    let lo = plan_max(r.from_inclusive, start)
+    let hi = plan_min(r.through_inclusive, end)
+    // Walk assignment boundaries, never sequence numbers (a cut can span billions of ops).
+    while lo <= hi {
+        let old = lo
+        for a in p.work {
+            if a.scope != scope || a.actor != r.actor { continue }
+            if a.start <= lo && a.end >= lo { lo = a.end + 1 }
+            else if a.start > lo { hi = plan_min(hi, a.start - 1) }
+        }
+        if old == lo { break }
+    }
+    (lo, plan_min(hi, lo + p.batch_ops - 1))
+}
+
+priv fn emit_fetch(mut p: Planner, k: u64, mut w: std.json.Writer) -> bool {
+    let (count, flight, staged, _, _) = plan_stats(p, "")
+    if count >= p.sources || flight + p.batch > p.flight || staged + flight + p.batch > p.staged { return false }
+    let part = p.partitions[k]
+    if !part.known || part.storage_blocked { return false }
+    let best = p.offers.len()
+    let actor = ""
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let priority: u64 = 99
+    let cost: u64 = 0
+    for n in 0..p.offers.len() {
+        let i = (n + p.turn) % p.offers.len()
+        let o = p.offers[i]
+        if !active_offer(o, part, p.now) { continue }
+        if o.legacy {
+            let occupied = for a in p.work { if a.scope == part.scope { break true } } else { false }
+            if occupied { continue }
+        }
+        let busy = for a in p.work {
+            if a.ops.is_empty() && (a.source == o.source || (!o.group.is_empty() && a.group == o.group)) { break true }
+        } else { false }
+        if busy { continue }
+        for r in o.ranges {
+            let start = map_u64_get(part.vector, r.actor) + 1
+            let (from, through) = next_gap(p, part.scope, r, start, map_u64_get(part.target, r.actor))
+            if from > through { continue }
+            let blocked = for gap in p.retries {
+                if gap.scope != part.scope || gap.actor != r.actor || gap.start > from || gap.end < from { continue }
+                let (ready, _, _, _) = covers_check(part.scope, part.format, part.vector, part.scope, part.format, gap.blocked_on)
+                if !ready { break true }
+            } else { false }
+            if blocked { continue }
+            if from > start && staged + flight + 2 * p.batch > p.staged {
+                let covered = for a in p.work {
+                    if a.scope == part.scope && a.actor == r.actor && a.start == start { break true }
+                } else { false }
+                if !covered { continue }
+            }
+            let dep = for a in p.work {
+                if a.scope != part.scope { continue }
+                let needed = for op in a.ops { if map_u64_get(op.deps, r.actor) >= from { break true } } else { false }
+                if needed { break true }
+            } else { false }
+            let exclusive = for other in p.offers {
+                if other.source == o.source || !active_offer(other, part, p.now) { continue }
+                let overlaps = for rr in other.ranges {
+                    if rr.actor == r.actor && rr.from_inclusive <= from && rr.through_inclusive >= from { break true }
+                } else { false }
+                if overlaps { break false }
+            } else { true }
+            let rank: u64 = if o.legacy { 4 } else if from != start { 3 } else if dep { 0 } else if exclusive { 1 } else { 2 }
+            if rank > priority || (rank == priority && o.cost >= cost) { continue }
+            priority = rank
+            cost = o.cost
+            best = i
+            lo = from
+            hi = if o.legacy { plan_min(through, from + 15) } else { through }
+            actor = r.actor.clone()
+        }
+    }
+    if best == p.offers.len() { return false }
+    let o = p.offers[best]
+    p.turn = best + 1
+    p.serial += 1
+    let id = if p.generation == 0 { "L${p.serial}" } else { "${p.generation}-L${p.serial}" }
+    let deadline = plan_min(o.expiry, p.now + p.ttl)
+    w.begin_object()
+    w.field_str("type", "fetch")
+    w.field_str("sourceRef", o.source)
+    w.field_str("lease", id)
+    w.field_str("scope", part.scope)
+    w.field_u64("expiresAt", deadline)
+    w.field_u64("byteLimit", p.batch)
+    w.key("ranges")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("actor", actor)
+    w.field_u64("fromInclusive", lo)
+    w.field_u64("throughInclusive", hi)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    p.owners.insert(id.clone(), k)
+    p.work.push(Assignment {
+        id: move id, scope: part.scope.clone(), actor: actor.clone(), start: lo, end: hi, source: o.source.clone(), group: o.group.clone(),
+        expires: deadline, progress: 0, bytes: 0, ops: [], committing: false
+    })
+    for j in 0..p.retries.len() {
+        if p.retries[j].scope == part.scope && p.retries[j].actor == actor && p.retries[j].start <= hi && p.retries[j].end >= lo {
+            p.partitions[k].reassigned += p.batch
+            let _ = p.retries.swap_remove(j) catch { std.NotFound { .. } => break }
+            break
+        }
+    }
+    p.partitions[k].reason = ""
+    true
+}
+
+// A dependency can be discovered only after a batch has filled the last slot.
+// Preserve its prerequisite vector when making room, so the same body cannot
+// immediately occupy the slot again while the prerequisite is unavailable.
+priv fn reserve_dependency_slot(mut p: Planner) {
+    let (_, flight, staged, _, committing) = plan_stats(p, "")
+    if committing || flight != 0 || staged + p.batch <= p.staged { return }
+    let i: u64 = 0
+    while i < p.work.len() {
+        let k = map_u64_get(p.owners, p.work[i].id)
+        let part = p.partitions[k]
+        if part.storage_blocked { i += 1; continue }
+        let needed = for op in p.work[i].ops {
+            let (ready, _, _, _) = covers_check(part.scope, part.format, part.vector, part.scope, part.format, op.deps)
+            if !ready { break true }
+        } else { false }
+        if needed {
+            retire(mut p, i, "quota", true)
+            let (_, _, remaining, _, _) = plan_stats(p, "")
+            if remaining + p.batch <= p.staged { return }
+        } else { i += 1 }
+    }
+}
+
+priv fn plan_next(mut p: Planner, mut w: std.json.Writer) {
+    let size = p.partitions.len()
+    if !p.cancelled && !p.complete {
+        for k in 0..size { emit_commit(mut p, k, mut w) }
+        reserve_dependency_slot(mut p)
+    }
+    for r in p.releases {
+        w.begin_object()
+        w.field_str("type", "release")
+        w.field_str("lease", r.id)
+        w.field_str("reason", r.reason)
+        w.end_object()
+    }
+    p.releases = []
+    if p.cancelled || p.complete { return }
+    let done = size > 0
+    for k in 0..size {
+        if !p.partitions[k].known || missing_count(p.partitions[k]) > 0 { done = false }
+    }
+    if done { plan_complete(mut p, mut w); return }
+    let misses: u64 = 0
+    while misses < size {
+        let k = p.cursor
+        p.cursor = (k + 1) % size
+        if emit_fetch(mut p, k, mut w) { misses = 0 } else { misses += 1 }
+    }
+    let (_, flight, staged, wake, _) = plan_stats(p, "")
+    let reason = if size == 0 { "unknown_target" } else { "" }
+    for k in 0..size {
+        let part = p.partitions[k]
+        let (active, _, buffered, _, committing) = plan_stats(p, part.scope)
+        let baseline = for o in p.offers { if active_offer(o, part, p.now) && o.checkpoint { break true } } else { false }
+        let r = if !part.known { "unknown_target" } else if missing_count(part) == 0 { "" }
+            else if committing || part.storage_blocked { "storage" } else if active > 0 { "receiving" }
+            else if baseline { "pruned" } else if buffered > 0 { "dependency" }
+            else if part.reason == "policy" || part.reason == "source_lost" || part.reason == "pruned" { part.reason.clone() }
+            else if flight + staged + p.batch > p.staged || flight + p.batch > p.flight { "quota" } else { "no_coverage" }
+        if reason.is_empty() && !r.is_empty() { reason = r.clone() }
+        p.partitions[k].reason = move r
+    }
+    if reason == p.wait && wake == p.wake { return }
+    p.wait = reason.clone()
+    p.wake = wake
+    w.begin_object()
+    w.field_str("type", "wait")
+    w.field_str("reason", reason)
+    if wake != 0 { w.field_u64("nextWake", wake) }
+    w.end_object()
+}
+
+pub fn planner_submit(mut p: Planner, command: [u8]) -> i32 fails { ReduceError } {
+    let doc = std.json.Doc.parse_bytes(command) catch { std.json.Bad { .. } => fail invalid_plan() }
+    let n = doc.root()
+    let kind = plan_text(n, "kind")?
+    if kind == "cancel" {
+        p.cancelled = true
+        while !p.work.is_empty() { retire(mut p, 0, "cancelled", false) }
+        p.offers = []
+        return FOLIO_OK
+    }
+    if kind != "progress" {
+        let now = plan_number(n, "now", p.now)?
+        if now < p.now { fail invalid_plan() }
+        p.now = now
+        expire_plan(mut p)
+    }
+    if kind == "update" {
+        if !p.cancelled && !p.complete {
+            let offers = parse_sources(n, p.batch, p.key)?
+            replace_offers(mut p, move offers)
+        }
+        return FOLIO_OK
+    }
+    if kind == "report" {
+        if p.cancelled || p.complete { return FOLIO_OK }
+        let .Some(e) = n.get("event") else { fail invalid_plan() }
+        return plan_report(mut p, e)?
+    }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_array()
+    if kind == "next" { plan_next(mut p, mut w) }
+    else if kind == "progress" { plan_progress(p, mut w) }
+    else { return FOLIO_ERR_UNSUPPORTED }
+    w.end_array()
+    p.output = w.finish_bytes()
+    FOLIO_OK
+}

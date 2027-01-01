@@ -39,6 +39,8 @@ object FolioCapabilities {
     const val DELTA_TX: Long = 1L shl 3
     const val CHECKPOINT_STREAM: Long = 1L shl 4
     const val REPLICATION: Long = 1L shl 5
+    const val PLANNER: Long = 1L shl 6
+    const val PART_READ: Long = 1L shl 7
     const val ALL_V1: Long = JSON_REDUCE or INSTANCE_TX or CHUNKED_READ
     const val ALL_REPLICATION: Long = ALL_V1 or DELTA_TX or CHECKPOINT_STREAM or REPLICATION
 }
@@ -72,7 +74,7 @@ class FolioException(
  */
 object FolioAbi {
     const val EXPECTED_MAJOR: Int = 1
-    const val EXPECTED_MINOR: Int = 0
+    const val EXPECTED_MINOR: Int = 2
 
     fun info(): FolioAbiInfo {
         FolioNative.ensureLoaded()
@@ -128,6 +130,32 @@ object FolioAbi {
 
     fun reduceJson(input: String, initialCap: Int = 4096): String =
         String(reduceJson(input.toByteArray(StandardCharsets.UTF_8), initialCap), StandardCharsets.UTF_8)
+}
+
+class FolioPlanner(config: String) : AutoCloseable {
+    private var handle: Long
+    init {
+        if (FolioAbi.verify().capabilities and FolioCapabilities.PLANNER == 0L) {
+            throw FolioException(FolioStatus.UNSUPPORTED.code)
+        }
+        val status = IntArray(1)
+        handle = FolioNative.plannerOpen(config.toByteArray(), status)
+        if (status[0] != 0) throw FolioException(status[0])
+    }
+
+    @Synchronized fun command(json: String): String {
+        val status = IntArray(1)
+        val data = FolioNative.plannerCommand(handle, json.toByteArray(), status)
+        if (data == null || status[0] != 0) throw FolioException(status[0])
+        return String(data, StandardCharsets.UTF_8)
+    }
+
+    @Synchronized override fun close() {
+        if (handle == 0L) return
+        val rc = FolioNative.plannerClose(handle)
+        if (rc != 0) throw FolioException(rc)
+        handle = 0L
+    }
 }
 
 /**
